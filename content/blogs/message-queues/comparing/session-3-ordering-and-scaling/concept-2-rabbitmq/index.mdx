@@ -1,0 +1,267 @@
+---
+title: "Concept 2: RabbitMQ scales by competing consumers, and gives up order to do it"
+description: "6,000 orders from 20 shops, each shop's events in bursts of 3. One consumer with prefetch 1 kept every shop's order (0 violations) at 62 orders/s; three competing consumers broke it 809 times, and one consumer with prefetch 10 (concurrent handlers in Node.js) 962 times. Single active consumer restored order by idling two consumers; a consistent-hash exchange kept order per shop with three consumers working (0 violations). Throughput scaled linearly from 125 to 1,279 orders/s with 1 to 8 consumers, and one 5-second order delayed nothing else."
+type: "concept"
+tags: ["rabbitmq", "ordering", "competing-consumers", "single-active-consumer", "consistent-hash-exchange", "prefetch"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/queues#message-ordering"
+  - "https://www.rabbitmq.com/docs/consumers#single-active-consumer"
+  - "https://github.com/rabbitmq/rabbitmq-server/tree/main/deps/rabbitmq_consistent_hash_exchange"
+  - "https://www.rabbitmq.com/docs/consumer-prefetch"
+---
+
+<Tldr>
+A RabbitMQ queue is FIFO, but **delivery order is not completion order**. Any queue with more than one message in flight at a time, through several consumers or through a prefetch above 1 in Node.js, finishes messages out of order. Measured with 6,000 orders from 20 shops, where each shop's events arrive in bursts of three (created, paid, shipped) and take 1–20 ms to handle: **one consumer, prefetch 1: 0 violations** of per-shop order, at **62 orders/s**; **three competing consumers: 809 violations**; **one consumer with prefetch 10: 962**. **Single active consumer** gave 0 violations by letting only one of the three consumers work (54/s). The **consistent-hash exchange** routed each shop to one of three queues with one consumer each: **0 violations** at **182/s**, split 2,100 / 2,400 / 1,500 by how the shops hashed. For work where order does not matter, competing consumers scale almost linearly: **125 → 269 → 554 → 1,279** orders/s with 1, 2, 4 and 8 consumers. One order that took **5 s** delayed only itself: p99 latency **457 ms**, no other message over 1 s.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Competing consumers | Several consumers on one queue; each message goes to one of them (round-robin within prefetch limits) |
+| Ordering violation | A shop's event finishing after a later event of the same shop has finished (e.g. "paid" processed after "shipped") |
+| Prefetch | Unacked messages one consumer may hold; in Node.js (amqplib) also the number handled concurrently |
+| Single active consumer (SAC) | Queue argument `x-single-active-consumer: true`: only one consumer receives messages, others wait as standby |
+| Consistent-hash exchange | Plugin exchange type `x-consistent-hash`: hashes the routing key (here the shop id) to one of the bound queues, by weight |
+| Head-of-line blocking | Messages waiting behind a slow one although other consumers are free |
+| **✓ / ✗** | Order kept / order broken |
+
+The workload: shop k's events are messages 60m + 3k, +1, +2 (three in a row), so a burst of three events of the same shop sits next to each other in the queue. Handling time is a fixed pseudo-random 1–20 ms per message.
+
+| Setup | Violations of per-shop order | Orders/s | Messages per consumer |
+|---|---|---|---|
+| 1 consumer, prefetch 1 | 0 | 62 | 6,000 |
+| 1 consumer, prefetch 10 | 962 | 747 | 6,000 |
+| 3 consumers, prefetch 1 | 809 | 229 | 1,980 / 2,020 / 2,000 |
+| 3 consumers, single active consumer | 0 | 54 | 6,000 / 0 / 0 |
+| 3 consumers, consistent-hash exchange (3 queues) | 0 | 182 | 2,100 / 2,400 / 1,500 |
+
+## Order: who gets shop-07's three events?
+
+<Flow
+  title="RabbitMQ: shop-07's created, paid, shipped through four setups"
+  height={460}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: 'key = shop id', x: 20, y: 20, w: 160 },
+    { id: 'ex', label: 'Exchange', sub: 'default', x: 260, y: 20, w: 200 },
+    { id: 'q', label: 'Queue orders', sub: 'seq 0, 1, 2 of shop-07', x: 20, y: 140, w: 220 },
+    { id: 'h0', label: 'Queue hash-0', sub: 'empty', x: 280, y: 140, w: 150 },
+    { id: 'h1', label: 'Queue hash-1', sub: 'empty', x: 450, y: 140, w: 150 },
+    { id: 'h2', label: 'Queue hash-2', sub: 'empty', x: 620, y: 140, w: 150 },
+    { id: 'c1', label: 'Consumer 1', sub: 'idle', x: 20, y: 270, w: 150 },
+    { id: 'c2', label: 'Consumer 2', sub: 'idle', x: 215, y: 270, w: 150 },
+    { id: 'c3', label: 'Consumer 3', sub: 'idle', x: 410, y: 270, w: 150 },
+    { id: 'ok', label: '✓ in order', sub: '—', x: 20, y: 390, w: 200 },
+    { id: 'bad', label: '✗ out of order', sub: '—', x: 260, y: 390, w: 200 },
+  ]}
+  edges={[
+    { id: 'pub-ex', from: 'pub', to: 'ex', label: 'publish' },
+    { id: 'ex-q', from: 'ex', to: 'q', quiet: true },
+    { id: 'ex-h0', from: 'ex', to: 'h0', quiet: true },
+    { id: 'ex-h1', from: 'ex', to: 'h1', quiet: true },
+    { id: 'ex-h2', from: 'ex', to: 'h2', quiet: true },
+    { id: 'q-c1', from: 'q', to: 'c1', quiet: true },
+    { id: 'q-c2', from: 'q', to: 'c2', quiet: true },
+    { id: 'q-c3', from: 'q', to: 'c3', quiet: true },
+    { id: 'h0-c1', from: 'h0', to: 'c1', quiet: true },
+    { id: 'h1-c2', from: 'h1', to: 'c2', quiet: true },
+    { id: 'h2-c3', from: 'h2', to: 'c3', quiet: true },
+    { id: 'c1-ok', from: 'c1', to: 'ok', quiet: true },
+    { id: 'c2-bad', from: 'c2', to: 'bad', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'One consumer, prefetch 1',
+      path: 'queue → consumer 1 takes seq 0 ✓ → ack → seq 1 ✓ → ack → seq 2 ✓ → 0 violations, 62/s',
+      summary: 'One message in flight at a time: completion order equals queue order.',
+      steps: [
+        {
+          title: 'Three events in a row',
+          note: 'The publisher sends shop-07\'s created, paid and shipped back to back; the default exchange puts them in the queue in that order.',
+          active: ['pub', 'ex', 'q'],
+          edges: ['pub-ex', 'ex-q'],
+        },
+        {
+          title: 'One at a time',
+          note: 'With prefetch 1 the broker sends seq 1 only after seq 0 is acked. Over 6,000 orders: 0 violations, but 62 orders/s (97 s in total).',
+          active: ['q', 'c1', 'ok'],
+          edges: ['q-c1', 'c1-ok'],
+          subs: { c1: 'seq 0 → 1 → 2', ok: '✓ 0 violations' },
+        },
+      ],
+    },
+    {
+      title: 'Three competing consumers',
+      path: 'seq 0 → consumer 1 (18 ms) · seq 1 → consumer 2 (3 ms) · seq 2 → consumer 3 → seq 1 finishes first ✗ → 809 violations',
+      summary: 'Round-robin hands neighbours to different consumers; the fastest one wins.',
+      steps: [
+        {
+          title: 'Round-robin',
+          note: 'Three consumers with prefetch 1 each. The broker gives the next ready message to the next consumer with a free slot: seq 0 to consumer 1, seq 1 to consumer 2, seq 2 to consumer 3.',
+          active: ['q', 'c1', 'c2', 'c3'],
+          edges: ['q-c1', 'q-c2', 'q-c3'],
+          subs: { c1: 'seq 0, 18 ms', c2: 'seq 1, 3 ms', c3: 'seq 2, 9 ms' },
+        },
+        {
+          title: '"paid" before "created"',
+          note: 'Handling times differ (1–20 ms), so seq 1 finishes before seq 0. Over 6,000 orders: 809 violations, 229 orders/s.',
+          active: ['c2', 'bad'],
+          edges: ['c2-bad'],
+          subs: { bad: '✗ 809 violations' },
+        },
+      ],
+    },
+    {
+      title: 'Single active consumer',
+      path: 'x-single-active-consumer → consumer 1 active ✓ · consumers 2, 3 standby ✗ → 0 violations, 54/s',
+      summary: 'Order is back because only one consumer works.',
+      steps: [
+        {
+          title: 'One active, two on standby',
+          note: 'The queue is declared with x-single-active-consumer: true. All three consumers subscribe; the broker delivers only to the first. If it disconnects, the next one takes over.',
+          active: ['q', 'c1', 'c2', 'c3', 'ok'],
+          edges: ['q-c1', 'c1-ok'],
+          subs: { c1: 'active: 6,000', c2: 'standby: 0', c3: 'standby: 0', ok: '✓ 0 violations' },
+        },
+      ],
+    },
+    {
+      title: 'Consistent-hash exchange',
+      path: 'hash("shop-07") → queue hash-1 ✓ → only consumer 2 sees shop-07 ✓ → 0 violations, 182/s with 3 consumers',
+      summary: 'Order per shop, parallelism across shops, like Kafka partitions.',
+      steps: [
+        {
+          title: 'Route by shop',
+          note: 'Exchange type x-consistent-hash; three queues bound with weight "1". The routing key is the shop id, so all of shop-07\'s events go to the same queue.',
+          active: ['pub', 'ex', 'h0', 'h1', 'h2'],
+          edges: ['pub-ex', 'ex-h0', 'ex-h1', 'ex-h2'],
+          subs: { ex: 'x-consistent-hash', h1: 'shop-07: seq 0, 1, 2' },
+        },
+        {
+          title: 'One consumer per queue',
+          note: 'Each queue has one consumer with prefetch 1. 0 violations; 182 orders/s. The 20 shops hashed 7 / 8 / 5 over the queues: 2,100 / 2,400 / 1,500 messages.',
+          active: ['h0', 'h1', 'h2', 'c1', 'c2', 'c3', 'ok'],
+          edges: ['h0-c1', 'h1-c2', 'h2-c3'],
+          subs: { c1: '2,100', c2: '2,400', c3: '1,500', ok: '✓ 0 violations' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## One slow order
+
+<Flow
+  title="RabbitMQ: one 5-second order among 3,000"
+  height={300}
+  nodes={[
+    { id: 'q', label: 'Queue orders', sub: '300 orders/s in', x: 300, y: 20, w: 200 },
+    { id: 'c1', label: 'Consumer 1', sub: 'prefetch 1', x: 20, y: 140, w: 200 },
+    { id: 'c2', label: 'Consumer 2', sub: 'prefetch 1', x: 300, y: 140, w: 200 },
+    { id: 'c3', label: 'Consumer 3', sub: 'prefetch 1', x: 580, y: 140, w: 200 },
+    { id: 'busy', label: '✗ busy 5 s', sub: 'order #300', x: 20, y: 240, w: 200 },
+    { id: 'free2', label: '✓ takes the next', sub: '—', x: 300, y: 240, w: 200 },
+    { id: 'free3', label: '✓ takes the next', sub: '—', x: 580, y: 240, w: 200 },
+  ]}
+  edges={[
+    { id: 'q-c1', from: 'q', to: 'c1', label: '#300' },
+    { id: 'q-c2', from: 'q', to: 'c2', quiet: true },
+    { id: 'q-c3', from: 'q', to: 'c3', quiet: true },
+    { id: 'c1-busy', from: 'c1', to: 'busy', quiet: true },
+    { id: 'c2-free2', from: 'c2', to: 'free2', quiet: true },
+    { id: 'c3-free3', from: 'c3', to: 'free3', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Prefetch 1, three consumers',
+      path: 'order #300 → consumer 1 ✗ busy 5,004 ms → consumers 2, 3 ✓ take every other order → p99 457 ms, only #300 over 1 s',
+      summary: 'A slow message blocks one consumer, not the queue.',
+      steps: [
+        {
+          title: 'The slow order lands on consumer 1',
+          note: 'Orders arrive at 300/s; each takes 5 ms except #300, which takes 5,000 ms. Consumer 1 gets it and holds its only prefetch slot for 5 s.',
+          active: ['q', 'c1', 'busy'],
+          edges: ['q-c1', 'c1-busy'],
+          subs: { busy: '✗ 5,004 ms' },
+        },
+        {
+          title: 'The others keep going',
+          note: 'The broker sends every new order to consumers 2 and 3, which have free slots. Consumer 1 ended with 543 orders, the others 1,228 and 1,229. Latency p50 75 ms, p99 457 ms (two consumers for a while), and only order #300 itself took over 1 s.',
+          active: ['q', 'c2', 'c3', 'free2', 'free3'],
+          edges: ['q-c2', 'q-c3', 'c2-free2', 'c3-free3'],
+          subs: { free2: '✓ 1,229 orders', free3: '✓ 1,228 orders' },
+        },
+      ],
+    },
+    {
+      title: 'Prefetch 10, three consumers',
+      path: 'order #300 → consumer 1 still handles 9 others concurrently ✓ → p99 142 ms, only #300 over 1 s, 53 violations',
+      summary: 'Concurrency inside the consumer hides the slow order completely, at the cost of order.',
+      steps: [
+        {
+          title: 'Nine other slots stay free',
+          note: 'With prefetch 10 (and amqplib handling them concurrently) the slow order occupies one of consumer 1\'s ten slots. p50 8 ms, p99 142 ms; again only #300 over 1 s. Per-shop order broke 53 times.',
+          active: ['q', 'c1', 'c2', 'c3', 'free2', 'free3'],
+          edges: ['q-c1', 'q-c2', 'q-c3', 'c2-free2', 'c3-free3'],
+          subs: { c1: '968 orders', c2: '1,016 orders', c3: '1,016 orders' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Scaling: add consumers
+
+3,000 orders, 5 ms of work each, every consumer prefetch 1:
+
+| Consumers | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| Orders/s | 125 | 269 | 554 | 1,279 |
+| Per consumer | 3,000 | 1,498 / 1,502 | 748–752 | 374–378 |
+
+Any consumer can take any message, so adding consumers adds throughput until the broker, the network or a downstream system becomes the limit; there is no partition count to raise first. This is the queue model's strength, and the reason it cannot also promise order.
+
+## What this means for you
+
+| Need | RabbitMQ answer | Measured |
+|---|---|---|
+| Maximum throughput, order irrelevant | Competing consumers, prefetch > 1 | 1,279/s with 8 consumers |
+| Strict order for the whole queue | One consumer, prefetch 1, or single active consumer | 0 violations; 54–62/s |
+| Order per key, parallel across keys | Consistent-hash exchange (or super streams for streams) | 0 violations, 182/s with 3 |
+| One slow message must not block others | Competing consumers, prefetch ≥ 1 | Only the slow message late |
+| Retries without breaking order | Not possible on a shared queue: a nacked or dead-lettered message comes back after its successors | Not measured here |
+
+Consistent hashing gives Kafka-like ordering, with Kafka-like limits: a hot key still lands on one queue, and changing the number of queues moves keys between them. The [RabbitMQ course, Session 3](/blogs/message-queues/rabbitmq/session-3-consuming/lab) covers prefetch and single active consumer in depth.
+
+## Real-world scenario: order-status sync to a brand's ERP
+
+A brand's ERP must receive each order's statuses in order: created, paid, shipped, delivered. A shipped update arriving before paid is rejected. With one queue and five competing consumers (to keep up on 11.11), the ERP rejects a few percent of updates. Options measured here: single active consumer (correct, but one consumer's throughput), or a consistent-hash exchange keyed by `order_id` with five queues and one consumer each (correct per order, five times the throughput). A slow ERP call for one order then blocks only that queue's later messages: the same trade-off as a Kafka partition.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Kafka keeps order per partition and caps parallelism at the partition count |
+| Concept 3 | BullMQ behaves like RabbitMQ: concurrency and several workers break order |
+| Concept 4 | The three side by side, including scaling and the slow message |
+| [Session 2](/blogs/message-queues/comparing/session-2-delivery-under-consumer-crash/lab) | Prefetch also bounds duplicates after a crash |
+
+## Key takeaways
+
+1. A queue delivers in order; with more than one message in flight, it completes out of order.
+2. Three competing consumers broke per-shop order 809 times in 6,000 orders; prefetch 10 in one Node.js consumer, 962 times.
+3. Single active consumer restores order by using one consumer; the consistent-hash exchange keeps order per key with several.
+4. Competing consumers scaled linearly: 125 to 1,279 orders/s from 1 to 8 consumers.
+5. A 5 s message delayed only itself: the queue model has no head-of-line blocking.
+
+## Check questions
+
+1. Why did a single consumer with prefetch 10 break order, when it received the messages in queue order?
+2. The consistent-hash exchange split 2,100 / 2,400 / 1,500. Why not 2,000 each, and what happens with one very large shop?
+3. Single active consumer and one consumer with prefetch 1 both gave 0 violations. What does single active consumer add?
+4. Why did the slow order raise p99 latency to 457 ms with prefetch 1 but only 142 ms with prefetch 10?
+5. A consumer nacks "paid" (temporary error) and requeues it. What happens to the order of shop-07's events, and why?
+6. For the ERP sync, compare single active consumer and the consistent-hash exchange on correctness, throughput and the effect of one slow ERP call.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-3-ordering-and-scaling/concept-2-rabbitmq/answers">Worked answers to Q1–Q6</DeepDive>

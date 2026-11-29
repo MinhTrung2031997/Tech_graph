@@ -1,0 +1,212 @@
+---
+title: "Lab and session quiz: Ordering and scaling consumers"
+description: "Run the same orders through Kafka, RabbitMQ and BullMQ with 1 to 8 consumers: count per-shop ordering violations, measure throughput as consumers are added, and see how far one 5-second message delays the others; then fix ordering on RabbitMQ with single active consumer and a consistent-hash exchange."
+type: "how-to"
+tags: ["kafka", "rabbitmq", "bullmq", "ordering", "scaling", "lab"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#intro_concepts_and_terms"
+  - "https://www.rabbitmq.com/docs/consumers#single-active-consumer"
+  - "https://github.com/rabbitmq/rabbitmq-server/tree/main/deps/rabbitmq_consistent_hash_exchange"
+  - "https://docs.bullmq.io/guide/workers/concurrency"
+---
+
+<Tldr>
+One harness, three tests. **order**: 6,000 orders from 20 shops, each shop's events in bursts of three, 1–20 ms of work each; it counts per-shop ordering violations. **scale**: 3,000 orders at 5 ms each; it reports throughput. **hol**: 3,000 orders arriving at 300/s, one of which takes 5 s; it reports end-to-end latency. All consumers run inside one Node.js process, so the work is `sleep`, not CPU. Containers and the Node project come from the [Session 1 lab](/blogs/message-queues/comparing/session-1-log-vs-queue-vs-job-store/lab), which also enables the consistent-hash exchange plugin.
+</Tldr>
+
+## Setup
+
+```bash
+bash mq-setup.sh mq          # from Session 1, if the containers are not running
+docker exec mq-rabbit rabbitmq-plugins list | grep consistent     # [E*] = enabled
+```
+
+`s3-order.mjs`, next to `common.mjs`:
+
+```js
+// Ordering, scaling and head-of-line blocking with the same orders on all three systems.
+// Usage: node s3-order.mjs <kafka|rabbit|bullmq> <test> <consumers> <prefetchOrConcurrency> [variant]
+//   test = order : 6,000 orders from 20 shops in bursts of 3 per shop (300 per shop, seq 0..299), 1-20 ms of work each;
+//                  counts per-shop order violations (a lower seq finishing after a higher seq of the same shop).
+//   test = scale : 3,000 orders, fixed 5 ms of work each, all produced at once; reports throughput.
+//   test = hol   : 3,000 orders paced at 300/s, 5 ms work, order #300 (shop-00) takes 5,000 ms; reports latency.
+//   4th argument : Kafka partitionsConsumedConcurrently, RabbitMQ prefetch, BullMQ concurrency.
+//   variant      : rabbit "sac" (single active consumer) or "hash" (consistent-hash exchange, one queue per consumer);
+//                  bullmq "retry" (shop-00 seq 10 fails once, retried after 500 ms).
+import { KAFKA, AMQP, REDIS, order, sleep } from './common.mjs';
+const [sys, test, nc, pf, variant = ''] = process.argv.slice(2);
+const consumers = Number(nc), prefetch = Number(pf);
+const N = test === 'order' ? 6000 : 3000;
+const SLOW = 300;
+// Order test: each shop's events arrive in bursts of 3 (created, paid, shipped), like real marketplace webhooks.
+const seqOf = new Map();
+const msgs = Array.from({ length: N }, (_, i) => {
+  const shop = test === 'order' ? Math.floor(i / 3) % 20 : i % 20;
+  const seq = seqOf.get(shop) ?? 0; seqOf.set(shop, seq + 1);
+  return { i, shop, seq };
+});
+const workMs = m => test === 'order' ? 1 + ((m.i * 2654435761) >>> 0) % 20 : (test === 'hol' && m.i === SLOW ? 5000 : 5);
+// Same 1 KB order, with the send time added (and the padding shortened to keep the size).
+const body = m => { const o = JSON.parse(order(m.i, m.shop, m.seq)); o.sent = Date.now(); o.pad = o.pad.slice(14); return JSON.stringify(o); };
+const last = new Map(); let violations = 0, done = 0; const per = {}; const lat = []; let t0; let finish;
+const finished = new Promise(r => { finish = r; });
+const failedOnce = new Set();
+async function handle(raw, who) {
+  const o = JSON.parse(raw); const m = { i: Number(o.order_id.slice(4)), shop: o.shop_id, seq: o.seq };
+  if (variant === 'retry' && o.shop_id === 'shop-00' && o.seq === 10 && !failedOnce.has(m.i)) { failedOnce.add(m.i); throw new Error('marketplace API 503'); }
+  await sleep(workMs(m));
+  const prev = last.get(m.shop) ?? -1;
+  if (m.seq < prev) violations++; else last.set(m.shop, m.seq);   // a lower seq after a higher one = violation
+  per[who] = (per[who] ?? 0) + 1; lat.push(Date.now() - o.sent);
+  if (++done === N) finish();
+}
+async function produce(send) {
+  t0 = Date.now();
+  if (test !== 'hol') { await send(msgs); return; }
+  for (let k = 0; k < N; k += 30) { await send(msgs.slice(k, k + 30)); await sleep(100); }   // 300 per second
+}
+const stop = [];
+if (sys === 'kafka') {
+  const { KafkaJS } = await import('@confluentinc/kafka-javascript');
+  const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: [KAFKA], logLevel: KafkaJS.logLevel.NOTHING } });
+  const topic = `s3-${Date.now()}`; const group = `g-${topic}`;
+  const admin = kafka.admin(); await admin.connect();
+  await admin.createTopics({ topics: [{ topic, numPartitions: 6 }] }); await admin.disconnect();
+  for (let k = 0; k < consumers; k++) {
+    const c = kafka.consumer({ kafkaJS: { groupId: group, fromBeginning: true } });
+    await c.connect(); await c.subscribe({ topic }); stop.push(() => c.disconnect());
+    await c.run({ partitionsConsumedConcurrently: prefetch, eachMessage: async ({ message }) => handle(message.value.toString(), `c${k + 1}`) });
+  }
+  await sleep(12000);   // let all members join before producing
+  console.log(`topic ${topic}, group ${group}`);
+  const p = kafka.producer(); await p.connect(); stop.push(() => p.disconnect());
+  await produce(async batch => p.send({ topic, messages: batch.map(m => ({ key: `shop-${String(m.shop).padStart(2, '0')}`, value: body(m) })) }));
+} else if (sys === 'rabbit') {
+  const amqp = (await import('amqplib')).default;
+  const conn = await amqp.connect(AMQP); const pub = await conn.createConfirmChannel();
+  const q = `s3-${Date.now()}`; const queues = [];
+  if (variant === 'hash') {
+    // Consistent-hash exchange: the routing key (shop id) picks one of the bound queues; weight "1" each.
+    await pub.assertExchange(q, 'x-consistent-hash', { autoDelete: true });
+    for (let k = 0; k < consumers; k++) { await pub.assertQueue(`${q}-${k}`, { exclusive: true }); await pub.bindQueue(`${q}-${k}`, q, '1'); queues.push(`${q}-${k}`); }
+  } else {
+    await pub.assertQueue(q, { autoDelete: true, arguments: variant === 'sac' ? { 'x-single-active-consumer': true } : {} });
+  }
+  for (let k = 0; k < consumers; k++) {
+    const ch = await conn.createChannel(); await ch.prefetch(prefetch);
+    await ch.consume(variant === 'hash' ? queues[k] : q, async m => { await handle(m.content.toString(), `c${k + 1}`); ch.ack(m); });
+  }
+  stop.push(() => conn.close());
+  await produce(async batch => {
+    for (const m of batch) {
+      const key = `shop-${String(m.shop).padStart(2, '0')}`;
+      if (variant === 'hash') pub.publish(q, key, Buffer.from(body(m))); else pub.sendToQueue(q, Buffer.from(body(m)));
+    }
+    await pub.waitForConfirms();
+  });
+} else {
+  const { Queue, Worker } = await import('bullmq');
+  const name = `s3-${Date.now()}`; const queue = new Queue(name, { connection: REDIS });
+  for (let k = 0; k < consumers; k++) {
+    const w = new Worker(name, async job => handle(JSON.stringify(job.data), `w${k + 1}`), { connection: REDIS, concurrency: prefetch });
+    stop.push(() => w.close());
+  }
+  await sleep(1000);
+  stop.push(() => queue.obliterate({ force: true }).then(() => queue.close()));
+  await produce(async batch => queue.addBulk(batch.map(m => ({ name: 'order.paid', data: JSON.parse(body(m)),
+    opts: { removeOnComplete: true, attempts: 2, backoff: { type: 'fixed', delay: 500 } } }))));
+}
+await Promise.race([finished, sleep(120000)]);
+const ms = Date.now() - t0; lat.sort((a, b) => a - b);
+const q = p => lat[Math.min(lat.length - 1, Math.floor(p * lat.length))];
+console.log(JSON.stringify({ sys, test, consumers, prefetch, variant, processed: done, ms, perSec: Math.round(done / ms * 1000),
+  violations, perConsumer: per, latencyMs: { p50: q(0.5), p99: q(0.99), max: lat.at(-1), over1s: lat.filter(x => x > 1000).length } }));
+for (const s of stop) await s().catch(() => {});
+process.exit(0);
+```
+
+## Exercise 1: Kafka (Concept 1)
+
+**Predict:** violations with 1 and 3 consumers; throughput with 1, 2, 3, 6 and 8 consumers; how many orders the 5 s order delays.
+
+```bash
+node s3-order.mjs kafka order 1 1
+node s3-order.mjs kafka order 3 1
+for n in 1 2 3 6 8; do node s3-order.mjs kafka scale $n 1; done
+node s3-order.mjs kafka hol 3 1
+node s3-order.mjs kafka hol 3 2
+# How the 20 keys spread (use the topic name the script printed):
+docker exec mq-kafka /opt/kafka/bin/kafka-get-offsets.sh --bootstrap-server localhost:29092 --topic s3-<timestamp>
+```
+
+**Compare:** lab values: `violations` 0 and 0 (`perSec` 89 and 225, `perConsumer` 2,400 / 1,500 / 2,100); `perSec` 176 / 357 / 416 / 553 / 556, with 8 consumers only five appearing in `perConsumer`; `hol 3 1`: `over1s` 1,073, `p99` 5,245; `hol 3 2`: `over1s` 588, `p99` 4,918; partitions `0:1200 1:600 2:0 3:900 4:1800 5:1500` for the 6,000-order topic. Your key spread should match exactly: the partitioner is deterministic.
+
+## Exercise 2: RabbitMQ (Concept 2)
+
+**Predict:** which of the five setups keep per-shop order, and which is fastest among those that do.
+
+```bash
+node s3-order.mjs rabbit order 1 1
+node s3-order.mjs rabbit order 1 10
+node s3-order.mjs rabbit order 3 1
+node s3-order.mjs rabbit order 3 1 sac
+node s3-order.mjs rabbit order 3 1 hash
+for n in 1 2 4 8; do node s3-order.mjs rabbit scale $n 1; done
+node s3-order.mjs rabbit hol 3 1
+node s3-order.mjs rabbit hol 3 10
+```
+
+While the `sac` run is in progress: `docker exec mq-rabbit rabbitmqctl list_consumers queue_name active` shows one consumer `true` and two `false`.
+
+**Compare:** lab values: violations 0 / 962 / 809 / 0 / 0, `perSec` 62 / 747 / 229 / 54 / 182, `hash` `perConsumer` 2,100 / 2,400 / 1,500; scale 125 / 269 / 554 / 1,279; `hol`: `over1s` 1 in both, `p99` 457 and 142.
+
+## Exercise 3: BullMQ (Concept 3)
+
+**Predict:** violations for concurrency 1, concurrency 10, three workers, and one retry.
+
+```bash
+node s3-order.mjs bullmq order 1 1
+node s3-order.mjs bullmq order 1 10
+node s3-order.mjs bullmq order 3 1
+node s3-order.mjs bullmq order 1 1 retry
+for n in 1 2 4 8; do node s3-order.mjs bullmq scale $n 1; done
+node s3-order.mjs bullmq hol 3 1
+node s3-order.mjs bullmq hol 1 10
+```
+
+**Compare:** lab values: violations 0 / 964 / 830 / 1, `perSec` 74 / 824 / 233 / 51; scale 136 / 284 / 554 / 1,193; `hol`: `over1s` 1 in both, `p99` 422 and 625. The 1 / 1 runs take 80–120 s.
+
+## Exercise 4: fill in the comparison (Concept 4)
+
+| | Kafka | RabbitMQ | BullMQ |
+|---|---|---|---|
+| Violations with 3 consumers | | | |
+| Throughput with 8 consumers | | | |
+| Orders over 1 s behind one 5 s message | | | |
+| Way to get order per key with parallelism | | | |
+
+Lab values: 0 / 809 / 830; 556 / 1,279 / 1,193; 588–1,073 / 1 / 1; key partitioning / consistent-hash exchange / none in open source.
+
+## Reset
+
+Every run uses new topic and queue names with a timestamp. Kafka keeps the `s3-*` topics; remove them when done:
+
+```bash
+docker exec mq-kafka sh -c '/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --list | grep "^s3-" | while read t; do /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --delete --topic $t; done'
+```
+
+RabbitMQ queues are auto-delete and BullMQ queues are obliterated at the end of each run. When you are done with the course for now: `docker rm -f mq-kafka mq-rabbit mq-redis`.
+
+## Session quiz
+
+1. Why did three Kafka consumers keep per-shop order while three RabbitMQ consumers broke it 809 times?
+2. Why did 8 Kafka consumers give 556 orders/s, almost the same as 6, and how many of them did any work?
+3. One BullMQ worker with concurrency 1 still produced 1 violation in the retry run. What happened?
+4. Why did RabbitMQ's prefetch 10 break order in a single consumer?
+5. Single active consumer and the consistent-hash exchange both gave 0 violations. Compare their throughput and explain the difference.
+6. How many orders did the 5 s order delay in each system, and why so differently?
+7. With 20 shops on 6 partitions, one partition stayed empty. What two changes would spread the load better?
+8. A design keeps order-status events in Kafka and sends label generation to BullMQ. Which measured weaknesses of each does that design avoid?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-3-ordering-and-scaling/lab/answers">Answers to the session quiz</DeepDive>

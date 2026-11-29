@@ -1,0 +1,243 @@
+---
+title: "Concept 3: BullMQ scales by concurrency and workers, and has no ordering per key"
+description: "6,000 order jobs from 20 shops, each shop's events in bursts of 3. One worker with concurrency 1 kept every shop's order (0 violations) at 74 jobs/s; concurrency 10 broke it 964 times, three workers 830 times, and a single retried job once. Throughput scaled from 136 to 1,193 jobs/s with 1 to 8 workers, and a 5-second job delayed only itself (p99 422–625 ms). Open-source BullMQ has no per-key ordering; groups are a BullMQ Pro feature."
+type: "concept"
+tags: ["bullmq", "ordering", "concurrency", "workers", "retries", "scaling"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/workers/concurrency"
+  - "https://docs.bullmq.io/guide/jobs/fifo"
+  - "https://docs.bullmq.io/guide/retrying-failing-jobs"
+  - "https://docs.bullmq.io/bullmq-pro/groups"
+---
+
+<Tldr>
+BullMQ hands out jobs in FIFO order from `wait`, but any parallelism finishes them out of order, and **retries** reorder them too. Measured with the same 6,000 orders as Concepts 1 and 2 (20 shops, bursts of three events per shop, 1–20 ms of work): **one worker, concurrency 1: 0 violations** of per-shop order at **74 jobs/s**; **concurrency 10: 964 violations** (824 jobs/s); **three workers: 830 violations**; and with one worker at concurrency 1, a **single job that failed once** and was retried after 500 ms produced **1 violation**: its shop's later events finished first. There is no partition or key routing in open-source BullMQ (per-group ordering exists in BullMQ Pro, from the documentation). In exchange, workers scale freely: **136 → 284 → 554 → 1,193** jobs/s with **1, 2, 4, 8** workers, and one job that took **5 s** delayed nothing else (p99 **422 ms** with three workers, **625 ms** with one worker at concurrency 10).
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| FIFO | Workers take jobs from `bull:<queue>:wait` in the order they were added (LIFO is an option) |
+| Concurrency | Jobs one worker runs at the same time; with 10, ten handlers are in progress at once |
+| Several workers | Separate Worker instances (processes or pods) on one queue, competing for jobs |
+| Retry with backoff | `attempts: 2, backoff: { type: 'fixed', delay: 500 }`: a failed job goes to `delayed` and comes back to `wait` 500 ms later, behind newer jobs |
+| Groups | BullMQ Pro: jobs with the same group id are processed one at a time (or with a per-group limit); not in the open-source package |
+| Ordering violation | A shop's event finishing after a later event of the same shop |
+| **✓ / ✗** | Order kept / order broken |
+
+| Setup | Violations | Jobs/s | Jobs per worker |
+|---|---|---|---|
+| 1 worker, concurrency 1 | 0 | 74 | 6,000 |
+| 1 worker, concurrency 10 | 964 | 824 | 6,000 |
+| 3 workers, concurrency 1 | 830 | 233 | 1,981 / 2,022 / 1,997 |
+| 1 worker, concurrency 1, one job fails once | 1 | 51 | 6,000 |
+
+## Order: shop-07's three jobs
+
+<Flow
+  title="BullMQ: shop-07's created, paid, shipped as jobs"
+  height={450}
+  nodes={[
+    { id: 'add', label: 'Queue.addBulk', sub: 'FIFO', x: 20, y: 20, w: 180 },
+    { id: 'wait', label: 'bull:orders:wait', sub: 'seq 0, 1, 2 of shop-07', x: 280, y: 20, w: 240 },
+    { id: 'delayed', label: 'bull:orders:delayed', sub: 'empty', x: 580, y: 390, w: 200 },
+    { id: 'w1', label: 'Worker 1', sub: 'concurrency 1', x: 20, y: 160, w: 200 },
+    { id: 'w2', label: 'Worker 2', sub: 'idle', x: 300, y: 160, w: 200 },
+    { id: 'w3', label: 'Worker 3', sub: 'idle', x: 580, y: 160, w: 200 },
+    { id: 'fail', label: '✗ attempt 1 fails', sub: '503 from API', x: 580, y: 280, w: 200 },
+    { id: 'ok', label: '✓ in order', sub: '—', x: 20, y: 380, w: 220 },
+    { id: 'bad', label: '✗ out of order', sub: '—', x: 300, y: 380, w: 220 },
+  ]}
+  edges={[
+    { id: 'add-wait', from: 'add', to: 'wait', label: 'LPUSH' },
+    { id: 'wait-w1', from: 'wait', to: 'w1', quiet: true },
+    { id: 'wait-w2', from: 'wait', to: 'w2', quiet: true },
+    { id: 'wait-w3', from: 'wait', to: 'w3', quiet: true },
+    { id: 'w3-fail', from: 'w3', to: 'fail', quiet: true },
+    { id: 'fail-delayed', from: 'fail', to: 'delayed', quiet: true },
+    { id: 'w1-ok', from: 'w1', to: 'ok', quiet: true },
+    { id: 'w2-bad', from: 'w2', to: 'bad', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'One worker, concurrency 1',
+      path: 'wait → worker 1 takes seq 0 ✓ → completes → seq 1 ✓ → seq 2 ✓ → 0 violations, 74 jobs/s',
+      summary: 'One job at a time: completion order is queue order.',
+      steps: [
+        {
+          title: 'Added in order',
+          note: 'addBulk pushes shop-07\'s three jobs onto bull:orders:wait in the order created, paid, shipped.',
+          active: ['add', 'wait'],
+          edges: ['add-wait'],
+        },
+        {
+          title: 'One at a time',
+          note: 'A worker with concurrency 1 takes the next job only after the current one completes. 0 violations over 6,000 jobs, at 74 jobs/s.',
+          active: ['wait', 'w1', 'ok'],
+          edges: ['wait-w1', 'w1-ok'],
+          subs: { w1: 'seq 0 → 1 → 2', ok: '✓ 0 violations' },
+        },
+      ],
+    },
+    {
+      title: 'Three workers (or concurrency 10)',
+      path: 'seq 0 → worker 1 (18 ms) · seq 1 → worker 2 (3 ms) · seq 2 → worker 3 → seq 1 finishes first ✗ → 830 violations (964 with concurrency 10)',
+      summary: 'Parallel jobs from the same shop race each other.',
+      steps: [
+        {
+          title: 'Neighbours go to different workers',
+          note: 'Three workers each take the next job from wait as soon as they are free: shop-07\'s three jobs run at the same time on three workers.',
+          active: ['wait', 'w1', 'w2', 'w3'],
+          edges: ['wait-w1', 'wait-w2', 'wait-w3'],
+          subs: { w1: 'seq 0, 18 ms', w2: 'seq 1, 3 ms', w3: 'seq 2, 9 ms' },
+        },
+        {
+          title: 'Out of order',
+          note: 'seq 1 finishes before seq 0. Over 6,000 jobs: 830 violations with three workers (233 jobs/s) and 964 with one worker at concurrency 10 (824 jobs/s), which races in the same way.',
+          active: ['w2', 'bad'],
+          edges: ['w2-bad'],
+          subs: { bad: '✗ 830 / 964' },
+        },
+      ],
+    },
+    {
+      title: 'One worker, one retry',
+      path: 'seq 10 ✗ fails (attempt 1) → delayed 500 ms → seq 11, 12 … ✓ complete → seq 10 back in wait ✓ completes late → 1 violation',
+      summary: 'Even strictly serial processing loses order when a job is retried.',
+      steps: [
+        {
+          title: 'A job fails once',
+          note: 'Same single worker, concurrency 1. shop-00\'s seq 10 throws "marketplace API 503" on its first attempt. With attempts: 2 and a fixed 500 ms backoff it moves to bull:orders:delayed.',
+          active: ['w3', 'fail', 'delayed'],
+          edges: ['w3-fail', 'fail-delayed'],
+          subs: { w3: 'worker 1 in this case', delayed: 'seq 10, due +500 ms' },
+        },
+        {
+          title: 'Its successors go first',
+          note: 'While seq 10 waits, the worker completes shop-00\'s seq 11 and later events. After 500 ms seq 10 returns to wait and completes: 1 violation in 6,000 jobs.',
+          active: ['delayed', 'wait', 'w1', 'bad'],
+          edges: ['wait-w1'],
+          subs: { bad: '✗ 1 violation' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## One slow job
+
+<Flow
+  title="BullMQ: one 5-second job among 3,000"
+  height={300}
+  nodes={[
+    { id: 'wait', label: 'bull:orders:wait', sub: '300 jobs/s in', x: 300, y: 20, w: 200 },
+    { id: 'w1', label: 'Worker 1', sub: 'concurrency 1', x: 20, y: 140, w: 200 },
+    { id: 'w2', label: 'Worker 2', sub: 'concurrency 1', x: 300, y: 140, w: 200 },
+    { id: 'w3', label: 'Worker 3', sub: 'concurrency 1', x: 580, y: 140, w: 200 },
+    { id: 'busy', label: '✗ busy 5 s', sub: 'job #300', x: 20, y: 240, w: 200 },
+    { id: 'free2', label: '✓ takes the next', sub: '—', x: 300, y: 240, w: 200 },
+    { id: 'free3', label: '✓ takes the next', sub: '—', x: 580, y: 240, w: 200 },
+  ]}
+  edges={[
+    { id: 'wait-w1', from: 'wait', to: 'w1', label: '#300' },
+    { id: 'wait-w2', from: 'wait', to: 'w2', quiet: true },
+    { id: 'wait-w3', from: 'wait', to: 'w3', quiet: true },
+    { id: 'w1-busy', from: 'w1', to: 'busy', quiet: true },
+    { id: 'w2-free2', from: 'w2', to: 'free2', quiet: true },
+    { id: 'w3-free3', from: 'w3', to: 'free3', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Three workers, concurrency 1',
+      path: 'job #300 → worker 1 ✗ busy 5,008 ms → workers 2, 3 ✓ take everything else → p99 422 ms, only #300 over 1 s',
+      summary: 'A slow job occupies one worker slot; nothing waits behind it.',
+      steps: [
+        {
+          title: 'The slow job',
+          note: 'Jobs arrive at 300/s, 5 ms each, except #300: 5,000 ms. Worker 1 takes it and is busy for 5,008 ms.',
+          active: ['wait', 'w1', 'busy'],
+          edges: ['wait-w1', 'w1-busy'],
+          subs: { busy: '✗ 5,008 ms' },
+        },
+        {
+          title: 'The others take the rest',
+          note: 'Workers 2 and 3 keep taking jobs from wait. Worker 1 ended with 559 jobs, the others 1,222 and 1,219. p50 62 ms, p99 422 ms; only #300 took over 1 s.',
+          active: ['wait', 'w2', 'w3', 'free2', 'free3'],
+          edges: ['wait-w2', 'wait-w3', 'w2-free2', 'w3-free3'],
+          subs: { free2: '✓ 1,222 jobs', free3: '✓ 1,219 jobs' },
+        },
+      ],
+    },
+    {
+      title: 'One worker, concurrency 10',
+      path: 'job #300 holds 1 of 10 slots ✗ → 9 slots ✓ keep running → p99 625 ms, only #300 over 1 s',
+      summary: 'Concurrency inside one worker hides the slow job too.',
+      steps: [
+        {
+          title: 'Nine slots stay busy with other jobs',
+          note: 'One worker, concurrency 10: #300 occupies one slot for 5,005 ms, the other nine keep processing. p50 31 ms, p99 625 ms; only #300 over 1 s.',
+          active: ['wait', 'w1', 'busy'],
+          edges: ['wait-w1', 'w1-busy'],
+          subs: { w1: 'concurrency 10', busy: '✗ 1 of 10 slots' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Scaling: add workers
+
+3,000 jobs, 5 ms of work each, every worker at concurrency 1:
+
+| Workers | 1 | 2 | 4 | 8 |
+|---|---|---|---|---|
+| Jobs/s | 136 | 284 | 554 | 1,193 |
+| Per worker | 3,000 | 1,499 / 1,501 | 749–751 | 374–377 |
+
+Every worker can take any job, so throughput grows with workers (or concurrency) until Redis or the downstream system is the limit. Each job move is a Lua script on one Redis instance; that single-threaded Redis is the eventual ceiling (not reached here).
+
+## What this means for you
+
+| Need | BullMQ answer | Measured |
+|---|---|---|
+| Throughput, order irrelevant | Concurrency and more workers | 1,193 jobs/s with 8 workers |
+| Strict order for the whole queue | One worker, concurrency 1, and no retries (or accept reordering on retry) | 0 violations at 74/s; 1 violation from one retry |
+| Order per key | Not in open-source BullMQ: one queue per key, or BullMQ Pro groups, or a lock per key in your handler | — |
+| Slow jobs must not block others | The default: they occupy one slot | Only the slow job late |
+| Retries | Built in, but they reorder | 1 violation per retried job |
+
+BullMQ fits work that is **independent per job**: labels, invoices, emails, image resizing. When jobs of one key must run in order (status updates of one order), either serialize per key yourself or put that stream in a system that orders per key (Kafka partitions, a RabbitMQ consistent-hash exchange). The [BullMQ course, Session 4](/blogs/message-queues/bullmq/session-4-delays-priorities-schedules/lab) covers rate limits and global concurrency.
+
+## Real-world scenario: stock sync to three marketplaces
+
+A brand pushes stock levels for each SKU to Shopee, TikTok Shop and Lazada. Each push is a BullMQ job. With 8 workers the backlog after a warehouse import clears in minutes, and one slow Lazada API call blocks nothing. But two quick updates for the same SKU (stock 10, then stock 7) can finish in the wrong order, leaving the marketplace at 10, and a retried push can overwrite a newer one. The fix is not ordering but idempotent "last write wins": each job carries the stock level and its timestamp, and the handler skips the push if a newer value has already been sent for that SKU (or the job reads the current stock at run time instead of carrying it).
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Kafka orders per partition but caps parallelism and suffers head-of-line blocking |
+| Concept 2 | RabbitMQ behaves like BullMQ, and adds a consistent-hash exchange for per-key order |
+| Concept 4 | The three side by side |
+| [Session 2](/blogs/message-queues/comparing/session-2-delivery-under-consumer-crash/lab) | Concurrency also bounds how many jobs are redone after a crash |
+
+## Key takeaways
+
+1. FIFO hand-out is not ordered completion: concurrency 10 broke per-shop order 964 times, three workers 830 times.
+2. A retried job comes back behind newer jobs: 1 violation even with one serial worker.
+3. Open-source BullMQ has no per-key ordering; groups are a Pro feature.
+4. Workers scale freely: 136 to 1,193 jobs/s from 1 to 8.
+5. A slow job blocks only its own slot.
+
+## Check questions
+
+1. Why does concurrency 10 in one worker break order as much as several workers do?
+2. Explain the single violation in the retry run with one worker at concurrency 1.
+3. A queue processes order-status updates and must keep each order's statuses in order. Give two ways to do it with open-source BullMQ, and their costs.
+4. Why did the slow job hurt p99 less with three workers (422 ms) than in Kafka (4,918–5,245 ms)?
+5. Throughput went from 136 to 1,193 jobs/s with 8 workers. What would eventually stop the scaling?
+6. For the stock sync, why is "last write wins" a better fix than enforcing order?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-3-ordering-and-scaling/concept-3-bullmq/answers">Worked answers to Q1–Q6</DeepDive>

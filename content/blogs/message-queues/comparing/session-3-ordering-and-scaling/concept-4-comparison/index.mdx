@@ -1,0 +1,284 @@
+---
+title: "Concept 4: Ordering, scaling and slow messages side by side"
+description: "The same orders on all three. Kafka kept per-shop order with any number of consumers (0 violations) but stopped scaling at its partitions (553 vs 556 orders/s with 6 and 8 consumers) and let one 5 s order delay 588–1,073 others. RabbitMQ and BullMQ scaled linearly to 1,279 and 1,193 orders/s with 8 consumers and let a slow order delay only itself, but broke per-shop order 809–964 times as soon as two messages were in flight. RabbitMQ's consistent-hash exchange got order and parallelism together (0 violations, 182/s)."
+type: "concept"
+tags: ["kafka", "rabbitmq", "bullmq", "comparison", "ordering", "scaling", "head-of-line-blocking"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#intro_concepts_and_terms"
+  - "https://www.rabbitmq.com/docs/queues#message-ordering"
+  - "https://docs.bullmq.io/guide/workers/concurrency"
+---
+
+<Tldr>
+Ordering, scaling and slow-message tolerance trade against each other, and the three systems pick different points. **Kafka** orders per key by giving each partition one consumer: **0 violations** with 1 or 3 consumers, but throughput stopped at the partitions (**553** orders/s with 6 consumers, **556** with 8), the 20 shop keys used only 5 of 6 partitions, and a **5 s** order made **588–1,073** later orders wait over a second. **RabbitMQ** and **BullMQ** let any consumer take any message: throughput scaled from **125 / 136** to **1,279 / 1,193** orders/s with 1 to 8 consumers, and a 5 s order delayed **only itself** (p99 **142–625 ms**), but per-shop order broke **809–964** times with three consumers or concurrency 10, and once from a single BullMQ retry. Order **per key with parallelism** needs key routing: Kafka partitions, or RabbitMQ's consistent-hash exchange (**0 violations, 182/s** with three consumers). Open-source BullMQ has none.
+</Tldr>
+
+## The numbers
+
+Ordering: 6,000 orders, 20 shops, each shop's events in bursts of three, 1–20 ms of work. Scaling: 3,000 orders, 5 ms each. Slow message: 3,000 orders at 300/s, one of them 5,000 ms.
+
+| | Kafka (6 partitions, key = shop) | RabbitMQ | BullMQ |
+|---|---|---|---|
+| 1 consumer, one at a time | 0 violations | 0 | 0 |
+| 3 consumers | 0 | 809 | 830 |
+| 1 consumer, 10 in flight | — (order kept per partition) | 962 (prefetch 10) | 964 (concurrency 10) |
+| Order per key with parallelism | Built in: 0 at 225/s | Consistent-hash exchange: 0 at 182/s | Not in open source (Pro groups) |
+| A retry | Blocks the partition, or goes to a retry topic | Comes back after newer messages | 1 violation from one retry |
+| Throughput, 1 / 2 consumers | 176 / 357 | 125 / 269 | 136 / 284 |
+| Throughput, 4 consumers | 416 (3 consumers) | 554 | 554 |
+| Throughput, 6 / 8 consumers | 553 / 556 (3 idle) | — / 1,279 | — / 1,193 |
+| What caps it | Partitions with data (5 of 6) and the busiest one | The broker or the downstream | Redis or the downstream |
+| One 5 s message: orders over 1 s | 1,073 (588 with partitions in parallel) | 1 (the slow one) | 1 (the slow one) |
+| p99 latency with the slow message | 5,245 ms (4,918 ms) | 457 ms (prefetch 1), 142 ms (prefetch 10) | 422 ms (3 workers), 625 ms (concurrency 10) |
+
+| Term | Meaning |
+|---|---|
+| Ordering violation | A shop's event finishing after a later event of the same shop |
+| Unit of parallelism | What two consumers can never share: a partition in Kafka; a single message in RabbitMQ and BullMQ |
+| Head-of-line blocking | Messages waiting behind a slow one although capacity is free elsewhere |
+| **✓ / ✗** | Kept or happens / broken or does not happen |
+
+## Kafka: ordered by partition, capped by partitions
+
+<Flow
+  title="Kafka: order, scale, slow message"
+  height={290}
+  nodes={[
+    { id: 'src', label: 'Orders', sub: 'key = shop_id', x: 20, y: 20, w: 170 },
+    { id: 'parts', label: '6 partitions', sub: '5 with data', x: 250, y: 20, w: 200 },
+    { id: 'cons', label: 'Consumer group', sub: '1 per partition', x: 530, y: 20, w: 200 },
+    { id: 'order', label: 'Per-shop order', sub: '—', x: 20, y: 160, w: 220 },
+    { id: 'scale', label: 'Adding consumers', sub: '—', x: 290, y: 160, w: 220 },
+    { id: 'slow', label: 'One 5 s message', sub: '—', x: 560, y: 160, w: 220 },
+  ]}
+  edges={[
+    { id: 'src-parts', from: 'src', to: 'parts', label: 'hash' },
+    { id: 'parts-cons', from: 'parts', to: 'cons', label: 'assign' },
+    { id: 'cons-order', from: 'cons', to: 'order', quiet: true },
+    { id: 'cons-scale', from: 'cons', to: 'scale', quiet: true },
+    { id: 'cons-slow', from: 'cons', to: 'slow', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Order',
+      path: 'key → one partition ✓ → one consumer ✓ → offset order ✓ → 0 violations with 1 and 3 consumers',
+      summary: 'A shop never spans two consumers.',
+      steps: [
+        {
+          title: 'Same key, same partition, same consumer',
+          note: 'shop-07\'s events hash to one partition; the group gives that partition to one consumer, which processes it in offset order. 0 violations with 1 consumer (89/s) and 3 consumers (225/s).',
+          active: ['src', 'parts', 'cons', 'order'],
+          edges: ['src-parts', 'parts-cons', 'cons-order'],
+          subs: { order: '✓ 0 violations' },
+        },
+      ],
+    },
+    {
+      title: 'Scale to 8 consumers',
+      path: '1 → 2 → 3 → 6 consumers ✓ 176 → 357 → 416 → 553/s → 8 consumers ✗ 556/s, 3 idle',
+      summary: 'Partitions with data, not consumers, set the ceiling.',
+      steps: [
+        {
+          title: 'Capped at the partitions',
+          note: 'Throughput grew until each partition had its own consumer. The busiest partition (900 of 3,000 orders) took 5.4 s, so 6 consumers reached 553/s; 8 reached 556/s with three consumers idle (two without a partition, one on the empty partition).',
+          active: ['parts', 'cons', 'scale'],
+          edges: ['parts-cons', 'cons-scale'],
+          subs: { scale: '✗ 556/s with 8' },
+        },
+      ],
+    },
+    {
+      title: 'Slow message',
+      path: '5 s order in p4 → its consumer busy ✗ → p4 waits (and p1 too, at concurrency 1) → 588–1,073 orders over 1 s',
+      summary: 'Everything behind it in the partition waits.',
+      steps: [
+        {
+          title: 'Head-of-line blocking',
+          note: 'Later orders of p4 can only be processed after the slow one by the same consumer. 1,073 orders over 1 s (p99 5,245 ms) when that consumer handled its two partitions one at a time; 588 (p99 4,918 ms) with partitionsConsumedConcurrently 2.',
+          active: ['cons', 'slow'],
+          edges: ['cons-slow'],
+          subs: { slow: '✗ 588–1,073 late' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## RabbitMQ: free scaling, order only by routing
+
+<Flow
+  title="RabbitMQ: order, scale, slow message"
+  height={290}
+  nodes={[
+    { id: 'src', label: 'Orders', sub: 'one queue', x: 20, y: 20, w: 170 },
+    { id: 'queue', label: 'Queue', sub: 'FIFO delivery', x: 250, y: 20, w: 200 },
+    { id: 'cons', label: 'Competing consumers', sub: 'any takes any', x: 530, y: 20, w: 200 },
+    { id: 'order', label: 'Per-shop order', sub: '—', x: 20, y: 160, w: 220 },
+    { id: 'scale', label: 'Adding consumers', sub: '—', x: 290, y: 160, w: 220 },
+    { id: 'slow', label: 'One 5 s message', sub: '—', x: 560, y: 160, w: 220 },
+  ]}
+  edges={[
+    { id: 'src-queue', from: 'src', to: 'queue', label: 'publish' },
+    { id: 'queue-cons', from: 'queue', to: 'cons', label: 'deliver' },
+    { id: 'cons-order', from: 'cons', to: 'order', quiet: true },
+    { id: 'cons-scale', from: 'cons', to: 'scale', quiet: true },
+    { id: 'cons-slow', from: 'cons', to: 'slow', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Order',
+      path: 'neighbours → different consumers ✗ → 809 violations (3 consumers), 962 (prefetch 10) → consistent-hash exchange ✓ 0',
+      summary: 'Order holds only with one message in flight, or one queue per key bucket.',
+      steps: [
+        {
+          title: 'Competing consumers race',
+          note: 'shop-07\'s three events went to three consumers and finished in handling-time order: 809 violations with 3 consumers, 962 with one consumer at prefetch 10. Single active consumer restored order with one working consumer (54/s); a consistent-hash exchange keyed by shop gave 0 violations with three (182/s).',
+          active: ['src', 'queue', 'cons', 'order'],
+          edges: ['src-queue', 'queue-cons', 'cons-order'],
+          subs: { order: '✗ 809 / ✓ 0 with hashing' },
+        },
+      ],
+    },
+    {
+      title: 'Scale to 8 consumers',
+      path: '1 → 2 → 4 → 8 consumers ✓ 125 → 269 → 554 → 1,279/s',
+      summary: 'Linear: every consumer can take every message.',
+      steps: [
+        {
+          title: 'No partitions to run out of',
+          note: 'Each added consumer took an equal share (374–378 orders each with 8). Throughput roughly doubled with each doubling of consumers.',
+          active: ['queue', 'cons', 'scale'],
+          edges: ['queue-cons', 'cons-scale'],
+          subs: { scale: '✓ 1,279/s with 8' },
+        },
+      ],
+    },
+    {
+      title: 'Slow message',
+      path: '5 s order → one consumer busy ✗ → others ✓ take the rest → only the slow order over 1 s, p99 142–457 ms',
+      summary: 'Nothing waits behind it.',
+      steps: [
+        {
+          title: 'One slot busy',
+          note: 'The broker sends new messages only to consumers with free prefetch slots, so the other two consumers took everything else. Only the slow order took over 1 s; p99 457 ms with prefetch 1, 142 ms with prefetch 10.',
+          active: ['cons', 'slow'],
+          edges: ['cons-slow'],
+          subs: { slow: '✓ only itself late' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## BullMQ: free scaling, no ordering
+
+<Flow
+  title="BullMQ: order, scale, slow message"
+  height={290}
+  nodes={[
+    { id: 'src', label: 'Order jobs', sub: 'addBulk', x: 20, y: 20, w: 170 },
+    { id: 'wait', label: 'wait list', sub: 'FIFO hand-out', x: 250, y: 20, w: 200 },
+    { id: 'workers', label: 'Workers', sub: 'any slot takes any', x: 530, y: 20, w: 200 },
+    { id: 'order', label: 'Per-shop order', sub: '—', x: 20, y: 160, w: 220 },
+    { id: 'scale', label: 'Adding workers', sub: '—', x: 290, y: 160, w: 220 },
+    { id: 'slow', label: 'One 5 s job', sub: '—', x: 560, y: 160, w: 220 },
+  ]}
+  edges={[
+    { id: 'src-wait', from: 'src', to: 'wait', label: 'add' },
+    { id: 'wait-workers', from: 'wait', to: 'workers', label: 'take' },
+    { id: 'workers-order', from: 'workers', to: 'order', quiet: true },
+    { id: 'workers-scale', from: 'workers', to: 'scale', quiet: true },
+    { id: 'workers-slow', from: 'workers', to: 'slow', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Order',
+      path: 'neighbours → parallel slots ✗ → 830 violations (3 workers), 964 (concurrency 10), 1 from a single retry',
+      summary: 'Only one serial worker with no retries keeps order.',
+      steps: [
+        {
+          title: 'Races and retries',
+          note: 'Parallel jobs of one shop race: 830 violations with three workers, 964 with concurrency 10. Even one worker at concurrency 1 broke order once when a job failed and came back from delayed 500 ms later. No key routing in open-source BullMQ.',
+          active: ['src', 'wait', 'workers', 'order'],
+          edges: ['src-wait', 'wait-workers', 'workers-order'],
+          subs: { order: '✗ 830 / 964 / 1' },
+        },
+      ],
+    },
+    {
+      title: 'Scale to 8 workers',
+      path: '1 → 2 → 4 → 8 workers ✓ 136 → 284 → 554 → 1,193/s',
+      summary: 'Linear until Redis or the downstream saturates.',
+      steps: [
+        {
+          title: 'Every worker shares',
+          note: 'Each added worker took an equal share (374–377 jobs each with 8). Throughput roughly doubled with each doubling.',
+          active: ['wait', 'workers', 'scale'],
+          edges: ['wait-workers', 'workers-scale'],
+          subs: { scale: '✓ 1,193/s with 8' },
+        },
+      ],
+    },
+    {
+      title: 'Slow job',
+      path: '5 s job → one slot busy ✗ → other slots ✓ take the rest → only the slow job over 1 s, p99 422–625 ms',
+      summary: 'Nothing waits behind it.',
+      steps: [
+        {
+          title: 'One slot busy',
+          note: 'Only the slow job took over 1 s: p99 422 ms with three workers, 625 ms with one worker at concurrency 10.',
+          active: ['workers', 'slow'],
+          edges: ['workers-slow'],
+          subs: { slow: '✓ only itself late' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Choosing by what you need
+
+| You need | Pick | Because (measured) |
+|---|---|---|
+| Per-entity order and replay | Kafka, keyed by the entity | 0 violations at any consumer count |
+| Maximum parallelism for independent work | RabbitMQ or BullMQ | Linear to 8 consumers (1,279 / 1,193/s) |
+| Slow tasks that must not block others | RabbitMQ or BullMQ | A 5 s task delayed only itself |
+| Per-entity order and parallel queues, on RabbitMQ | Consistent-hash exchange (+ single active consumer per queue for failover) | 0 violations at 182/s |
+| Per-entity order with a job queue | Avoid needing it: versioned "last write wins" effects | — |
+
+<Pitfall>
+Do not make a slow external call inside an ordered Kafka consumer. One 5 s call stalled 588–1,073 orders in its partition. Either keep the ordered consumer fast and hand slow calls to a job queue, or accept that the call's latency is the partition's latency.
+</Pitfall>
+
+## Real-world scenario: order events in, slow work out
+
+A common marketplace design uses two systems because no single one wins all three columns. Order events from Shopee, TikTok Shop and Lazada go into **Kafka**, keyed by `order_id`: status changes for one order stay in order, any number of services read them, and the consumers do only fast work (update the order table, decide what to do next). Anything slow or failure-prone (generate a shipping label, call the 3PL, issue an e-invoice) becomes a **BullMQ** job or a **RabbitMQ** message, where a 5 s API call or a retry delays only itself and 8 workers really are 8 times faster. Where a downstream system demands order and parallelism (an ERP that rejects out-of-order statuses), a RabbitMQ consistent-hash exchange keyed by `order_id` gives it both.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concepts 1–3 | The per-system flows and numbers |
+| [Session 2](/blogs/message-queues/comparing/session-2-delivery-under-consumer-crash/lab) | Prefetch and concurrency also bound duplicates after a crash |
+| [Kafka course, Session 7](/blogs/message-queues/kafka/session-7-kafka-as-a-queue/lab) | Share groups: Kafka giving up per-partition order for queue-style scaling |
+| [Partitioning course: hot keys](/blogs/databases/partitioning-sharding/session-5-choosing-a-shard-key/concept-4-hot-keys) | The same hot-key limit in sharded databases |
+
+## Key takeaways
+
+1. Kafka orders per key and caps parallelism at the partitions in use: 556/s with 8 consumers, the same as with 6.
+2. RabbitMQ and BullMQ scale linearly but break per-key order as soon as two messages are in flight: 809–964 violations.
+3. A slow message delays everything behind it in a Kafka partition (588–1,073 orders) and only itself in RabbitMQ and BullMQ.
+4. Retries reorder in every system that has them.
+5. Per-key order with parallelism requires routing by key: Kafka partitions or a RabbitMQ consistent-hash exchange.
+
+## Check questions
+
+1. Which system would you choose for each: order-status events for an ERP, shipping-label generation, a GMV dashboard feed? Use the measured numbers.
+2. Why did 8 Kafka consumers run no faster than 6, while 8 RabbitMQ consumers ran twice as fast as 4?
+3. Kafka delayed 588–1,073 orders behind one slow message; RabbitMQ and BullMQ delayed none. What is the structural reason?
+4. What do Kafka partitions and RabbitMQ's consistent-hash exchange have in common, and what problem do both share?
+5. Why does a retry break order in BullMQ and RabbitMQ, and what does Kafka do instead?
+6. A team wants per-shop order and 8× parallelism with only 20 shops. What is the best they can get, and what would you change in the requirement?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-3-ordering-and-scaling/concept-4-comparison/answers">Worked answers to Q1–Q6</DeepDive>
