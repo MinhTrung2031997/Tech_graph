@@ -1,0 +1,334 @@
+---
+title: "Lab and session quiz: The log"
+description: "Start a single-node Kafka 4.3 (KRaft) in Docker and a small Node.js project, then look inside the log: send keyed orders and watch which partition and offset each one gets, add a partition and see a key move, load 100,000 orders into 1 MiB segments and find offset 50,000 through the index, measure bytes on disk per message for different batch sizes, and read the same topic with three consumer groups."
+type: "how-to"
+tags: ["kafka", "lab", "partitions", "segments", "record-batch", "consumer-groups"]
+status: "draft"
+sources:
+  - "https://hub.docker.com/r/apache/kafka"
+  - "https://kafka.apache.org/documentation/#quickstart"
+  - "https://github.com/confluentinc/confluent-kafka-javascript"
+  - "https://kafka.apache.org/documentation/#log"
+---
+
+<Tldr>
+Every session of the Kafka course uses one Docker container, `mq-kafka` (image `apache/kafka:4.3.2`, KRaft mode, no ZooKeeper), on `localhost:9092`, and one folder of Node.js scripts using the Confluent JavaScript client (`@confluentinc/kafka-javascript` 1.11.0, built on librdkafka 2.16.0). The numbers on these pages came from the same setup run under another container name and port on a shared laptop: byte counts should match yours exactly or closely, times will not. Session 4 (replication) adds a three-broker cluster with its own script.
+</Tldr>
+
+## Setup script
+
+Save as `mq-up.sh` and run `bash mq-up.sh mq 9000 kafka`. It is the Kafka part of the setup script of the message-queue courses; the RabbitMQ and BullMQ courses print their own parts. The broker listens on two ports: `localhost:9092` for your scripts on the host, and `localhost:29092` for the command-line tools inside the container.
+
+```bash
+#!/bin/bash
+# Message-queue courses lab: start a single-node Kafka (KRaft) container.
+# Usage: mq-up.sh <prefix> <port-base> kafka     e.g. mq-up.sh mq 9000 kafka
+#   <prefix>-kafka   host port <base>+92 (mq 9000 -> localhost:9092); in-container CLI uses localhost:29092
+set -e
+P=$1; B=$2
+docker run -d --name $P-kafka --memory 1g -p $((B+92)):9092 \
+  -e KAFKA_HEAP_OPTS="-Xmx512m -Xms512m" -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+  -e KAFKA_LISTENERS=INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093 \
+  -e KAFKA_ADVERTISED_LISTENERS=INTERNAL://localhost:29092,EXTERNAL://localhost:$((B+92)) \
+  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT \
+  -e KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+  -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+  -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 -e KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR=1 \
+  -e KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR=1 -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+  apache/kafka:4.3.2 >/dev/null
+echo "$P-kafka up: localhost:$((B+92)) (host), localhost:29092 (inside the container)"
+```
+
+The replication-factor settings of 1 are needed because there is only one broker; `GROUP_INITIAL_REBALANCE_DELAY_MS=0` makes consumer groups start without the default 3-second wait. The data lives in `/tmp/kafka-logs` inside the container.
+
+A helper for the command-line tools, saved as `k.sh` (`chmod +x k.sh`):
+
+```bash
+#!/bin/bash
+# Run a Kafka CLI tool inside mq-kafka: ./k.sh <tool> [args...]   e.g. ./k.sh topics --list
+T=$1; shift
+case $T in dump-log|storage|metadata-shell) docker exec mq-kafka /opt/kafka/bin/kafka-$T.sh "$@";;
+  *) docker exec mq-kafka /opt/kafka/bin/kafka-$T.sh --bootstrap-server localhost:29092 "$@";; esac
+```
+
+Check: `./k.sh topics --list` prints nothing (or only internal topics) and no error.
+
+## The Node.js project
+
+Create a folder (e.g. `mq-lab`), save this as `package.json` and run `npm install`:
+
+```json
+{
+  "name": "mq-lab",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@confluentinc/kafka-javascript": "1.11.0",
+    "amqplib": "2.4.2",
+    "bullmq": "6.7.10",
+    "ioredis": "5.8.2"
+  }
+}
+```
+
+The Kafka client contains a native librdkafka binary. If npm 11 lists `@confluentinc/kafka-javascript` under "install scripts not yet covered by allowScripts", check that `node -e "require('@confluentinc/kafka-javascript')"` works; if it does not, approve that package's install script and reinstall. The other three packages are for the RabbitMQ and BullMQ courses.
+
+Save this as `lib.mjs` in the same folder. Every script in this course imports it.
+
+```js
+// Shared helpers for the Kafka course lab scripts.
+// BROKER defaults to the lab setup (localhost:9092).
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+export const BROKER = process.env.BROKER ?? 'localhost:9092';
+export const kafka = (extra = {}) =>
+  new KafkaJS.Kafka({ kafkaJS: { brokers: [BROKER], logLevel: KafkaJS.logLevel.ERROR, ...extra } });
+
+const MARKETS = ['shopee', 'tiktok', 'lazada'];
+const STATUSES = ['created', 'paid', 'packed', 'shipped', 'delivered'];
+// A deterministic order event of about 1 KB: same input -> same bytes, so runs are comparable.
+export function order(i, shops = 500) {
+  const items = Array.from({ length: 8 }, (_, k) => ({
+    sku: `SKU-${(i * 7 + k) % 9000 + 1000}`, name: `Product ${(i + k) % 997} variant ${k}`,
+    qty: (i + k) % 3 + 1, price_vnd: ((i * 13 + k * 17) % 400 + 10) * 5000,
+  }));
+  const value = JSON.stringify({
+    order_id: `ORD-${String(i).padStart(9, '0')}`, shop_id: `shop-${i % shops}`,
+    marketplace: MARKETS[i % 3], status: STATUSES[i % 5], currency: 'VND',
+    amount_vnd: items.reduce((s, it) => s + it.qty * it.price_vnd, 0),
+    buyer: { id: `B${(i * 31) % 100000}`, city: ['Ha Noi', 'Ho Chi Minh', 'Da Nang', 'Can Tho'][i % 4],
+      address: `${i % 300 + 1} Nguyen Trai Street, Ward ${i % 20 + 1}, District ${i % 12 + 1}` },
+    shipping: { carrier: ['GHN', 'J&T', 'SPX', 'Ninja Van'][i % 4], tracking: `TRK${String(i * 97).padStart(12, '0')}`, fee_vnd: 15000 + (i % 4) * 5000 },
+    items, created_at: new Date(Date.UTC(2026, 10, 11) + i * 1000).toISOString(),
+  });
+  return { key: `shop-${i % shops}`, value };
+}
+export const sleep = ms => new Promise(r => setTimeout(r, ms));
+export const pct = (arr, p) => { const s = [...arr].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.floor(p / 100 * s.length))]; };
+```
+
+`order(i)` returns the same 939–984-byte JSON for the same `i` (971 bytes on average over 100,000 orders), with key `shop-<i mod 500>` and amounts in whole VND.
+
+## Exercise 1: keys, partitions and offsets (Concept 1)
+
+**Predict:** twelve orders for shops 1–4 on a 3-partition topic. How many land in each partition? Then you add a fourth partition: does any shop move?
+
+```bash
+./k.sh topics --create --topic orders --partitions 3 --replication-factor 1
+./k.sh topics --describe --topic orders
+```
+
+Save as `s1-keys.mjs`:
+
+```js
+// Session 1: send 12 orders for 4 shops and print where each one landed (partition, offset).
+import { kafka, order } from './lib.mjs';
+const producer = kafka().producer();
+await producer.connect();
+for (const i of [1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4].map((s, n) => s + 500 * n)) {
+  const m = order(i);                       // key = shop id, e.g. shop-1
+  const [r] = await producer.send({ topic: 'orders', messages: [m] });
+  console.log(m.key, JSON.parse(m.value).order_id, 'partition', r.partition, 'offset', r.baseOffset);
+}
+await producer.disconnect();
+```
+
+**Run:** `node s1-keys.mjs`, then look at the files:
+
+```bash
+docker exec mq-kafka sh -c 'for p in 0 1 2; do ls -l /tmp/kafka-logs/orders-$p/*.log; done'
+./k.sh dump-log --files /tmp/kafka-logs/orders-0/00000000000000000000.log --print-data-log | cut -c1-300
+```
+
+**Compare:** lab result shop-1 → partition 2, shop-2 → 1, shop-3 → 0, shop-4 → 1 (offsets 0, 1, 2 … per partition); files of 3,081, 6,254 and 3,133 bytes; batches at positions 0, 1042, 2086 in partition 0. Now add a partition and send one more order per shop with `s1-keys2.mjs`:
+
+```js
+// Session 1: after adding a partition, send one more order per shop and print where it lands.
+import { kafka, order } from './lib.mjs';
+const producer = kafka().producer();
+await producer.connect();
+for (const i of [6001, 6002, 6003, 6004]) {
+  const m = order(i);
+  const [r] = await producer.send({ topic: 'orders', messages: [m] });
+  console.log(m.key, 'partition', r.partition, 'offset', r.baseOffset);
+}
+await producer.disconnect();
+```
+
+```bash
+./k.sh topics --alter --topic orders --partitions 4
+node s1-keys2.mjs        # lab: shop-1 -> 2, shop-2 -> 1, shop-3 -> 0, shop-4 -> 0 (moved from 1)
+```
+
+Optional: run `s1-keys.mjs` against a topic name that does not exist (edit `topic`), then `./k.sh topics --describe --topic <name>`: `PartitionCount: 1`, created silently.
+
+## Exercise 2: segments and the index (Concept 2)
+
+**Predict:** 100,000 orders of about 990 bytes, in a topic whose segments roll at 1 MiB. How many segments? How many index entries per segment with 16-record batches?
+
+Save as `s1-load.mjs`:
+
+```js
+// Load N orders into a topic as fast as possible (default batching) and report time.
+// Usage: node s1-load.mjs <topic> <count> [extra librdkafka props as JSON]
+import { kafka, order } from './lib.mjs';
+const [topic, n, extra] = [process.argv[2], +process.argv[3], JSON.parse(process.argv[4] ?? '{}')];
+const producer = kafka().producer({ ...extra });
+await producer.connect();
+const t0 = Date.now();
+const CHUNK = 1000;                             // hand messages to the client 1,000 at a time
+for (let i = 0; i < n; i += CHUNK) {
+  await producer.send({ topic, messages: Array.from({ length: Math.min(CHUNK, n - i) }, (_, k) => order(i + k)) });
+}
+console.log(`${n} messages to ${topic} in ${Date.now() - t0} ms`);
+await producer.disconnect();
+```
+
+**Run:**
+
+```bash
+./k.sh topics --create --topic orders-seg --partitions 1 --replication-factor 1 --config segment.bytes=1048576
+node s1-load.mjs orders-seg 100000 '{"batch.size":16384}'
+docker exec mq-kafka sh -c 'cd /tmp/kafka-logs/orders-seg-0; ls -l | head -8; ls *.log | wc -l; ls -ls *99592*'
+docker exec mq-kafka sh -c 'cd /tmp/kafka-logs/orders-seg-0; ls *.log | sed -n "46,50p"'
+./k.sh dump-log --files /tmp/kafka-logs/orders-seg-0/00000000000000049272.index | grep -A1 "offset: 49999 "
+./k.sh dump-log --files /tmp/kafka-logs/orders-seg-0/00000000000000049272.log | grep -E "baseOffset: 50000 "
+```
+
+**Compare:** lab result 96 segments (base offsets 0, 1048, 2096 …), closed segments of about 1,038,000 bytes with a 520-byte index (65 entries) and a 36-byte time index; the active segment's index shows 10,485,760 bytes but 4 KB allocated. Offset 50,000: segment 49272, index entry `49999 → 713860`, batch `baseOffset: 50000 lastOffset: 50015 count: 16 position: 721836`. Your segment boundaries can differ slightly if your batches differ; the method is the same. Without `batch.size` (the client default of 1,000,000 bytes), each 1,000-message send became one batch and the index files stayed empty: one batch per segment.
+
+## Exercise 3: bytes per message (Concept 3)
+
+**Predict:** 10,000 orders, one per batch vs 16 per batch vs 1,000 per batch. Overhead per message in each case? And for 31-byte messages?
+
+```bash
+for t in rb-1 rb-16 rb-big sm-1 sm-big; do ./k.sh topics --create --topic $t --partitions 1 --replication-factor 1; done
+node s1-load.mjs rb-1 10000 '{"batch.num.messages":1}'
+node s1-load.mjs rb-16 10000 '{"batch.size":16384}'
+node s1-load.mjs rb-big 10000
+```
+
+Save as `s1-small.mjs`:
+
+```js
+// Session 1: 10,000 small stock-level messages (about 30 bytes), one per batch vs batched.
+import { kafka } from './lib.mjs';
+const [topic, extra] = [process.argv[2], JSON.parse(process.argv[3] ?? '{}')];
+const p = kafka().producer(extra); await p.connect();
+let bytes = 0;
+const msgs = Array.from({ length: 10000 }, (_, i) => {
+  const m = { key: `SKU-${1000 + (i % 9000)}`, value: JSON.stringify({ qty: i % 500, wh: 'HCM1' }) };
+  bytes += Buffer.byteLength(m.key) + Buffer.byteLength(m.value); return m;
+});
+for (let i = 0; i < msgs.length; i += 1000) await p.send({ topic, messages: msgs.slice(i, i + 1000) });
+console.log(topic, 'key+value bytes', bytes); await p.disconnect();
+```
+
+```bash
+node s1-small.mjs sm-1 '{"batch.num.messages":1}'
+node s1-small.mjs sm-big
+for t in rb-1 rb-16 rb-big sm-1 sm-big; do
+  echo "$t $(docker exec mq-kafka stat -c %s /tmp/kafka-logs/$t-0/00000000000000000000.log) bytes," \
+       "$(./k.sh dump-log --files /tmp/kafka-logs/$t-0/00000000000000000000.log | grep -c baseOffset) batches"
+done
+```
+
+**Compare:** subtract the key + value bytes (9,786,058 for the orders, 307,800 for the updates) and divide by 10,000. Lab: 70.0, 12.8 and 10.0 bytes per order; 68 and 8 bytes per update.
+
+| Topic | On disk | Batches |
+|---|---|---|
+| rb-1 | 10,486,058 | 10,000 |
+| rb-16 | 9,914,488 | 630 |
+| rb-big | 9,886,028 | 10 |
+| sm-1 | 987,800 | 10,000 |
+| sm-big | 387,770 | |
+
+## Exercise 4: three consumer groups (Concept 4)
+
+**Predict:** two groups each read all 100,000 orders of `orders-seg`. How big is the partition afterwards? A third group joins with the default settings: how many old messages does it get?
+
+Save as `s1-read.mjs`:
+
+```js
+// Session 1: read a whole topic with one consumer group and report count, time and offsets seen.
+// Usage: node s1-read.mjs <topic> <group> <expected-count>
+import { kafka } from './lib.mjs';
+const [topic, groupId, want] = [process.argv[2], process.argv[3], +process.argv[4]];
+const c = kafka().consumer({ kafkaJS: { groupId, fromBeginning: true } });
+await c.connect(); await c.subscribe({ topic });
+let n = 0, first, last, t0;
+await new Promise(done => c.run({
+  eachMessage: async ({ partition, message }) => {
+    t0 ??= Date.now(); n++;
+    first ??= `${partition}:${message.offset}`; last = `${partition}:${message.offset}`;
+    if (n === want) done();
+  },
+}));
+console.log(`${groupId}: ${n} messages in ${Date.now() - t0} ms, first ${first}, last ${last}`);
+await c.disconnect();
+```
+
+`s1-more.mjs` appends 10 orders and `s1-late.mjs` is a group that starts at the end:
+
+```js
+// s1-more.mjs — Session 1: append 10 more orders to orders-seg (offsets 100000-100009).
+import { kafka, order } from './lib.mjs';
+const p = kafka().producer(); await p.connect();
+const r = await p.send({ topic: 'orders-seg', messages: Array.from({ length: 10 }, (_, k) => order(100000 + k)) });
+console.log('appended at base offset', r[0].baseOffset); await p.disconnect();
+```
+
+```js
+// s1-late.mjs — Session 1: a new group that starts at the END of the log (auto.offset.reset = latest).
+import { kafka, order, sleep } from './lib.mjs';
+const c = kafka().consumer({ kafkaJS: { groupId: 'late-joiner', fromBeginning: false } });
+await c.connect(); await c.subscribe({ topic: 'orders-seg' });
+let n = 0; const offsets = [];
+c.run({ eachMessage: async ({ message }) => { n++; offsets.push(message.offset); } });
+await sleep(5000);
+console.log('after 5 s, messages read:', n);
+const p = kafka().producer(); await p.connect();
+await p.send({ topic: 'orders-seg', messages: [order(100010), order(100011)] }); await p.disconnect();
+await sleep(3000);
+console.log('after 2 new orders, messages read:', n, 'offsets', offsets.join(','));
+await c.disconnect();
+```
+
+**Run:**
+
+```bash
+docker exec mq-kafka sh -c 'cat /tmp/kafka-logs/orders-seg-0/*.log | wc -c'
+node s1-read.mjs orders-seg billing 100000
+node s1-read.mjs orders-seg analytics 100000
+docker exec mq-kafka sh -c 'cat /tmp/kafka-logs/orders-seg-0/*.log | wc -c'
+node s1-more.mjs
+./k.sh consumer-groups --describe --all-groups
+node s1-late.mjs
+./k.sh consumer-groups --describe --all-groups
+./k.sh dump-log --offsets-decoder --files /tmp/kafka-logs/__consumer_offsets-9/00000000000000000000.log | grep billing
+```
+
+**Compare:** lab result 99,150,878 bytes before and after; billing 327 ms, analytics 337 ms; lag 10 for both after `s1-more.mjs`; late-joiner 0 messages in 5 s, then offsets 100010 and 100011; billing's commit record `{"offset":100000,…}` in partition 9 (analytics in partition 10).
+
+## Reset
+
+```bash
+for t in orders orders-seg rb-1 rb-16 rb-big sm-1 sm-big; do ./k.sh topics --delete --topic $t; done
+# or remove the broker and all its data:
+docker rm -f mq-kafka
+```
+
+Later sessions start from `bash mq-up.sh mq 9000 kafka`, `k.sh`, `package.json` and `lib.mjs` above.
+
+## Session quiz
+
+1. What is the full address of a message in Kafka, and why is an offset alone not enough?
+2. Twelve orders for four shops landed 3 / 6 / 3 across three partitions. Explain the uneven split.
+3. Why can adding partitions to a topic break per-key ordering, and for how long?
+4. What three files make up a segment, and which one does a fetch for an offset consult first?
+5. Why does the first batch of every segment have no entry in the offset index?
+6. One order per batch cost 70 bytes of overhead, 1,000 per batch 10 bytes. Where do the 70 come from, and what is left at 10?
+7. Two groups read the same 100,000 orders and the log did not change. Where did Kafka record that they had read them?
+8. A new service is deployed with a new `group.id` and processes nothing from the existing topic. Why, and what is the fix?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-1-the-log/lab/answers">Answers to the session quiz</DeepDive>

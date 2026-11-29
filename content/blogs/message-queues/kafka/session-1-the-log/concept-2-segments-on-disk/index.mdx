@@ -1,0 +1,260 @@
+---
+title: "Concept 2: Segments, and how Kafka finds an offset"
+description: "A partition is a directory of segment files named after their first offset. With segment.bytes = 1 MiB, 100,000 orders became 96 segments of about 1,038,000 bytes, each with a .log, a sparse .index (65 entries of 8 bytes, one per 16-record batch) and a .timeindex. Reading offset 50,000 takes three lookups: the segment whose base offset is the largest one not above 50,000 (49272), the index entry just below it (49999 at byte 713,860), then a short scan to the batch at byte 721,836."
+type: "concept"
+tags: ["kafka", "segments", "log", "index", "timeindex", "storage"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#log"
+  - "https://kafka.apache.org/documentation/#topicconfigs_segment.bytes"
+  - "https://kafka.apache.org/documentation/#topicconfigs_index.interval.bytes"
+  - "https://kafka.apache.org/documentation/#design_filesystem"
+---
+
+<Tldr>
+A partition is not one file but a directory of **segments**. Each segment is a `.log` file holding record batches, plus a `.index` (offset → byte position) and a `.timeindex` (timestamp → offset). The file name is the segment's **base offset**, its first offset, padded to 20 digits. New batches are appended only to the newest, **active** segment; when the next batch would push it past `segment.bytes` (1 GiB by default, 1 MiB in this lab), Kafka **rolls** a new segment. Measured with 100,000 orders in one partition: **96 segments** of about 1,038,000 bytes, each with **65 index entries** of 8 bytes, one per batch of 16 records. The index is **sparse**: a new entry only after `index.interval.bytes` (4096) bytes of log. Finding offset 50,000 = pick segment `00000000000000049272`, find index entry `49999 → 713,860`, scan forward one batch to **byte 721,836**, where the batch for offsets 50,000–50,015 starts.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Segment | One piece of a partition: `<base offset>.log` + `.index` + `.timeindex` (+ a `.snapshot` of producer state) |
+| Base offset | The first offset stored in a segment, used as its file name: `00000000000000049272.log` starts at offset 49,272 |
+| Active segment | The newest segment, the only one written to. Older segments are closed and never change again |
+| Roll | Closing the active segment and opening a new one, when it reaches `segment.bytes` or `segment.ms` (7 days) |
+| `.index` | Offset index: pairs of (offset, byte position in the `.log`), 8 bytes per entry (4 + 4, both relative to the base) |
+| `.timeindex` | Time index: pairs of (timestamp, offset), 12 bytes per entry; used to find "the first message at or after 10:00" |
+| Sparse | Not every batch is indexed: a new entry is written once `index.interval.bytes` (4,096) bytes of log have been appended since the last one |
+| Record batch | The unit Kafka writes and reads: a header plus one or more records (Concept 3) |
+| **✓ / ✗** | Contains the wanted offset / does not, keep scanning |
+
+The lab topic `orders-seg` has one partition and `segment.bytes = 1048576`. After loading 100,000 orders in batches of 16 records (`batch.size` = 16,384 bytes), its directory looked like this:
+
+```text
+-rw-r--r--      520  00000000000000000000.index
+-rw-r--r--  1038278  00000000000000000000.log
+-rw-r--r--       36  00000000000000000000.timeindex
+-rw-r--r--      520  00000000000000001048.index
+-rw-r--r--  1038879  00000000000000001048.log
+-rw-r--r--       10  00000000000000001048.snapshot
+-rw-r--r--       36  00000000000000001048.timeindex
+...                                                     96 segments in total
+-rw-r--r-- 10485760  00000000000000099592.index         <- active: preallocated 10 MiB, 4 KB really used
+-rw-r--r--   404181  00000000000000099592.log
+-rw-r--r-- 10485756  00000000000000099592.timeindex
+```
+
+The `.log` files together held **99,150,878 bytes** for 100,000 messages. The 10 MiB index files of the active segment are sparse files (`ls -s` showed 4 KB allocated); Kafka trims them to their real size when the segment rolls, which is why the closed segments show 520 bytes.
+
+## Writing: append, and roll when full
+
+<Flow
+  title="Kafka: appending batches to partition orders-seg-0"
+  height={330}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'batches of 16 records', x: 20, y: 30, w: 180 },
+    { id: 'broker', label: 'Broker', sub: 'partition orders-seg-0', x: 20, y: 160, w: 180 },
+    { id: 'check', label: 'Fits in segment?', sub: 'size + batch vs 1 MiB', x: 290, y: 160, w: 190 },
+    { id: 'fit', label: '✓ Fits', sub: 'append at end', x: 290, y: 30, w: 190 },
+    { id: 'full', label: '✗ Would overflow', sub: 'roll first', x: 290, y: 270, w: 190 },
+    { id: 'seg0', label: '…000000.log', sub: 'offsets 0-1047', x: 580, y: 30, w: 190 },
+    { id: 'idx', label: '…000000.index', sub: '0 entries', x: 580, y: 160, w: 190 },
+    { id: 'seg1', label: '…001048.log', sub: 'not created', x: 580, y: 270, w: 190 },
+  ]}
+  edges={[
+    { id: 'p-b', from: 'producer', to: 'broker', label: 'batch' },
+    { id: 'b-c', from: 'broker', to: 'check' },
+    { id: 'c-fit', from: 'check', to: 'fit' },
+    { id: 'c-full', from: 'check', to: 'full' },
+    { id: 'fit-seg0', from: 'fit', to: 'seg0' },
+    { id: 'fit-idx', from: 'fit', to: 'idx', quiet: true },
+    { id: 'full-seg1', from: 'full', to: 'seg1' },
+  ]}
+  cases={[
+    {
+      title: 'Append to the active segment',
+      path: 'producer → broker → fits ✓ → appended at the end of …000000.log → index entry once 4,096 bytes passed ✓',
+      summary: 'Batches are appended in order; the index gets one entry per 4 KB of log at most.',
+      steps: [
+        {
+          title: 'First batch: offsets 0-15',
+          note: 'The first batch (16 records, 15,574 bytes) goes to byte 0 of 00000000000000000000.log. No index entry yet: an entry is written before a batch only when more than 4,096 bytes were appended since the last entry, and nothing was appended before this one.',
+          active: ['producer', 'broker', 'check', 'fit', 'seg0'],
+          edges: ['p-b', 'b-c', 'c-fit', 'fit-seg0'],
+          subs: { seg0: '✓ 0-15 @0', check: '15,574 of 1 MiB' },
+        },
+        {
+          title: 'Second batch: offsets 16-31',
+          note: 'The second batch starts at byte 15,574. 15,574 bytes > 4,096 since the last entry, so the broker writes index entry (offset 31, position 15,574): the batch\'s last offset and where the batch starts.',
+          active: ['broker', 'check', 'fit', 'seg0', 'idx'],
+          edges: ['b-c', 'c-fit', 'fit-seg0', 'fit-idx'],
+          subs: { seg0: '✓ 16-31 @15,574', idx: '31 → 15,574' },
+        },
+        {
+          title: '66 batches later',
+          note: 'Batches of about 15.9 KB keep coming; each one is more than 4,096 bytes, so every batch except the first gets an entry: 66 batches, 65 entries × 8 bytes = 520 bytes of index. The log holds offsets 0-1047 in 1,038,278 bytes.',
+          active: ['seg0', 'idx'],
+          subs: { seg0: '0-1047, 1,038,278 B', idx: '65 entries, 520 B' },
+        },
+      ],
+    },
+    {
+      title: 'Segment full: roll',
+      path: 'next batch: 1,038,278 + ~15,900 > 1,048,576 ✗ → roll ✓ → new …001048.log, index and timeindex → batch appended at byte 0',
+      summary: 'The new segment is named after the next offset to be written.',
+      subs: { seg0: '0-1047, 1,038,278 B', idx: '65 entries, 520 B' },
+      steps: [
+        {
+          title: 'The next batch does not fit',
+          note: 'Offset 1048 arrives in a batch of about 15,900 bytes. 1,038,278 + 15,900 exceeds segment.bytes = 1,048,576, so the broker will not append it here.',
+          active: ['producer', 'broker', 'check', 'full'],
+          edges: ['p-b', 'b-c', 'c-full'],
+          subs: { check: '✗ 1,054,178 > 1 MiB' },
+        },
+        {
+          title: 'Roll: a new segment named 1048',
+          note: '00000000000000000000.* is closed for good: its index is trimmed from the preallocated 10 MiB to 520 bytes. A new 00000000000000001048.log, .index and .timeindex are created, plus a .snapshot of producer state. 100,000 orders produced 96 segments this way.',
+          active: ['full', 'seg1', 'seg0'],
+          edges: ['full-seg1'],
+          subs: { seg1: '✓ 1048- @0', seg0: 'closed, read-only' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Reading: from an offset to a byte position
+
+<Flow
+  title="Kafka: a fetch for offset 50,000 in orders-seg-0"
+  height={380}
+  nodes={[
+    { id: 'consumer', label: 'Consumer', sub: 'fetch offset 50,000', x: 20, y: 20, w: 180 },
+    { id: 'segs', label: 'Segment list', sub: '96 base offsets', x: 20, y: 160, w: 180 },
+    { id: 'segpick', label: 'Segment 49272', sub: 'largest base ≤ target', x: 20, y: 300, w: 180 },
+    { id: 'index', label: '…049272.index', sub: '65 entries', x: 290, y: 20, w: 190 },
+    { id: 'b0', label: 'Batch @0', sub: 'offsets 49272-49287', x: 580, y: 20, w: 190 },
+    { id: 'b1', label: 'Batch @713,860', sub: 'offsets 49984-49999', x: 580, y: 120, w: 190 },
+    { id: 'b2', label: 'Batch @721,836', sub: 'offsets 50000-50015', x: 580, y: 220, w: 190 },
+    { id: 'miss', label: '✗ Not here', sub: 'skip by batch size', x: 290, y: 170, w: 190 },
+    { id: 'hit', label: '✓ Found', sub: 'send from here', x: 580, y: 320, w: 190 },
+  ]}
+  edges={[
+    { id: 'c-s', from: 'consumer', to: 'segs' },
+    { id: 's-p', from: 'segs', to: 'segpick' },
+    { id: 'p-i', from: 'segpick', to: 'index' },
+    { id: 'i-b1', from: 'index', to: 'b1', quiet: true },
+    { id: 'i-b0', from: 'index', to: 'b0', quiet: true },
+    { id: 'b1-miss', from: 'b1', to: 'miss', quiet: true },
+    { id: 'b1-b2', from: 'b1', to: 'b2', quiet: true },
+    { id: 'b2-hit', from: 'b2', to: 'hit' },
+  ]}
+  cases={[
+    {
+      title: 'Offset 50,000: index entry, then one batch scan',
+      path: 'segment list ✓ 49272 → index ✓ floor entry 49999 @713,860 → batch 49984-49999 ✗ → batch @721,836 ✓ contains 50,000',
+      summary: 'Two in-memory lookups and one short scan, whatever the size of the partition.',
+      steps: [
+        {
+          title: 'Pick the segment',
+          note: 'The broker keeps the base offsets of all 96 segments in a sorted map. The largest base offset not above 50,000 is 49,272 (the next one is 50,320), so offset 50,000 is in 00000000000000049272.log.',
+          code: '... 00000000000000048224.log  00000000000000049272.log  00000000000000050320.log ...',
+          active: ['consumer', 'segs', 'segpick'],
+          edges: ['c-s', 's-p'],
+          subs: { segpick: '✓ base 49,272' },
+        },
+        {
+          title: 'Look up the index',
+          note: 'Binary search in the segment\'s 65 index entries for the largest offset not above 50,000: entry (49999, 713,860). The next entry is (50015, 721,836). The index file is memory-mapped, so this costs no disk read when hot.',
+          code: 'kafka-dump-log.sh --files 00000000000000049272.index\noffset: 49999 position: 713860\noffset: 50015 position: 721836',
+          active: ['segpick', 'index'],
+          edges: ['p-i'],
+          subs: { index: '✓ 49999 → 713,860' },
+        },
+        {
+          title: 'Batch at 713,860: not it',
+          note: 'The batch that starts at byte 713,860 holds offsets 49,984-49,999: the index stores each batch\'s last offset. 49,999 is below 50,000, so the broker skips the batch using the size in its header, without reading the records.',
+          active: ['index', 'b1', 'miss'],
+          edges: ['i-b1', 'b1-miss'],
+          subs: { b1: '✗ last 49,999' },
+        },
+        {
+          title: 'Batch at 721,836: found',
+          note: 'The next batch, at byte 721,836, is baseOffset 50000 lastOffset 50015 count 16 (15,818 bytes). The broker sends from this position; the client drops nothing here because 50,000 is the batch\'s first record. The first record is ORD-000050000.',
+          code: 'baseOffset: 50000 lastOffset: 50015 count: 16 position: 721836 size: 15818',
+          active: ['b2', 'hit'],
+          edges: ['b1-b2', 'b2-hit'],
+          subs: { b2: '✓ 50000-50015', hit: '✓ ORD-000050000' },
+        },
+      ],
+    },
+    {
+      title: 'Offset 49,272: below the first index entry',
+      path: 'segment list ✓ 49272 → index ✗ no entry ≤ 49,272 (first is 49303) → start at byte 0 → batch @0 ✓ contains 49,272',
+      summary: 'The first batch of a segment is never indexed; position 0 is the fallback.',
+      steps: [
+        {
+          title: 'Same segment, no index entry',
+          note: 'Offset 49,272 is the segment\'s base offset. The first index entry is (49303, 15,919): nothing in the index is at or below 49,272, so the lookup returns the start of the file, byte 0.',
+          active: ['consumer', 'segs', 'segpick', 'index'],
+          edges: ['c-s', 's-p', 'p-i'],
+          subs: { segpick: '✓ base 49,272', index: '✗ none ≤ 49,272 → @0' },
+        },
+        {
+          title: 'Batch at 0 contains it',
+          note: 'The batch at byte 0 holds offsets 49,272-49,287 (16 records, 15,919 bytes): found without scanning.',
+          active: ['index', 'b0', 'hit'],
+          edges: ['i-b0'],
+          subs: { b0: '✓ 49272-49287', hit: '✓ ORD-000049272' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Why this layout
+
+| Property | Consequence |
+|---|---|
+| Appends only, to one file per partition | Sequential disk writes; no in-place updates, no B-tree page splits |
+| Closed segments never change | Retention deletes whole segment files (Session 5); a closed segment can be copied or tiered as a file |
+| Sparse index, one entry per 4 KB | 100,000 messages needed about 6,240 entries (65 × 96), 50 KB, small enough to stay memory-mapped |
+| Lookup = segment + index + short scan | The cost of reading offset 50,000 does not grow with the partition's size |
+| Reads return whole batches | A fetch from the middle of a batch returns the batch from its start; the client skips records below the requested offset |
+
+<Pitfall>
+`segment.bytes` defaults to **1 GiB**. On a low-traffic topic, the active segment can stay open for days, and retention can only delete closed segments, so data lives longer than `retention.ms` says. The roll also happens after `segment.ms` (7 days by default); Session 5 measures the effect on retention.
+</Pitfall>
+
+## Real-world scenario: replaying yesterday's TikTok orders
+
+A bug in the stock-sync consumer mis-handled orders for six hours. The fix is deployed, and the team wants to re-read the topic from 02:00 yesterday. Kafka finds the start without scanning: the **time index** maps 02:00 to an offset in each partition, then the offset index and a short scan find the byte position, as in the flow above. The consumer group's offsets are reset to those positions (`kafka-consumer-groups.sh --reset-offsets --to-datetime`, Session 5) and the consumer re-processes six hours of orders. This only works because reading never removed anything (Concept 4) and the segments for yesterday are still within retention.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 3 | What is inside one record batch, and its overhead in bytes |
+| Concept 4 | Reading never changes these files |
+| [Session 5](/blogs/message-queues/kafka/session-5-retention-and-compaction/lab) | Retention and compaction work segment by segment |
+| [Storage: PostgreSQL WAL](/blogs/databases/replication/session-1-how-replication-works/concept-1-postgresql-wal-streaming) | The WAL is the same idea, a log of segments named by position, but a database recycles it once data files are safe |
+
+## Key takeaways
+
+1. A partition is a directory of segments, each named after its first offset.
+2. Only the active segment is written; it rolls at `segment.bytes` (1 GiB default) or `segment.ms` (7 days).
+3. The `.index` maps offsets to byte positions sparsely, about one entry per 4 KB of log (one per 16-record batch here).
+4. Finding any offset = segment by base offset, index floor entry, short scan by batch sizes.
+5. Closed segments are immutable files; deletion and tiering work on whole segments.
+
+## Check questions
+
+1. Offset 50,000 was found in `00000000000000049272.log`. How did the broker know, without opening any file?
+2. The segment's index had 65 entries for 66 batches. Which batch had no entry, and why?
+3. Why did the active segment's `.index` file show 10,485,760 bytes while closed ones showed 520?
+4. The index entry said `49999 → 713,860`, yet offset 50,000 was at byte 721,836. Walk through what the broker did between the two.
+5. With the default `index.interval.bytes = 4096` and 1-record batches of about 1 KB, roughly how many index entries would a 1 MiB segment get?
+6. Why does Kafka roll segments at all, instead of one file per partition?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-1-the-log/concept-2-segments-on-disk/answers">Worked answers to Q1–Q6</DeepDive>
