@@ -1,0 +1,67 @@
+---
+title: "Answers: A quorum queue confirms after a majority"
+description: "Worked answers to the Session 4 Concept 2 check questions."
+companion: "answers"
+tags: ["rabbitmq", "quorum-queue", "raft", "answers"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/quorum-queues"
+  - "https://www.rabbitmq.com/docs/nack#reject-vs-nack"
+---
+
+<Tldr>
+"Confirmed" on a quorum queue means "on disk on a majority". Everything else (failover without loss, waiting without a majority, the extra latency) follows from that one rule.
+</Tldr>
+
+## Q1. Who must have the message
+
+**Question:** a client is connected to r2 and the leader is r1. Which nodes must have written a message before the client gets its confirm?
+
+The leader r1 and at least one follower: r1 plus r2, or r1 plus r3. The node the client is connected to does not matter; r2 only proxies the publish to the leader and the confirm back. If r2 happens to be the fast follower, it is part of the majority; if r3 answers first, the commit does not wait for r2.
+
+> **Common mistake:** thinking the confirm waits for all three nodes. It waits for a majority; the slowest follower catches up afterwards.
+
+## Q2. 317 ms, nothing lost
+
+**Question:** why did killing the leader cost 317 ms of waiting but no lost message?
+
+Every confirmed message was already on a majority, so at least one of the two survivors had it. Raft only elects a candidate whose log is at least as up to date as the voter's, so the new leader (r3, term 2) had every committed entry. The 317 ms is the time to notice the leader was gone (here instantly, because the killed container's connections reset), run the election and resume committing. Messages that were sent but not yet confirmed at the moment of the kill might have to be published again; in this run none were lost or nacked.
+
+> **Common mistake:** expecting the 317 ms in every failure. A crashed process is detected at once; a silent network loss is detected by timeouts (seconds, or about a minute for the inter-node connection, see Session 6).
+
+## Q3. Why the queue waits
+
+**Question:** with r1 and r2 stopped, a publish through r3 got no answer for 15 s. Why does the queue not just nack it, and what should the publisher do?
+
+r3 alone is a minority: it cannot know whether r1 and r2 are dead or just unreachable and still serving clients with their own majority. Committing on r3 could create a conflicting history, so Raft does not commit, and RabbitMQ keeps the publish pending in case the majority returns, which it did here (confirmed 3.65 s after r2 started). The publisher must not wait forever: set a confirm timeout (for example 5–10 s), treat a timeout like a nack, keep the message, and publish again later, preferably through another node. Use a message id so the consumer can drop the duplicate if the first copy did get through.
+
+> **Common mistake:** `await ch.waitForConfirms()` without a timeout in a request handler. During a majority loss every request hangs.
+
+## Q4. Sequential vs batched
+
+**Question:** why was one sequential confirm about 7 times slower than on a classic queue, while batched throughput was only about 2.5 times lower (31,304 vs 80,005 msg/s)?
+
+A sequential confirm pays the whole round trip for one message: leader write and fsync, network to the followers, their writes, the acknowledgement back. That is about 3.4 ms against 0.49 ms for a single-node write. With 1,000 messages in flight, the leader batches many entries into one WAL write and one replication message, so the fixed cost is shared: the throughput gap shrinks to about 2.5 times.
+
+| Pattern | Classic | Quorum | Ratio |
+|---|---|---|---|
+| One at a time | 0.49 ms each | 3.4 ms each | about 7× |
+| 1,000 in flight | 80,005 msg/s | 31,304 msg/s | about 2.5× |
+
+> **Common mistake:** benchmarking quorum queues with one message in flight and concluding they are too slow. Publish with a window of unconfirmed messages.
+
+## Q5. Never silently dropped
+
+**Question:** a consumer that crashed on a message saw `x-delivery-count` 1 to 20, then the message disappeared. Where would it have gone with a dead-letter exchange, and how do you make sure it is never silently dropped?
+
+With `x-dead-letter-exchange` (argument or policy), the 21st failure dead-letters it with reason `delivery_limit` to that exchange, and from there to a parking queue that a person or a repair job reads. The quorum queue documentation recommends a dead-letter configuration on every quorum queue for this reason. To make the hand-over itself safe, use `x-dead-letter-strategy: at-least-once` with `x-overflow: reject-publish`; with the default at-most-once, a message dead-lettered to a target that refuses it is lost (measured in Session 5).
+
+> **Common mistake:** raising `x-delivery-limit` to -1 (unlimited) to "never lose messages". A real poison message then loops forever and blocks the consumer.
+
+## Q6. The 4.3 nack change
+
+**Question:** after upgrading from 4.2 to 4.3, a worker that calls `nack(msg, false, true)` on bad messages spins at full CPU. What changed, and what is the fix?
+
+Before 4.3, a requeue through `basic.nack` counted towards the delivery limit, so a bad message was dropped or dead-lettered after 20 tries. Since 4.3 the limit is based on `delivery-count`, which `basic.nack` does not increment (only crashes, `basic.reject` and AMQP 1.0 `modified` with `delivery-failed`). The message is redelivered as fast as the worker can nack it: 3,335 times in 5 s in the lab. Fix: use `basic.reject(msg, true)` for "this delivery failed", or `nack(msg, false, false)` to dead-letter immediately, and add a back-off (Session 5: 4.3's delayed retry).
+
+> **Common mistake:** assuming `nack` and `reject` are the same call with a different name. Since 4.3 they differ in exactly the way poison handling depends on.

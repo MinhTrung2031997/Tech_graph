@@ -1,0 +1,191 @@
+---
+title: "Concept 1: A classic queue lives on one node"
+description: "A durable classic queue is one Erlang process on one node, with its messages in that node's files: 100,000 persistent 1 KB messages took 119 MB in 25 index (.qi) and 25 segment (.qs) files, about 1.2 KB per message; 8 KB messages went to the shared message store instead. With that node stopped, the queue answered 404 from every other node and 8,583 publishes were nacked in 9 s; after the restart all 6,123 confirmed messages were back. Recovery took 141 ms after a clean stop and 4,654 ms after a crash."
+type: "concept"
+tags: ["rabbitmq", "classic-queue", "durability", "persistence", "cluster"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/classic-queues"
+  - "https://www.rabbitmq.com/docs/persistence-conf"
+  - "https://www.rabbitmq.com/docs/queues#durability"
+  - "https://www.rabbitmq.com/docs/ha"
+---
+
+<Tldr>
+A **classic queue** is one Erlang process on one node (its **home node**), and its messages are in that node's files only. Clustering does not copy them: the other nodes know the queue exists (the metadata is cluster-wide), but they hold none of its messages. Measured on a three-node RabbitMQ 4.3.8 cluster: 100,000 persistent 1 KB messages took **119 MB** in the queue's own directory (25 `.qi` index files of 131,136 bytes and 25 `.qs` segment files of about 4.93 MB, roughly **1.2 KB per message**); 10,000 messages of 8 KB went to the node-wide `msg_store_persistent` (80 MB in 16 MB `.rdq` files) instead. With the home node stopped, every other node answered **404 NOT_FOUND** and a confirming publisher got **8,583 nacks in 9 s**. Nothing confirmed was lost: after the restart all **6,123** confirmed messages were there. Recovery took **141 ms** after a clean stop and **4,654 ms** after `docker kill`, because the message store rebuilt its indices. Mirrored classic queues (`ha-mode`) are gone in 4.x: the policy is rejected.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Classic queue | The original queue type: one process, one node, FIFO, no replication. Version 2 (`INDEX: v2`) is the only storage format in 4.x |
+| Home node | The node that runs the queue process and holds its files. By default, the node the declaring client was connected to |
+| Durable queue | The queue's definition survives a restart. Non-durable, non-exclusive queues are refused in 4.3 (see below) |
+| Persistent message | `delivery_mode = 2` (`persistent: true` in amqplib): written to disk before the confirm. Transient messages are dropped at restart |
+| `.qi` file | Per-queue index segment: 4,096 entries of 32 bytes plus a 64-byte header = 131,136 bytes |
+| `.qs` file | Per-queue store segment: the bodies of messages smaller than 4 KB, embedded next to the index |
+| `msg_store_persistent` | One store per vhost and node, for larger bodies, in 16 MB `.rdq` files; queues keep only a reference |
+| Publisher confirm | The broker's ack (or nack) for one published message, sent once it is safely enqueued |
+| **✓ / ✗** | Step succeeded / failed or refused |
+
+The queue's directory names its owner in a small text file:
+
+```text
+$ cat .../msg_stores/vhosts/628WB79CIFDYO9LJI6DKMI09L/queues/BZZDGZY0I4MOVB8XEGCJUC6ZJ/.queue_name
+VHOST: /
+QUEUE: orders.classic
+INDEX: v2
+```
+
+## Where a message goes, and what a node failure does
+
+<Flow
+  title="Classic queue orders.classic on node r1"
+  height={350}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: 'confirm mode', x: 20, y: 20, w: 170 },
+    { id: 'q', label: 'orders.classic', sub: 'queue process on r1', x: 300, y: 20, w: 180 },
+    { id: 'r2', label: 'Node r2', sub: 'metadata only', x: 580, y: 20, w: 200 },
+    { id: 'ack', label: 'Confirm ✓ ack', sub: 'message is on disk', x: 20, y: 150, w: 170 },
+    { id: 'files', label: '.qi + .qs files', sub: 'r1 disk, per queue', x: 300, y: 150, w: 180 },
+    { id: 'store', label: 'msg_store_persistent', sub: 'r1 disk, 16 MB .rdq', x: 580, y: 150, w: 200 },
+    { id: 'nack', label: 'Confirm ✗ nack', sub: 'not enqueued', x: 20, y: 280, w: 170 },
+    { id: 'down', label: '✗ r1 down', sub: 'queue unavailable', x: 580, y: 280, w: 200 },
+  ]}
+  edges={[
+    { id: 'pub-q', from: 'pub', to: 'q', label: 'publish' },
+    { id: 'q-files', from: 'q', to: 'files', label: 'body < 4 KB' },
+    { id: 'q-store', from: 'q', to: 'store', label: 'body ≥ 4 KB' },
+    { id: 'q-ack', from: 'q', to: 'ack', quiet: true },
+    { id: 'q-nack', from: 'q', to: 'nack', quiet: true },
+    { id: 'r2-q', from: 'r2', to: 'q', label: 'route' },
+    { id: 'q-down', from: 'q', to: 'down', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'A 1 KB persistent message',
+      path: 'publisher → orders.classic on r1 ✓ → body embedded in .qs ✓ → confirm ✓ ack',
+      summary: 'Small bodies stay in the queue\'s own files: about 1.2 KB on disk per 1 KB message.',
+      subs: { files: 'empty', store: 'empty' },
+      steps: [
+        {
+          title: 'Publish with confirms',
+          note: '100,000 messages of 1 KB, persistent, at most 1,000 unconfirmed at a time, through a connection to r1. First run 2,185 ms (45,770 msg/s); median of 3 later runs 80,005 msg/s. The host is shared with other labs, so the spread is large.',
+          code: "await ch.assertQueue('orders.classic', { durable: true, arguments: { 'x-queue-type': 'classic' } });\nch.publish('', 'orders.classic', body, { persistent: true }, (err) => { /* confirm */ });",
+          active: ['pub', 'q'],
+          edges: ['pub-q'],
+        },
+        {
+          title: 'Index entry plus embedded body',
+          note: 'Each message got a 32-byte entry in a .qi index segment and its body in the matching .qs segment. 100,000 messages filled 25 + 25 files: 0.qi … 24.qi at 131,136 bytes (4,096 entries) and 0.qs … 24.qs at about 4.93 MB, 119 MB in total. The shared message store stayed at 0 bytes.',
+          active: ['q', 'files'],
+          edges: ['q-files'],
+          subs: { files: '25 + 25 files, 119 MB' },
+        },
+        {
+          title: 'Confirm',
+          note: 'The ack goes back once the message is written to disk. The queue reported 100,000 messages, all of them on r1 only.',
+          active: ['q', 'ack'],
+          edges: ['q-ack'],
+          subs: { ack: '100,000 acks' },
+        },
+      ],
+    },
+    {
+      title: 'An 8 KB message',
+      path: 'publisher → orders.classic ✓ → body ≥ 4 KB → msg_store_persistent ✓ → only a reference in .qi → confirm ✓',
+      summary: 'Bodies of 4 KB and more are stored once per node and referenced by the queue.',
+      steps: [
+        {
+          title: 'Large bodies go to the shared store',
+          note: '10,000 messages of 8 KB into a new queue orders.big: msg_store_persistent grew to 80 MB (0.rdq … 4.rdq, 16 MB each) while the queue\'s own directory was 328 KB, its index only. 2,701 ms for the 10,000.',
+          active: ['pub', 'q', 'store'],
+          edges: ['pub-q', 'q-store'],
+          subs: { store: '80 MB in 5 × 16 MB' },
+        },
+        {
+          title: 'Confirm',
+          note: 'Same confirm as before. The threshold is the default queue_index_embed_msgs_below = 4096 bytes.',
+          active: ['q', 'ack'],
+          edges: ['q-ack'],
+        },
+      ],
+    },
+    {
+      title: 'The home node r1 stops',
+      path: 'client on r2 → route ✓ → orders.classic ✗ r1 down → 404 / confirm ✗ nack → r1 restarts → messages back ✓',
+      summary: 'Another node cannot serve the queue: it only knows the queue exists.',
+      subs: { files: '6,123 messages', q: 'queue process on r1' },
+      steps: [
+        {
+          title: 'r1 is killed during a publish loop',
+          note: 'A publisher on r2 sent one message at a time and waited for each confirm: 6,123 confirms in the first 3 s (about 0.49 ms each), then docker kill mqr2-r1.',
+          active: ['r2', 'q', 'down'],
+          edges: ['r2-q', 'q-down'],
+          subs: { q: '✗ process gone', down: '✗ r1 down' },
+        },
+        {
+          title: 'Every publish is nacked',
+          note: 'r2 knows the queue but has no copy, so it nacked each publish within about 1 ms: 8,583 nacks in the next 9 s. queue.declare through r2 failed with 404 NOT_FOUND - failed to perform operation on queue \'orders.cf\' in vhost \'/\' due to timeout. After a clean stop the text was ... process is stopped by supervisor.',
+          active: ['r2', 'q', 'nack'],
+          edges: ['r2-q', 'q-nack'],
+          subs: { nack: '8,583 nacks in 9 s' },
+        },
+        {
+          title: 'r1 restarts',
+          note: 'docker start mqr2-r1: the queue came back with exactly 6,123 messages: every confirmed message, nothing more. After a clean docker stop, recovery of the classic queues took 141 ms; after docker kill the log said Message store ... rebuilding indices from scratch and recovery took 4,654 ms.',
+          code: 'docker exec mqr2-r1 rabbitmqctl list_queues name type messages\n# orders.cf  classic  6123',
+          active: ['q', 'files', 'ack'],
+          edges: ['q-files'],
+          subs: { q: '✓ recovered on r1', down: 'r1 running again', files: '6,123 messages' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Durable, persistent and what 4.3 refuses
+
+| Test | Result |
+|---|---|
+| 1,000 persistent + 1,000 transient messages in a durable queue, node restarted | 1,000 messages left: the transient ones are dropped at restart |
+| Declaring a non-durable, non-exclusive queue | Refused with a connection error: ``Feature `transient_nonexcl_queues` is deprecated. By default, this feature is not permitted anymore.`` |
+| Setting a mirroring policy with `"ha-mode": "all"` | Rejected: the `ha-mode` key is reported as one of the *not recognised policy settings*; classic mirrored queues were removed in 4.0 |
+| Home node down | 404 for declare and consume, nack for publish, from every other node |
+
+<Pitfall>
+A three-node cluster does not make a classic queue highly available. The queue still has one home node, and the cluster only spreads the risk: lose r1 and every classic queue whose home is r1 is unavailable until r1 is back. If the disk of r1 is lost, those messages are gone. For data that must survive a node, use a quorum queue (Concept 2) or a stream (Concept 3).
+</Pitfall>
+
+## Real-world scenario: a node reboot stops the label printer
+
+A brand's warehouse integration reads `shipping.labels`, a classic queue declared years ago by a service that happened to connect to node 1. During a routine OS patch, node 1 reboots. For the 40 seconds it is down, the order service gets nacks on every publish to `shipping.labels`, and the label service's consumer is cancelled with a 404. Nothing is lost (the messages were persistent and confirmed), but packing stops during the 11.11 morning wave. The other queues, on nodes 2 and 3, kept working. The fix is to declare the queue as quorum (`x-queue-type: quorum`), which needs a new queue name or a migration, since a queue's type cannot be changed in place. Before any planned restart, `rabbitmq-diagnostics check_if_node_is_quorum_critical` and a list of classic queues by node (`rabbitmqctl list_queues name type leader`) show what the reboot will take offline.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | The same node failure with a quorum queue: a 317 ms pause instead of an outage |
+| Concept 4 | Throughput and latency of the three queue types on the same workload |
+| [Session 2 lab](/blogs/message-queues/rabbitmq/session-2-publishing/lab) | Persistent messages and publisher confirms in detail |
+| [Session 4 lab](/blogs/message-queues/rabbitmq/session-4-queue-types/lab) | Exercise 1 fills and inspects the files, then stops the home node |
+
+## Key takeaways
+
+1. A classic queue is one process on one node; the other cluster nodes hold none of its messages.
+2. 1 KB persistent messages take about 1.2 KB on disk in the queue's own `.qi`/`.qs` files; bodies of 4 KB or more go to the shared `msg_store_persistent`.
+3. With the home node down, the queue is unavailable from every node: 404 for consumers, nack for publishers.
+4. Confirmed persistent messages survive a crash: 6,123 confirmed, 6,123 recovered. Transient messages do not survive a restart.
+5. 4.x refuses mirroring policies and non-durable shared queues: replication now means quorum queues or streams.
+
+## Check questions
+
+1. A cluster has three nodes. Where are the messages of a classic queue declared through node 2, and what does node 3 know about it?
+2. 100,000 messages of 1 KB took 119 MB. Which files hold them, and why are `.qi` files exactly 131,136 bytes?
+3. Why did 10,000 messages of 8 KB leave the queue's directory almost empty?
+4. With the home node down, a publisher on another node got nacks within about 1 ms each. Why a nack and not a silent drop, and what should the publisher do with them?
+5. A durable queue had 1,000 persistent and 1,000 transient messages before a restart. How many after, and why?
+6. Recovery took 141 ms after `docker stop` and 4,654 ms after `docker kill`. What is different about the second case?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-4-queue-types/concept-1-classic-queues/answers">Worked answers to Q1–Q6</DeepDive>

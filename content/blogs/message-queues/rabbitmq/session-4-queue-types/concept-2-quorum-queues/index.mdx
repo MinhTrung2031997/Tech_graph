@@ -1,0 +1,233 @@
+---
+title: "Concept 2: A quorum queue confirms after a majority"
+description: "A quorum queue is a Raft group with a leader and followers on three nodes; a message is confirmed once two of three have it on disk. Killing the leader during a publish loop paused confirms for 317 ms, lost nothing (3,544 of 3,544) and moved leadership to another node in term 2. With two of three nodes down the publish waited without error for 15 s and was confirmed 3.65 s after a second node returned. The cost: about 3.4 ms per sequential confirm instead of 0.49 ms, and a 123 MB WAL on every node for 100,000 messages."
+type: "concept"
+tags: ["rabbitmq", "quorum-queue", "raft", "replication", "failover", "delivery-limit"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/quorum-queues"
+  - "https://www.rabbitmq.com/docs/quorum-queues#poison-message-handling"
+  - "https://www.rabbitmq.com/docs/nack#reject-vs-nack"
+  - "https://raft.github.io/"
+---
+
+<Tldr>
+A **quorum queue** is a **Raft** group: one **leader** and, by default, followers on the other two nodes of the cluster. Every message is appended to the leader's log, replicated to the followers, and **confirmed once a majority (2 of 3) has written it**. Measured on RabbitMQ 4.3.8 with three nodes: killing the leader during a confirm-by-confirm publish loop paused confirms for **317 ms**, lost **0 of 3,544** messages, and made r3 the leader in term 2. With **two of three nodes down**, a publish neither failed nor confirmed for **15 s**; it was confirmed **3.65 s** after a second node came back. The price is speed and disk: one sequential confirm took about **3.4 ms** instead of **0.49 ms** for a classic queue, and 100,000 messages of 1 KB wrote a **123 MB WAL on each of the three nodes**. Quorum queues also stop poison messages: a consumer that crashed on the same message **21 times** saw `x-delivery-count` reach 20, and the message was dropped. Since 4.3, `basic.nack` with requeue does **not** count: the same message was redelivered **3,335 times in 5 s**.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Raft | Consensus protocol: a leader orders all writes; an entry is committed once a majority of members has it |
+| Leader | The member that accepts publishes and delivers to consumers. Clients on other nodes are proxied to it |
+| Follower | A member that appends the leader's entries to its own log and votes in elections |
+| Term | Election counter. Each new leader starts a new term (1, 2, 3 …) |
+| Log index | Position of an entry in the Raft log; `rabbitmq-queues quorum_status` shows it per member |
+| Majority | 2 of 3 members (3 of 5). Without it the queue accepts nothing new |
+| WAL | Write-ahead log shared by all quorum queues on a node (`quorum/<node>/*.wal`), later moved into per-queue segments |
+| `x-delivery-count` | Header on a redelivered message: how many deliveries *failed* (consumer crash or `basic.reject`) |
+| `x-delivery-limit` | Failed deliveries allowed before the message is dropped or dead-lettered. Default 20 since 4.0 |
+| **✓ / ✗** | Step succeeded / failed or waiting |
+
+`quorum_status` right after 100,000 publishes, every member at the same index:
+
+```text
+Node Name        Raft State  Membership  Last Log Index  Commit Index  Term
+rabbit@mqr2-r1   leader      voter       100004          100004        1
+rabbit@mqr2-r2   follower    voter       100004          100004        1
+rabbit@mqr2-r3   follower    voter       100004          100004        1
+```
+
+## One message, one leader failure, one lost majority
+
+<Flow
+  title="Quorum queue: leader r1, followers r2 and r3"
+  height={350}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: 'connected to r2', x: 20, y: 20, w: 160 },
+    { id: 'r1', label: 'r1 leader', sub: 'term 1', x: 310, y: 20, w: 180 },
+    { id: 'ack', label: 'Confirm ✓ ack', sub: 'after majority', x: 600, y: 20, w: 180 },
+    { id: 'r2', label: 'r2 follower', sub: 'log copy', x: 20, y: 150, w: 150 },
+    { id: 'maj', label: '✓ Majority', sub: '2 of 3 on disk', x: 230, y: 150, w: 150 },
+    { id: 'nomaj', label: '✗ No majority', sub: 'cannot commit', x: 420, y: 150, w: 150 },
+    { id: 'r3', label: 'r3 follower', sub: 'log copy', x: 630, y: 150, w: 150 },
+    { id: 'cons', label: 'Consumer', sub: 'prefetch 1', x: 230, y: 280, w: 170 },
+    { id: 'drop', label: '✗ Dropped', sub: 'delivery limit', x: 460, y: 280, w: 170 },
+  ]}
+  edges={[
+    { id: 'pub-r1', from: 'pub', to: 'r1', label: 'publish' },
+    { id: 'r1-r2', from: 'r1', to: 'r2', label: 'append' },
+    { id: 'r1-r3', from: 'r1', to: 'r3', label: 'append' },
+    { id: 'r1-maj', from: 'r1', to: 'maj', quiet: true },
+    { id: 'r1-nomaj', from: 'r1', to: 'nomaj', quiet: true },
+    { id: 'maj-ack', from: 'maj', to: 'ack', quiet: true },
+    { id: 'maj-cons', from: 'maj', to: 'cons', label: 'deliver' },
+    { id: 'cons-drop', from: 'cons', to: 'drop', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Publish: replicated, then confirmed',
+      path: 'publisher → r1 appends ✓ → r2 ✓ r3 ✓ append → majority ✓ → confirm ✓ → deliverable to consumers',
+      summary: 'No confirm before two of three nodes have the message on disk.',
+      steps: [
+        {
+          title: 'The publish reaches the leader',
+          note: 'The publisher is connected to r2; r2 forwards to the leader r1. 100,000 messages of 1 KB with up to 1,000 unconfirmed: 5,134 ms on the first run (19,477 msg/s), median of 3 later runs 31,304 msg/s.',
+          code: "await ch.assertQueue('orders.quorum', { durable: true, arguments: { 'x-queue-type': 'quorum' } });",
+          active: ['pub', 'r1'],
+          edges: ['pub-r1'],
+        },
+        {
+          title: 'Followers append the entry',
+          note: 'r1 writes the entry to its WAL and sends it to r2 and r3, which write it to theirs. After 100,000 messages each node had a 123 MB .wal file: three copies of the data.',
+          active: ['r1', 'r2', 'r3'],
+          edges: ['r1-r2', 'r1-r3'],
+          subs: { r2: 'index 100,004', r3: 'index 100,004', r1: 'term 1, index 100,004' },
+        },
+        {
+          title: 'Majority, then the confirm',
+          note: 'As soon as two members (the leader and one follower) have the entry, it is committed and the confirm goes back. Sending one message at a time and waiting for each confirm: about 3.4 ms per message, against 0.49 ms for a classic queue.',
+          active: ['maj', 'ack'],
+          edges: ['r1-maj', 'maj-ack'],
+          subs: { ack: '✓ ack' },
+        },
+        {
+          title: 'Committed messages are delivered',
+          note: 'Only committed entries are delivered. Consuming the 100,000 messages with prefetch 1,000: median 60,447 msg/s.',
+          active: ['maj', 'cons'],
+          edges: ['maj-cons'],
+        },
+      ],
+    },
+    {
+      title: 'The leader r1 is killed',
+      path: 'r1 ✗ killed → r2, r3 detect it → r3 elected, term 2 ✓ → majority r2 + r3 ✓ → confirms resume after 317 ms, 0 lost ✓',
+      summary: 'A new leader is elected among the survivors; confirmed messages are already on them.',
+      subs: { r1: 'term 1', r3: 'follower' },
+      steps: [
+        {
+          title: 'docker kill mqr2-r1 at 3,000 ms',
+          note: 'A publisher on r2 sends one message at a time and waits for each confirm. At 3,000 ms the leader\'s container is killed.',
+          active: ['pub', 'r1'],
+          edges: ['pub-r1'],
+          subs: { r1: '✗ killed' },
+        },
+        {
+          title: 'Election',
+          note: 'r2\'s log: Leader monitor down with noconnection, setting election timeout, then granting vote for rabbit@mqr2-r3 … for term 2, then detected a new leader rabbit@mqr2-r3 in term 2. All within 20 ms of the kill in the logs.',
+          active: ['r2', 'r3'],
+          subs: { r3: '✓ leader, term 2', r2: 'follower, term 2' },
+        },
+        {
+          title: 'Majority again: r2 + r3',
+          note: 'Two of three members are alive, so the queue commits again. The longest wait for one confirm was 317 ms, starting at 3,157 ms.',
+          active: ['r2', 'r3', 'maj', 'ack'],
+          edges: ['maj-ack'],
+          subs: { maj: '✓ r2 + r3' },
+        },
+        {
+          title: 'Count',
+          note: 'In 12 s: 3,544 publishes, 3,544 confirms, 0 nacks, and 3,544 messages in the queue. When r1 came back it rejoined as a follower and caught up to the leader\'s commit index (3,550) without any action.',
+          active: ['ack', 'cons'],
+          subs: { ack: '3,544 of 3,544', r1: 'follower again' },
+        },
+      ],
+    },
+    {
+      title: 'Two of three nodes down',
+      path: 'r1 ✗ r2 ✗ stopped → r3 alone → majority ✗ → publish waits, no error → r2 back → majority ✓ → confirm after 3.65 s',
+      summary: 'Without a majority the queue does not fail fast: it waits.',
+      steps: [
+        {
+          title: 'Stop r1 and r2, publish through r3',
+          note: 'docker stop mqr2-r1 mqr2-r2, then one publish through r3. After 15 s: no ack, no nack, no channel error.',
+          active: ['pub', 'r3', 'nomaj'],
+          edges: ['r1-nomaj'],
+          subs: { r1: '✗ stopped', r2: '✗ stopped', r3: 'alone', pub: 'waiting 15 s' },
+        },
+        {
+          title: 'r2 starts again',
+          note: 'docker start mqr2-r2 at 15.1 s. With two members again the queue elects a leader, commits the pending entry and confirms it: the ack arrived at 18.76 s, 3.65 s after the start command (most of it is node boot time).',
+          active: ['r2', 'r3', 'maj', 'ack'],
+          edges: ['maj-ack'],
+          subs: { r2: '✓ back', maj: '✓ r2 + r3', ack: '✓ after 3.65 s', pub: 'confirmed' },
+        },
+      ],
+    },
+    {
+      title: 'A poison message',
+      path: 'consumer ✗ crashes → redelivered, x-delivery-count +1 … 20 → 21st failure → ✗ dropped (no DLX set)',
+      summary: 'Crashes and basic.reject count towards the limit; basic.nack does not (4.3).',
+      steps: [
+        {
+          title: 'The consumer crashes on the message',
+          note: 'Each attempt opens a channel, receives the message and closes the channel without acking: what a crashing worker does. Deliveries 2, 3 … carry x-delivery-count 1, 2 … and redelivered = true.',
+          active: ['maj', 'cons'],
+          edges: ['maj-cons'],
+          subs: { cons: 'delivery count 1, 2 …' },
+        },
+        {
+          title: 'Limit reached: dropped',
+          note: 'Delivery 21 carried x-delivery-count 20. After that failure the queue dropped the message: the 22nd attempt received nothing. With a dead-letter exchange it would have been dead-lettered instead (Session 5).',
+          active: ['cons', 'drop'],
+          edges: ['cons-drop'],
+          subs: { drop: '✗ after 21 deliveries' },
+        },
+        {
+          title: 'basic.nack does not count in 4.3',
+          note: 'A consumer that calls nack(requeue = true) got the same message 3,335 times in 5 s, with no x-delivery-count header, and it was never dropped. A classic queue under the same loop: 41,683 redeliveries in 5 s. Since 4.3, use basic.reject (which counts) for poison handling.',
+          active: ['maj', 'cons'],
+          edges: ['maj-cons'],
+          subs: { cons: 'nack: 3,335 in 5 s', drop: 'never reached' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What each failure cost
+
+| Event | Classic queue (home r1) | Quorum queue (leader r1) |
+|---|---|---|
+| r1 killed during a publish loop | Unavailable until r1 returns: 8,583 nacks in 9 s | Longest confirm gap 317 ms, 0 nacks |
+| Confirmed messages after the failure | 6,123 of 6,123, once r1 is back | 3,544 of 3,544, immediately |
+| Two of three nodes down | Depends on where each queue lives | No confirm, no error: waits for a majority |
+| One sequential confirm | about 0.49 ms | about 3.4 ms |
+| Disk for 100,000 × 1 KB | about 119 MB on one node | 123 MB WAL on each of three nodes |
+
+<Pitfall>
+A publish to a quorum queue without a majority does not fail: it hangs. A publisher that waits for confirms without a timeout stops; one that does not use confirms keeps sending into a queue that cannot commit. Always put a timeout on the confirm, treat "no confirm" exactly like a nack, and keep the message to publish again. During a network partition (Session 6) the minority side behaves the same way.
+</Pitfall>
+
+## Real-world scenario: payments must survive a node
+
+An order service publishes `payment.captured` events that the ERP sync must not lose: a lost event means an order paid on Shopee that never reaches the brand's ERP and never ships. On a classic queue, a disk failure on the home node loses everything not yet consumed, and any reboot stops the flow. On a quorum queue, the same reboot is a 0.3 s pause, and a disk loss on one node costs nothing because two other copies exist. The trade-off is acceptable here: a few thousand events per second at most, far below the 31,000 msg/s measured. For a firehose of tracking pings, where losing a few is fine, a classic queue (or a stream) is cheaper. Before upgrading to 4.3, check consumers that rely on `basic.nack` to hit the delivery limit: they now loop forever unless they switch to `basic.reject`.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | The same node failure on a classic queue |
+| [Session 5, dead letters](/blogs/message-queues/rabbitmq/session-5-failures-and-scheduling/concept-1-dead-letter-exchanges) | Where a message goes at the delivery limit when a DLX is set |
+| [Session 6, partitions](/blogs/message-queues/rabbitmq/session-6-capstone-operations/concept-1-clustering-and-partitions) | The minority side of a network split behaves like "two nodes down" |
+| [Replication course, elections](/blogs/databases/replication/session-5-failover/concept-1-mongodb-elections) | The same majority logic in MongoDB replica sets |
+
+## Key takeaways
+
+1. A quorum queue is a Raft group: leader plus followers, confirm after a majority has the message on disk.
+2. Losing the leader cost a 317 ms pause and no messages; the survivors elected a new leader in a new term.
+3. Without a majority, publishes neither fail nor confirm: put a timeout on every confirm.
+4. Safety costs about 7× the time per sequential confirm and three copies of the data on disk.
+5. Poison messages: crashes and `basic.reject` increment `x-delivery-count`; at the limit (default 20) the message is dropped or dead-lettered. Since 4.3, `basic.nack` with requeue does not count.
+
+## Check questions
+
+1. A client is connected to r2 and the leader is r1. Which nodes must have written a message before the client gets its confirm?
+2. Why did killing the leader cost 317 ms of waiting but no lost message?
+3. With r1 and r2 stopped, a publish through r3 got no answer for 15 s. Why does the queue not just nack it, and what should the publisher do?
+4. Why was one sequential confirm about 7 times slower than on a classic queue, while batched throughput was only about 2.5 times lower (31,304 vs 80,005 msg/s)?
+5. A consumer that crashed on a message saw `x-delivery-count` 1 to 20, then the message disappeared. Where would it have gone with a dead-letter exchange, and how do you make sure it is never silently dropped?
+6. After upgrading from 4.2 to 4.3, a worker that calls `nack(msg, false, true)` on bad messages spins at full CPU. What changed, and what is the fix?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-4-queue-types/concept-2-quorum-queues/answers">Worked answers to Q1–Q6</DeepDive>
