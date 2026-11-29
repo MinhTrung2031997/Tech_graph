@@ -1,0 +1,247 @@
+---
+title: "Concept 3: Indexing inside MySQL JSON: generated columns, functional and multi-valued indexes"
+description: "MySQL cannot index a JSON column directly. A VIRTUAL generated column with an index served three spellings of the same brand filter (6.8 ms vs 65 ms); a functional index on CAST(attrs->>'$.color' AS CHAR(10)) COLLATE utf8mb4_bin served attrs->>'$.color' = 'teal' (1.4 ms vs 67 ms) but not the same CAST without COLLATE. The connection character set is baked into the indexed expression: from a latin1 session the functional index was ignored (table scan), and a generated column created from latin1 stopped matching utf8mb4 queries. A multi-valued index on tags served MEMBER OF, JSON_CONTAINS and JSON_OVERLAPS (7.4 vs 124 ms), not JSON_CONTAINS with a path argument."
+type: "concept"
+tags: ["schema-design", "json", "mysql", "generated-columns", "multi-valued-index"]
+status: "draft"
+sources:
+  - "https://dev.mysql.com/doc/refman/8.4/en/create-table-secondary-indexes.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/create-index.html#create-index-functional-key-parts"
+  - "https://dev.mysql.com/doc/refman/8.4/en/create-index.html#create-index-multi-valued"
+  - "https://dev.mysql.com/doc/refman/8.4/en/generated-column-index-optimizations.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/json-search-functions.html"
+---
+
+<Tldr>
+MySQL has no index type for a whole JSON document. You index **one extracted value** per row (a generated column or a functional index) or **an array's elements** (a multi-valued index). On the lab's 200,000 listings: a `VIRTUAL` generated column `brand` with an index (4.5 MB) served `brand = 'b27'`, `attrs->>'$.brand' = 'b27'` and `JSON_UNQUOTE(JSON_EXTRACT(attrs, '$.brand')) = 'b27'`: the optimizer replaces a matching expression with the column. **6.8 ms vs 65 ms** without it. A **functional index** on `(CAST(attrs->>'$.color' AS CHAR(10)) COLLATE utf8mb4_bin)` served `attrs->>'$.color' = 'teal'` (**1.4 ms vs 67 ms**), but not `CAST(attrs->>'$.color' AS CHAR(10)) = 'teal'`. The trap: the **connection character set becomes part of the expression**. From a `latin1` session (the default of `docker exec … mysql` here) the functional index was ignored, and a generated column created from `latin1` stored `_latin1'$.brand'` and stopped matching queries from `utf8mb4` sessions. A **multi-valued index** on `CAST(attrs->'$.tags' AS CHAR(20) ARRAY)` (9.5 MB, about 2 entries per row) served `MEMBER OF`, `JSON_CONTAINS` and `JSON_OVERLAPS`: **7.4 ms vs 124 ms** for 2,000 flash-sale listings.
+</Tldr>
+
+## Three ways in
+
+| Term | DDL | Matches queries that use |
+|---|---|---|
+| Generated column + index | `brand VARCHAR(10) AS (attrs->>'$.brand') VIRTUAL`, `INDEX (brand)` | the column, or an expression identical to its definition |
+| Functional index (8.0.13+) | `INDEX ((CAST(attrs->>'$.color' AS CHAR(10)) COLLATE utf8mb4_bin))` | an expression identical to the key part (MySQL builds a hidden virtual column) |
+| Multi-valued index (8.0.17+) | `INDEX ((CAST(attrs->'$.tags' AS CHAR(20) ARRAY)))` | `MEMBER OF`, `JSON_CONTAINS`, `JSON_OVERLAPS` on `attrs->'$.tags'` |
+| `VIRTUAL` vs `STORED` | computed on read vs written into the row | both can be indexed; the index stores the value either way |
+| **✓ Used / ✗ Not usable** | The optimizer can / cannot (or chooses not to) use that index |
+
+```sql
+SET NAMES utf8mb4;   -- before every DDL and query below; see the charset case
+ALTER TABLE listing ADD COLUMN brand VARCHAR(10) GENERATED ALWAYS AS (attrs->>'$.brand') VIRTUAL;
+ALTER TABLE listing ADD INDEX idx_brand (brand);                                                    -- 4.5 MB
+ALTER TABLE listing ADD INDEX idx_color ((CAST(attrs->>'$.color' AS CHAR(10)) COLLATE utf8mb4_bin)); -- 4.5 MB
+ALTER TABLE listing ADD INDEX idx_tags  ((CAST(attrs->'$.tags' AS CHAR(20) ARRAY)));                -- 9.5 MB
+-- clustered index (the rows): 69.6 MB
+```
+
+Timings are best of 5 (`SET profiling`), with `IGNORE INDEX` for the "without" numbers.
+
+<Flow
+  title="MySQL: which JSON index serves which filter"
+  height={400}
+  nodes={[
+    { id: 'app', label: 'Listing search', sub: 'session utf8mb4', x: 290, y: 20, w: 220 },
+    { id: 'gen', label: 'idx_brand', sub: 'generated column brand', x: 20, y: 150, w: 220 },
+    { id: 'fn', label: 'idx_color', sub: 'functional, CAST + COLLATE', x: 290, y: 150, w: 220 },
+    { id: 'mv', label: 'idx_tags', sub: 'multi-valued CHAR(20) ARRAY', x: 560, y: 150, w: 220 },
+    { id: 'genv', label: 'idx_brand result', sub: 'used?', x: 20, y: 300, w: 220 },
+    { id: 'fnv', label: 'idx_color result', sub: 'used?', x: 290, y: 300, w: 220 },
+    { id: 'mvv', label: 'idx_tags result', sub: 'used?', x: 560, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-gen', from: 'app', to: 'gen' },
+    { id: 'a-fn', from: 'app', to: 'fn' },
+    { id: 'a-mv', from: 'app', to: 'mv' },
+    { id: 'gen-v', from: 'gen', to: 'genv' },
+    { id: 'fn-v', from: 'fn', to: 'fnv' },
+    { id: 'mv-v', from: 'mv', to: 'mvv' },
+  ]}
+  cases={[
+    {
+      title: 'Generated column: three spellings of brand',
+      path: 'brand = ✓ → attrs->>brand = ✓ → JSON_UNQUOTE(JSON_EXTRACT()) = ✓ (all ref, 2,449 rows)',
+      summary: 'Expressions identical to the column definition are rewritten to the column.',
+      steps: [
+        {
+          title: 'Three queries',
+          note: 'The column definition is attrs->>\'$.brand\', which MySQL stores as json_unquote(json_extract(attrs, \'$.brand\')).',
+          code: "SELECT COUNT(*) FROM listing WHERE brand = 'b27';\nSELECT COUNT(*) FROM listing WHERE attrs->>'$.brand' = 'b27';\nSELECT COUNT(*) FROM listing WHERE JSON_UNQUOTE(JSON_EXTRACT(attrs, '$.brand')) = 'b27';",
+          active: ['app', 'gen'],
+          edges: ['a-gen'],
+        },
+        {
+          title: 'All three use idx_brand',
+          note: 'EXPLAIN: type ref, key idx_brand, rows 2449 for each. 6.8 ms vs 65 ms with IGNORE INDEX (full scan of 200,000 documents).',
+          active: ['gen', 'genv'],
+          edges: ['gen-v'],
+          subs: { genv: '✓ ref, 6.8 ms (65 ms without)' },
+        },
+      ],
+    },
+    {
+      title: 'Functional index: the expression must match',
+      path: 'attrs->>color = ✓ → CAST(… AS CHAR(10)) = without COLLATE ✗ full scan',
+      summary: 'The key part includes the cast and the collation.',
+      steps: [
+        {
+          title: 'The plain ->> query',
+          note: 'attrs->>\'$.color\' returns utf8mb4_bin text, which matches CAST(… AS CHAR(10)) COLLATE utf8mb4_bin: ref on idx_color, 200 rows, 1.4 ms vs 67 ms without.',
+          code: "SELECT id FROM listing WHERE attrs->>'$.color' = 'teal';",
+          active: ['app', 'fn', 'fnv'],
+          edges: ['a-fn', 'fn-v'],
+          subs: { fnv: '✓ ref, 1.4 ms (67 ms without)' },
+        },
+        {
+          title: 'A "simpler" cast',
+          note: 'Without COLLATE utf8mb4_bin the expression differs from the key part: type ALL, rows 195,580, possible_keys NULL.',
+          code: "SELECT id FROM listing WHERE CAST(attrs->>'$.color' AS CHAR(10)) = 'teal';",
+          active: ['app', 'fn', 'fnv'],
+          edges: ['a-fn', 'fn-v'],
+          subs: { fnv: '✗ ALL: expression differs' },
+        },
+      ],
+    },
+    {
+      title: 'Connection character set',
+      path: 'latin1 session → idx_color ✗ table scan → idx_brand created from latin1 ✗ for utf8mb4 queries',
+      summary: 'The path literal carries the session character set into the index definition.',
+      steps: [
+        {
+          title: 'The client default here is latin1',
+          note: 'character_set_connection = latin1 in docker exec … mysql. Creating idx_color from that session failed: ERROR 1253 (42000): COLLATION \'utf8mb4_bin\' is not valid for CHARACTER SET \'latin1\'.',
+          active: ['app', 'fn'],
+          edges: ['a-fn'],
+          subs: { app: 'session latin1' },
+        },
+        {
+          title: 'A latin1 query ignores the functional index',
+          note: 'idx_color created from utf8mb4. The same attrs->>\'$.color\' = \'teal\' from a latin1 session: Table scan on listing, 2,403 ms. From utf8mb4: Index lookup on idx_color.',
+          active: ['fn', 'fnv'],
+          edges: ['fn-v'],
+          subs: { fnv: '✗ latin1: table scan' },
+        },
+        {
+          title: 'A generated column created from latin1',
+          note: 'SHOW CREATE TABLE: AS (json_unquote(json_extract(`attrs`,_latin1\'$.brand\'))). A utf8mb4 query on attrs->>\'$.brand\' no longer matched: Table scan, 300 ms. WHERE brand = \'b27\' still used the index from both sessions.',
+          active: ['app', 'gen', 'genv'],
+          edges: ['a-gen', 'gen-v'],
+          subs: { app: 'session utf8mb4', genv: '✗ _latin1 path: table scan' },
+        },
+      ],
+    },
+    {
+      title: 'Multi-valued index on tags',
+      path: 'MEMBER OF ✓ → JSON_CONTAINS ✓ → JSON_OVERLAPS ✓ → JSON_CONTAINS(attrs, v, path) ✗',
+      summary: 'Only the three functions, applied to attrs->$.tags itself.',
+      steps: [
+        {
+          title: 'MEMBER OF',
+          note: 'type ref on idx_tags, 2,000 rows. 7.4 ms vs 124 ms without.',
+          code: "SELECT COUNT(*) FROM listing WHERE 'flash_sale' MEMBER OF (attrs->'$.tags');",
+          active: ['app', 'mv', 'mvv'],
+          edges: ['a-mv', 'mv-v'],
+          subs: { mvv: '✓ ref, 7.4 ms (124 ms without)' },
+        },
+        {
+          title: 'JSON_CONTAINS and JSON_OVERLAPS',
+          note: 'JSON_CONTAINS(attrs->\'$.tags\', \'"flash_sale"\'): range on idx_tags. JSON_OVERLAPS(attrs->\'$.tags\', \'["flash_sale","preorder"]\'): range, 2,001 rows estimated, 6.5 ms.',
+          active: ['mv', 'mvv'],
+          edges: ['mv-v'],
+          subs: { mvv: '✓ range' },
+        },
+        {
+          title: 'The path as a third argument',
+          note: 'JSON_CONTAINS(attrs, \'"flash_sale"\', \'$.tags\') means the same, but the indexed expression is attrs->\'$.tags\': possible_keys NULL, full scan. JSON_SEARCH(…) IS NOT NULL: also a full scan.',
+          code: "SELECT COUNT(*) FROM listing WHERE JSON_CONTAINS(attrs, '\"flash_sale\"', '$.tags');",
+          active: ['app', 'mv', 'mvv'],
+          edges: ['a-mv', 'mv-v'],
+          subs: { mvv: '✗ path argument: ALL' },
+        },
+      ],
+    },
+    {
+      title: 'Multi-valued index with a common tag',
+      path: 'JSON_OVERLAPS with bundle → idx_tags in possible_keys, ✗ optimizer chooses ALL',
+      summary: 'The index is usable; reading half the table through it is not cheaper.',
+      steps: [
+        {
+          title: 'Two tags, one of them common',
+          note: '54,530 listings have flash_sale or bundle (27%). JSON_CONTAINS with both tags (527 rows) got the same plan.',
+          code: `SELECT COUNT(*) FROM listing WHERE JSON_OVERLAPS(attrs->'$.tags', '["flash_sale","bundle"]');`,
+          active: ['app', 'mv'],
+          edges: ['a-mv'],
+        },
+        {
+          title: 'Full scan by choice',
+          note: 'EXPLAIN: possible_keys idx_tags, key NULL, type ALL, filtered 51.02. The estimate came from the index; the cost model preferred one sequential pass.',
+          active: ['mv', 'mvv'],
+          edges: ['mv-v'],
+          subs: { mvv: '✗ chosen: ALL, filtered 51%' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Filter (200,000 rows, `utf8mb4` session) | Index | Plan | Time (without index) |
+|---|---|---|---|
+| `brand = 'b27'` / `attrs->>'$.brand' = 'b27'` / `JSON_UNQUOTE(JSON_EXTRACT(…))` | `idx_brand` | ✓ ref, 2,449 rows | 6.8 ms (65 ms) |
+| `attrs->>'$.color' = 'teal'` | `idx_color` | ✓ ref, 200 rows | 1.4 ms (67 ms) |
+| `CAST(attrs->>'$.color' AS CHAR(10)) = 'teal'` | — | ✗ ALL | — |
+| same `->>` query from a `latin1` session | — | ✗ table scan | 2,403 ms |
+| `'flash_sale' MEMBER OF (attrs->'$.tags')` | `idx_tags` | ✓ ref, 2,000 rows | 7.4 ms (124 ms) |
+| `JSON_CONTAINS(attrs->'$.tags', '"flash_sale"')` | `idx_tags` | ✓ range | — |
+| `JSON_OVERLAPS(attrs->'$.tags', '["flash_sale","preorder"]')` | `idx_tags` | ✓ range | 6.5 ms |
+| `JSON_OVERLAPS(…, '["flash_sale","bundle"]')` | — | ✗ ALL (chosen) | — |
+| `JSON_CONTAINS(attrs, '"flash_sale"', '$.tags')` | — | ✗ ALL | — |
+
+## PostgreSQL vs MySQL
+
+| Need | PostgreSQL | MySQL |
+|---|---|---|
+| One key, equality or range | B-tree on `(attrs->>'k')` | generated column + index, or functional index |
+| Any key = value combination | GIN on `attrs` with `@>` | not available: one index per key |
+| Array element contains | GIN with `@>` | multi-valued index with `MEMBER OF` / `JSON_CONTAINS` / `JSON_OVERLAPS` |
+| Expression must match | exactly | exactly, including cast, collation and the session character set |
+
+<Pitfall>
+Run every DDL that indexes a JSON path from a session with the same character set as the application, and check `SHOW CREATE TABLE` for `_latin1'$…'`. An index created from a `latin1` console session can be silently ignored by a `utf8mb4` application, and vice versa. Querying the generated column by name (`WHERE brand = ?`) avoids expression matching altogether.
+</Pitfall>
+
+## Real-world scenario: filter by Shopee item id
+
+Order sync looks up listings by the marketplace's item id, stored in `attrs->'$.platform.shopee_item_id'`. Lookups by `attrs->>'$.platform.shopee_item_id' = ?` scan 200,000 rows.
+
+| Option | Effect |
+|---|---|
+| Functional index on the path | Works only if every query writes the expression identically, in a matching character set |
+| `shopee_item_id BIGINT AS (attrs->>'$.platform.shopee_item_id') STORED`, `UNIQUE INDEX` | Tested on a 2,000-row copy: non-Shopee rows get NULL (allowed by the unique index), a lookup by the `->>` expression became `type const`, and a copied document failed with `ERROR 1062 (23000): Duplicate entry '10000000003' for key 'drift.uq_shopee_item'` |
+| A real column filled by the importer | Same lookups, plus a `NOT NULL` where it applies |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Indexing Session 7, GIN and multi-valued](/blogs/databases/indexing/session-7-specialist-indexes/concept-1-gin) | The inverted-index idea behind multi-valued indexes |
+| Concept 2 | The PostgreSQL side |
+| Concept 4 | What the optimizer estimates with and without these indexes |
+
+## Key takeaways
+
+1. MySQL indexes one extracted value per row (generated column, functional index) or an array's elements (multi-valued index), never the whole document.
+2. The optimizer substitutes an expression only when it is identical to the indexed one, including `CAST` and `COLLATE`.
+3. The session character set is stored in the path literal: create and query JSON indexes from `utf8mb4` sessions.
+4. Multi-valued indexes serve `MEMBER OF`, `JSON_CONTAINS` and `JSON_OVERLAPS` on the indexed path only.
+5. A usable index is still skipped when the filter matches a large share of rows.
+
+## Check questions
+
+1. Why did `JSON_UNQUOTE(JSON_EXTRACT(attrs, '$.brand')) = 'b27'` use `idx_brand` without mentioning `brand`?
+2. Why did `CAST(attrs->>'$.color' AS CHAR(10)) = 'teal'` do a full scan when `attrs->>'$.color' = 'teal'` used `idx_color`?
+3. What changed in the generated column's definition when it was created from a `latin1` session, and what broke?
+4. Which three functions can use a multi-valued index, and which equivalent spelling cannot?
+5. Why did `JSON_OVERLAPS(…, '["flash_sale","bundle"]')` not use `idx_tags`?
+6. A Shopee item id lookup must be fast and unique. Which DDL do you write?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-3-json-columns/concept-3-mysql-json-indexes/answers">Worked answers to Q1–Q6</DeepDive>

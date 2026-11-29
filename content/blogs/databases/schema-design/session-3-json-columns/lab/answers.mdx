@@ -1,0 +1,93 @@
+---
+title: "Answers: JSON columns session quiz"
+description: "Worked answers to the Session 3 quiz, with the lab's measured values."
+companion: "answers"
+tags: ["schema-design", "json", "jsonb", "lab", "answers"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/datatype-json.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/json.html"
+  - "https://www.mongodb.com/docs/manual/core/schema-validation/"
+---
+
+<Tldr>
+JSON columns are good for attributes written once and read together. Keys you filter, join, sort or update often belong in columns, or at least need an index, statistics and a type guard of their own.
+</Tldr>
+
+## Q1. Keep the webhook and query it
+
+**Question:** a marketplace webhook must be kept exactly as received and also queried by `order_sn`. Which PostgreSQL types do you use, and why not one `jsonb` column alone?
+
+Store the raw payload in a `json` (or `text`) column, which keeps duplicate keys, key order and spacing, and put `order_sn` in its own indexed `text` column (or extract it into `jsonb` with the fields you query). `jsonb` alone normalizes the payload on write: a duplicated key is silently reduced to its last value (`{"price":129000,"price":99000}` became `{"price": 99000}`), so the stored copy is no longer evidence of what was sent.
+
+> **Common mistake:** querying the raw `json` column directly. Every query re-parses it (156 vs 21 ms per 200,000 rows in the lab) and it cannot have a GIN index.
+
+## Q2. Larger and faster
+
+**Question:** on the lab data, `jsonb` was 21% larger than `json` and 7x faster to read one key. Explain both numbers.
+
+Larger (345 vs 286 bytes): `jsonb` stores, next to the data, an entry per key and value and numbers in `numeric` form, so it can find a key without scanning; for short keys and small values that overhead outweighs the removed whitespace. Faster (21 vs 156 ms): `json` must be tokenized from the first byte on every read, while `jsonb` keeps object keys sorted with offsets, so `->>` is a binary search and a direct read.
+
+> **Common mistake:** expecting the binary format to save space.
+
+## Q3. Three filters
+
+**Question:** name a jsonb filter that `jsonb_ops` serves and `jsonb_path_ops` cannot, one that both serve where `jsonb_path_ops` reads far fewer pages, and one that neither serves.
+
+- Only `jsonb_ops`: `attrs ? 'size'` (key exists). `jsonb_path_ops` has no entries for a bare key.
+- Both, path_ops cheaper: `attrs @> '{"color":"teal"}'`: 63 vs 4 index pages, because `jsonb_ops` also reads the posting list of the key `color`, present in every row. Three keys: 175 vs 42.
+- Neither: `attrs->>'color' = 'teal'`, `attrs @? '$.price.amount ? (@ > 998000)'`, and `attrs->'tags' ? 'flash_sale'` (operator on a sub-expression). The first is served by a B-tree on `(attrs->>'color')`: 2 pages.
+
+> **Common mistake:** writing `attrs->'tags' ? 'x'` and expecting the GIN on `attrs` to help. Rewrite it as `attrs @> '{"tags":["x"]}'`.
+
+## Q4. Works in the console, not in the app
+
+**Question:** a MySQL functional index works in your console and not from the application. Give two reasons from this session.
+
+1. **Character set.** The path literal takes the session character set. An index created from one character set is not matched by queries from another: `idx_color` (created from `utf8mb4`) was ignored by a `latin1` session (table scan), and a generated column created from `latin1` stored `_latin1'$.brand'` and stopped matching `utf8mb4` queries.
+2. **Expression text.** The query must repeat the key part exactly, including `CAST` and `COLLATE`: `CAST(attrs->>'$.color' AS CHAR(10)) = 'teal'` (no `COLLATE utf8mb4_bin`) got a full scan. ORMs and query builders often produce a slightly different spelling.
+
+> **Common mistake:** debugging with `EXPLAIN` in a console whose session settings differ from the application's connection.
+
+## Q5. The nested loop over 80,000 listings
+
+**Question:** why did the brand report choose a nested loop for 80,000 listings, and what two changes fix the estimate in PostgreSQL? What is MySQL's equivalent?
+
+`attrs->>'brand'` has no statistics (the column's statistics are 101 sampled documents), so `=` gets a fixed 0.5%: 1,000 rows estimated, 80,000 actual. For 1,000 rows a nested loop into `order_line_listing` is cheapest; for 80,000 it made 650,000 buffer accesses against 17,353 for a hash join. Fixes: `CREATE STATISTICS … ON (attrs->>'brand')` + `ANALYZE` (estimate 79,687), or an expression index on `(attrs->>'brand')` + `ANALYZE` (79,713). MySQL gave the JSON filter no estimate at all (`filtered = 100`, join estimate 988,105 for 1,000 rows); the equivalents are an index on the path (generated column or functional index, giving exact index dives) or a histogram on a generated column (`stock < 10`: 33.33% → 2.00%).
+
+> **Common mistake:** running `ANALYZE` on the table and expecting a change. Without an expression to sample, there is nothing new to collect.
+
+## Q6. Stock sync on 6 kB documents
+
+**Question:** a stock sync updates one key in 6 kB documents. Compare the WAL in PostgreSQL and the binlog in MySQL with default settings, and give the cheapest fix in each engine.
+
+Per 1,000 rows: PostgreSQL wrote 7.02 MB of WAL through `jsonb_set` (the whole TOASTed document again) vs 226 kB for a `stock` column. MySQL with `binlog_row_image = FULL` logged 12.07 MB whether `stock` was a key or a separate column, because both row images contain the whole document. Cheapest fixes: in PostgreSQL, move `stock` to a column (or a stock table); in MySQL, `binlog_row_image = MINIMAL` (column update: 14 kB) or `MINIMAL` + `binlog_row_value_options = PARTIAL_JSON` with `JSON_SET` (29 kB), after checking that no binlog consumer needs full row images.
+
+> **Common mistake:** moving the key to a column in MySQL and expecting the binlog to shrink. Under FULL images it does not.
+
+## Q7. Wrong results after drift
+
+**Question:** after an importer bug, some `stock` values are strings. Which queries in each engine return wrong results without an error?
+
+| Engine | Silent | Result (true value) |
+|---|---|---|
+| PostgreSQL | `attrs @> '{"stock": 13}'` | 266 (400) |
+| PostgreSQL | `attrs @? '$.stock ? (@ < 100)'` | 39,733 (40,000) |
+| MySQL | `attrs->'$.stock' < 100` | 39,733 (40,000) |
+| MySQL | `JSON_CONTAINS(attrs, '13', '$.stock')` | 266 (400) |
+| MySQL | `CAST(attrs->>'$.weight_g' AS UNSIGNED)` | `"169 g"` read as 169 with a warning |
+| MongoDB | `{stock: {$lt: 100}}`, `{stock: 13}` | 39,733 and 266 |
+
+Ordering is wrong too: strings sort before numbers in PostgreSQL `jsonb` and after them in MongoDB. Only PostgreSQL's cast failed loudly (`invalid input syntax for type integer: "169 g"`).
+
+> **Common mistake:** finding drift by sampling a few documents. Count by type: `jsonb_typeof`, `JSON_TYPE`, `$type`.
+
+## Q8. Guards and old documents
+
+**Question:** you add a guard against drift. How does each engine treat documents that were already wrong?
+
+- **PostgreSQL:** `CHECK (jsonb_typeof(attrs->'stock') = 'number') NOT VALID` is added instantly and checks only new writes; `VALIDATE CONSTRAINT` scans old rows and fails ("violated by some row") until they are fixed. Without `NOT VALID`, the `ADD CONSTRAINT` itself would scan and fail.
+- **MySQL:** `ADD CONSTRAINT … CHECK (…)` always checks every existing row and failed with ERROR 3819; a typed `STORED` generated column failed with ERROR 1265. There is no `NOT VALID`: fix the rows first.
+- **MongoDB:** `collMod` with a `$jsonSchema` validator succeeds and leaves the 1,334 invalid documents in place. Under `validationLevel: strict` any later update to one of them is rejected (code 121) even if it does not touch `stock`; under `moderate` such updates are allowed.
+
+> **Common mistake:** assuming "the validator is on, so the data is valid". Run the schema as a query (`$nor: [{ $jsonSchema: … }]`) and fix what it finds.

@@ -1,0 +1,73 @@
+---
+title: "Answers: Whole-value rewrites and type drift"
+description: "Worked answers to the Session 3 Concept 5 check questions."
+companion: "answers"
+tags: ["schema-design", "jsonb", "json", "wal", "binlog", "validation", "answers"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/storage-toast.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/json.html#json-partial-updates"
+  - "https://www.mongodb.com/docs/manual/core/schema-validation/"
+---
+
+<Tldr>
+Keep values that change often outside big documents, and put a type guard on every key that queries compare.
+</Tldr>
+
+## Q1. 226 kB vs 7.02 MB
+
+**Question:** why did a `stock` column update write 226 kB of WAL and a `jsonb_set` on the same rows 7.02 MB?
+
+PostgreSQL never modifies a row in place: an update writes a new row version. For the column update the new version copies the TOAST **pointer** of `attrs`, so the 6 kB document is not touched; WAL holds the new small heap tuple and bookkeeping, about 226 bytes per row. `jsonb_set` returns a **new document value**; storing it means writing all 6 kB into new TOAST chunks (and indexing them in the TOAST index), about 7 kB of WAL per row. The old chunks stay until vacuum.
+
+> **Common mistake:** expecting `jsonb_set` to patch the stored bytes. There is no partial update of a jsonb value in PostgreSQL 17.
+
+## Q2. GIN and one changed number
+
+**Question:** why did the GIN indexes multiply WAL for an update that changed one number?
+
+The update changes the indexed column `attrs`, so it cannot be a HOT update. The new row version gets new index entries in every index on `attrs`: `jsonb_ops` adds an entry for every key and every value of the document, `jsonb_path_ops` one per path-value pair, although only `stock` differs from the old version. 10,000 updates: 5.59 MB of WAL without the GINs, 26.9–36.8 MB with them.
+
+> **Common mistake:** "GIN only costs on insert". In PostgreSQL every update of the column is an insert into its indexes.
+
+## Q3. 12 MB for an INT column
+
+**Question:** why did MySQL log 12 MB for updating an INT column next to a JSON column, and which settings reduce it?
+
+With `binlog_row_image = FULL` (the default) each changed row is logged with **all columns** in the before image and in the after image, so each of the 1,000 rows carried its 6 kB document twice: 12,069,625 bytes. `NOBLOB` logged 12,126,957 bytes, exactly what `FULL` logged at that point (the documents had grown by 57 bytes in between): it did not leave out the JSON column. `MINIMAL` logs the primary key before and the changed columns after: 14,326 bytes for the column update. For a change inside the JSON, `MINIMAL` + `binlog_row_value_options = PARTIAL_JSON` logged 29,398 bytes.
+
+> **Common mistake:** setting `MINIMAL` server-wide without checking consumers. CDC tools and audit pipelines that need the old row values lose them.
+
+## Q4. What can be partial
+
+**Question:** which update forms can MySQL log as a partial JSON diff? What happens when the application rewrites the whole document?
+
+`JSON_SET`, `JSON_REPLACE` and `JSON_REMOVE` applied to the same column (`SET attrs = JSON_SET(attrs, …)`), under `binlog_row_value_options = PARTIAL_JSON`. A longer replacement string was still logged partially (57,506 bytes). `JSON_MERGE_PATCH` produced a full image (6,050,940 bytes), and so does `SET attrs = ?` with a document built in the application: MySQL sees a new value, not a change.
+
+> **Common mistake:** an ORM that loads the document, changes a key and saves the object. It always sends the whole value.
+
+## Q5. Wrong counts after drift
+
+**Question:** 1,334 stock values became strings. Which queries returned wrong counts in each engine, and which one failed loudly?
+
+| Engine | Silently wrong | Loud |
+|---|---|---|
+| PostgreSQL | `@> '{"stock": 13}'`: 266 of 400; `@? '$.stock ? (@ < 100)'`: 39,733 of 40,000 | `(attrs->>'weight_g')::int`: `ERROR: invalid input syntax for type integer: "169 g"` |
+| MySQL | `attrs->'$.stock' < 100`: 39,733; `JSON_CONTAINS(attrs, '13', '$.stock')`: 266 | none: the cast gave Warning 1292 and truncated `"169 g"` to 169 |
+| MongoDB | `{stock: {$lt: 100}}`: 39,733; `{stock: 13}`: 266 | none |
+
+Text extraction (`->>` then compare as text or cast) counted the strings, because `"13"` and `13` produce the same text.
+
+> **Common mistake:** "the query did not fail, so the data is fine". Only the cast in PostgreSQL failed, and it failed on a different key.
+
+## Q6. Three guards and old data
+
+**Question:** compare the three guards (CHECK, JSON_SCHEMA_VALID, `$jsonSchema`) on how they treat existing documents.
+
+| Guard | When added to drifted data | New writes |
+|---|---|---|
+| PostgreSQL `CHECK (jsonb_typeof(attrs->'stock') = 'number') NOT VALID` | succeeds; `VALIDATE CONSTRAINT` later fails ("violated by some row") until rows are fixed | rejected: "violates check constraint" |
+| MySQL `CHECK (JSON_TYPE(…) = 'INTEGER')` or `CHECK (JSON_SCHEMA_VALID(…))` | `ALTER` fails with ERROR 3819: every existing row is checked, there is no `NOT VALID` | rejected with ERROR 3819 |
+| MongoDB `$jsonSchema` validator | `collMod` succeeds; 1,334 invalid documents remain | rejected with code 121; under `strict`, any update to an invalid document is rejected too, under `moderate` it is allowed |
+
+> **Common mistake:** adding a MongoDB validator and assuming the collection is now clean. Count `{ $nor: [{ $jsonSchema: schema }] }` first.

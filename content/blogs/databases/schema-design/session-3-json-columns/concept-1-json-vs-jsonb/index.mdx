@@ -1,0 +1,319 @@
+---
+title: "Concept 1: json vs jsonb, and MySQL's JSON type"
+description: "PostgreSQL's json keeps the text exactly as sent (whitespace, key order, duplicate keys) and re-parses it on every read; jsonb parses once into a binary tree with sorted keys and the last duplicate only. On 200,000 marketplace listings jsonb was 21% larger (345 vs 286 bytes per document), took 2.4x longer to insert, and read one key 7x faster (21 vs 156 ms). json has no equality operator and no GIN index. MySQL's JSON type behaves like jsonb, plus it turns 1.50 into 1.5 and a 21-digit number into a double."
+type: "concept"
+tags: ["schema-design", "json", "jsonb", "postgresql", "mysql"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/datatype-json.html"
+  - "https://www.postgresql.org/docs/17/functions-json.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/json.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/json-utility-functions.html#function_json-storage-size"
+---
+
+<Tldr>
+A JSON column is a whole document in one cell. **PostgreSQL** offers two types. `json` stores the text as the client sent it: whitespace, key order and duplicate keys stay, and every read parses the text again. `jsonb` parses once on write into a binary format: keys sorted (shorter first), whitespace dropped, **only the last duplicate key kept**. On the lab's 200,000 listings, `jsonb` was **21% larger** (345 vs 286 bytes per document, 78 vs 65 MB of heap), inserting took **353 vs 149 ms**, and filtering on one key took **21 vs 156 ms** (best of 3, no parallel workers). `json` also has **no equality operator** (`SELECT DISTINCT` fails), no default GIN operator class and no `@>`. **MySQL**'s `JSON` type is binary like `jsonb`: sorted keys, last duplicate wins, invalid text rejected on insert (error 3140); it also rewrote `1.50` as `1.5` and a 21-digit number as `1.729e20`. Default to `jsonb` / `JSON`; use PostgreSQL `json` only to keep a payload byte-for-byte, as an audit copy.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| `json` (PostgreSQL) | The document text, checked for valid syntax and stored as is |
+| `jsonb` (PostgreSQL) | The document parsed into a binary tree: sorted keys, typed scalars, offsets to jump to a key |
+| `JSON` (MySQL) | MySQL's binary document format, similar to `jsonb` |
+| Normalization | What the binary types change on write: key order, whitespace, duplicate keys, number formatting |
+| Re-parse | Reading a key from text means scanning the text from the start, for every row |
+| **✓ / ✗** | The column type handles the step well / pays for it or cannot do it |
+
+## The lab data
+
+`listing` holds 200,000 marketplace listings (Shopee, TikTok Shop, Lazada), one attribute document each. The same text was loaded into `listing_json (attrs json)` and `listing (attrs jsonb)`. A typical document:
+
+```json
+{"size": "S", "tags": ["bestseller", "clearance"], "brand": "b15", "color": "black",
+ "price": {"amount": 57000, "currency": "VND"}, "stock": 39, "category": "tshirt",
+ "platform": {"model_id": 30, "logistics": ["spx", "ghn"], "shopee_item_id": 10000000003},
+ "weight_g": 101, "marketplace": "shopee"}
+```
+
+## PostgreSQL: json vs jsonb
+
+<Flow
+  title="PostgreSQL: the same document in json and jsonb"
+  height={400}
+  nodes={[
+    { id: 'app', label: 'Listing importer', sub: 'INSERT / SELECT', x: 290, y: 20, w: 220 },
+    { id: 'js', label: 'listing_json.attrs', sub: 'type json: the text', x: 20, y: 160, w: 300 },
+    { id: 'jb', label: 'listing.attrs', sub: 'type jsonb: parsed tree', x: 480, y: 160, w: 300 },
+    { id: 'jsv', label: 'json result', sub: 'outcome', x: 20, y: 310, w: 300 },
+    { id: 'jbv', label: 'jsonb result', sub: 'outcome', x: 480, y: 310, w: 300 },
+  ]}
+  edges={[
+    { id: 'app-js', from: 'app', to: 'js', label: 'write' },
+    { id: 'app-jb', from: 'app', to: 'jb', label: 'write' },
+    { id: 'js-v', from: 'js', to: 'jsv' },
+    { id: 'jb-v', from: 'jb', to: 'jbv' },
+  ]}
+  cases={[
+    {
+      title: 'Write one document with a duplicate key',
+      path: 'json ✓ keeps the text as sent → jsonb ✓ sorts keys, keeps the last "price" only',
+      summary: 'jsonb normalizes on write; json does not look inside.',
+      steps: [
+        {
+          title: 'The importer sends a messy payload',
+          note: 'Two "price" keys (a marketplace webhook merged two versions), double spaces, and 1.50 with a trailing zero.',
+          code: `SELECT '{"sku":"A-1",  "price": 129000, "price": 99000, "amount": 1.50}'::json  AS as_json,
+       '{"sku":"A-1",  "price": 129000, "price": 99000, "amount": 1.50}'::jsonb AS as_jsonb;`,
+          active: ['app', 'js', 'jb'],
+          edges: ['app-js', 'app-jb'],
+        },
+        {
+          title: 'json: the text, unchanged',
+          note: 'as_json = {"sku":"A-1",  "price": 129000, "price": 99000, "amount": 1.50}. Both keys stay. attrs->>\'price\' on it returned 2 for {"price":1,"price":2}: the operator takes the last one.',
+          active: ['js', 'jsv'],
+          edges: ['js-v'],
+          subs: { jsv: '✓ text as sent, 2 "price" keys' },
+        },
+        {
+          title: 'jsonb: parsed and normalized',
+          note: 'as_jsonb = {"sku": "A-1", "price": 99000, "amount": 1.50}. Keys sorted by length then bytes (sku, price, amount), the first price is gone, 1.50 kept as numeric with its scale.',
+          active: ['jb', 'jbv'],
+          edges: ['jb-v'],
+          subs: { jbv: '✓ sorted keys, last "price" only' },
+        },
+      ],
+    },
+    {
+      title: 'Store 200,000 listings',
+      path: 'json ✓ 286 B per document, insert 149 ms → jsonb ✗ 345 B, insert 353 ms',
+      summary: 'jsonb is not smaller: it stores offsets and typed values next to the data.',
+      steps: [
+        {
+          title: 'Insert the same text three ways',
+          note: 'INSERT … SELECT of 200,000 documents into temp tables, best of 3: text 59.9 ms, json 149.2 ms (syntax check), jsonb 352.8 ms (parse and build the tree).',
+          code: 'INSERT INTO t_json  SELECT id, sku, doc::json  FROM src;\nINSERT INTO t_jsonb SELECT id, sku, doc::jsonb FROM src;',
+          active: ['app', 'js', 'jb'],
+          edges: ['app-js', 'app-jb'],
+          subs: { js: 'insert 149 ms', jb: 'insert 353 ms' },
+        },
+        {
+          title: 'Size per document',
+          note: 'avg(pg_column_size(attrs)): json 286 bytes (282 bytes of text + header), jsonb 345 bytes, +21%. Heap: 65 MB vs 78 MB. jsonb keeps a 4-byte entry per key and value and stores numbers as numeric (from the PostgreSQL source, jsonb.h; not measured per field).',
+          active: ['js', 'jsv', 'jb', 'jbv'],
+          edges: ['js-v', 'jb-v'],
+          subs: { jsv: '✓ 286 B, heap 65 MB', jbv: '✗ 345 B, heap 78 MB' },
+        },
+      ],
+    },
+    {
+      title: 'Read one key from every row',
+      path: 'json ✗ re-parses each document, 156 ms → jsonb ✓ jumps to the key, 21 ms',
+      summary: 'Every json read starts parsing from the first byte.',
+      steps: [
+        {
+          title: 'Filter on brand, no index',
+          note: 'Seq Scan over 200,000 rows, 2,449 matches, max_parallel_workers_per_gather = 0.',
+          code: "SELECT count(*) FROM listing_json WHERE attrs->>'brand' = 'b27';\nSELECT count(*) FROM listing      WHERE attrs->>'brand' = 'b27';",
+          active: ['app', 'js', 'jb'],
+          edges: ['app-js', 'app-jb'],
+        },
+        {
+          title: 'json pays the parse on every row',
+          note: 'json: 156.0 ms best of 3. A nested path, sum of attrs->\'price\'->>\'amount\', took 241.8 ms.',
+          active: ['js', 'jsv'],
+          edges: ['js-v'],
+          subs: { jsv: '✗ 156 ms (nested: 242 ms)' },
+        },
+        {
+          title: 'jsonb looks the key up',
+          note: 'jsonb: 21.1 ms best of 3, nested path 36.3 ms. Sorted keys allow a binary search inside each object.',
+          active: ['jb', 'jbv'],
+          edges: ['jb-v'],
+          subs: { jbv: '✓ 21 ms (nested: 36 ms)' },
+        },
+      ],
+    },
+    {
+      title: 'Compare, de-duplicate, index',
+      path: 'json ✗ no = operator, no GIN, no @> → jsonb ✓ all three',
+      summary: 'json is a string with a syntax check; jsonb is a comparable value.',
+      steps: [
+        {
+          title: 'json refuses',
+          note: 'SELECT DISTINCT attrs FROM listing_json → ERROR: could not identify an equality operator for type json. CREATE INDEX … USING gin (attrs) → ERROR: data type json has no default operator class for access method "gin". attrs @> \'…\' → ERROR: operator does not exist: json @> unknown.',
+          active: ['app', 'js', 'jsv'],
+          edges: ['app-js', 'js-v'],
+          subs: { jsv: '✗ 3 errors' },
+        },
+        {
+          title: 'jsonb compares by value',
+          note: '\'{"b":1,"a":2}\'::jsonb = \'{"a":2,"b":1}\'::jsonb → true; \'{"a":1,"a":2}\'::jsonb = \'{"a":2}\'::jsonb → true. GIN, @>, ?, @? all work (Concept 2).',
+          active: ['app', 'jb', 'jbv'],
+          edges: ['app-jb', 'jb-v'],
+          subs: { jbv: '✓ =, @>, GIN' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| 200,000 listings | `json` | `jsonb` |
+|---|---|---|
+| Bytes per document (`pg_column_size`) | 286 | 345 (+21%) |
+| Heap size | 65 MB | 78 MB |
+| `INSERT … SELECT` (best of 3) | 149 ms | 353 ms |
+| `attrs->>'brand' = 'b27'`, Seq Scan (best of 3) | 156 ms | 21 ms |
+| Nested `attrs->'price'->>'amount'` sum | 242 ms | 36 ms |
+| Duplicate keys | kept (operators read the last) | last one only |
+| Key order, whitespace | as sent | sorted, removed |
+| `=`, `DISTINCT`, `GROUP BY`, GIN, `@>` | ✗ | ✓ |
+
+Both types reject invalid text on write: `'{"sku": "A-1", "stock": 5,}'::json` → `ERROR: invalid input syntax for type json`.
+
+## MySQL: JSON vs a TEXT column
+
+MySQL has one JSON type, binary, normalized on write. The comparison that matters there is `JSON` vs storing the document in a `TEXT` column, which some schemas do "to stay flexible".
+
+<Flow
+  title="MySQL: the same document in TEXT and JSON"
+  height={400}
+  nodes={[
+    { id: 'app', label: 'Listing importer', sub: 'INSERT / SELECT', x: 290, y: 20, w: 220 },
+    { id: 'tx', label: 'listing_text.attrs', sub: 'type TEXT', x: 20, y: 160, w: 300 },
+    { id: 'jn', label: 'listing.attrs', sub: 'type JSON: binary', x: 480, y: 160, w: 300 },
+    { id: 'txv', label: 'TEXT result', sub: 'outcome', x: 20, y: 310, w: 300 },
+    { id: 'jnv', label: 'JSON result', sub: 'outcome', x: 480, y: 310, w: 300 },
+  ]}
+  edges={[
+    { id: 'app-tx', from: 'app', to: 'tx', label: 'write' },
+    { id: 'app-jn', from: 'app', to: 'jn', label: 'write' },
+    { id: 'tx-v', from: 'tx', to: 'txv' },
+    { id: 'jn-v', from: 'jn', to: 'jnv' },
+  ]}
+  cases={[
+    {
+      title: 'Write a messy payload',
+      path: 'JSON ✓ sorted keys, last duplicate, 1.50 → 1.5, 21 digits → 1.729e20',
+      summary: 'MySQL normalizes more than jsonb: numbers too.',
+      steps: [
+        {
+          title: 'Cast the payload to JSON',
+          note: 'Duplicate price, a trailing zero, a 21-digit id (bigger than 64 bits).',
+          code: `SELECT CAST('{"sku":"A-1",  "price": 129000, "price": 99000, "amount": 1.50,
+              "id": 172900000000000000001, "zz":1, "b":2}' AS JSON);`,
+          active: ['app', 'jn'],
+          edges: ['app-jn'],
+        },
+        {
+          title: 'What was stored',
+          note: 'Result: {"b": 2, "id": 1.729e20, "zz": 1, "sku": "A-1", "price": 99000, "amount": 1.5}. Keys sorted by length then bytes, last duplicate wins, 1.50 lost its scale, and the id became a double. PostgreSQL jsonb kept 1.50 and the exact 21 digits.',
+          active: ['jn', 'jnv'],
+          edges: ['jn-v'],
+          subs: { jnv: '✗ 1.729e20: digits lost' },
+        },
+      ],
+    },
+    {
+      title: 'Write invalid JSON',
+      path: 'TEXT ✗ accepts it, fails later on read → JSON ✓ rejects the INSERT (3140)',
+      summary: 'A TEXT column moves the error from write time to read time.',
+      steps: [
+        {
+          title: 'A trailing comma',
+          note: "INSERT … VALUES (…, '{\"sku\": \"A-1\", \"stock\": 5,}') into each table.",
+          active: ['app', 'tx', 'jn'],
+          edges: ['app-tx', 'app-jn'],
+        },
+        {
+          title: 'TEXT stores it; the error comes on read',
+          note: 'The TEXT insert succeeded. Later, attrs->>\'$.sku\' on that row: ERROR 3141 (22032): Invalid JSON text in argument 1 to function json_extract: "Missing a name for object member." at position 26.',
+          active: ['tx', 'txv'],
+          edges: ['tx-v'],
+          subs: { txv: '✗ ERROR 3141 on every read' },
+        },
+        {
+          title: 'JSON rejects the write',
+          note: 'ERROR 3140 (22032): Invalid JSON text: "Missing a name for object member." at position 26 in value for column \'listing.attrs\'.',
+          active: ['jn', 'jnv'],
+          edges: ['jn-v'],
+          subs: { jnv: '✓ ERROR 3140 at INSERT' },
+        },
+      ],
+    },
+    {
+      title: 'Read one key from every row',
+      path: 'TEXT ✗ parse per row, 388 ms → JSON ✓ binary lookup, 37 ms',
+      summary: 'Same lesson as json vs jsonb.',
+      steps: [
+        {
+          title: 'Filter on brand, no index',
+          note: 'Full table scan of 200,000 rows, 2,449 matches.',
+          code: "SELECT COUNT(*) FROM listing_text WHERE attrs->>'$.brand' = 'b27';\nSELECT COUNT(*) FROM listing      WHERE attrs->>'$.brand' = 'b27';",
+          active: ['app', 'tx', 'jn'],
+          edges: ['app-tx', 'app-jn'],
+        },
+        {
+          title: 'Timings, best of 3',
+          note: 'TEXT 388 ms, JSON 37.4 ms. Storage per document: JSON_STORAGE_SIZE averaged 296 bytes against 282 bytes of text (+5%).',
+          active: ['tx', 'txv', 'jn', 'jnv'],
+          edges: ['tx-v', 'jn-v'],
+          subs: { txv: '✗ 388 ms', jnv: '✓ 37 ms, 296 B per doc' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| | PostgreSQL `json` | PostgreSQL `jsonb` | MySQL `JSON` |
+|---|---|---|---|
+| Stored as | text | binary tree | binary |
+| Duplicate keys | kept | last wins | last wins |
+| Key order | as sent | length, then bytes | length, then bytes |
+| `1.50` | `1.50` | `1.50` | `1.5` |
+| `172900000000000000001` | as sent | exact | `1.729e20` (double) |
+| Size vs text (lab) | +1% | +21% | +5% |
+| Indexable | expression B-tree only | GIN, expression B-tree | generated column, functional, multi-valued |
+
+<Pitfall>
+Marketplace APIs send large ids. TikTok Shop's product and SKU ids in the lab are 19-digit **strings**; if an importer converts them to JSON numbers, MySQL keeps them only while they fit in 64 bits, and anything larger becomes a double with 16–17 significant digits (`1.729e20`). JavaScript clients lose precision above 2^53 even sooner. Store external ids as JSON strings, or better as their own `varchar` column with a unique index.
+</Pitfall>
+
+## Real-world scenario: the webhook audit trail
+
+A seller's order service receives Shopee and Lazada webhooks. Support wants "exactly what the marketplace sent" when a buyer disputes an order; the order pipeline wants to query fields.
+
+| Option | Effect |
+|---|---|
+| One `jsonb` column | Queryable, but a duplicated key or a reordered payload is no longer visible: the evidence changed |
+| One `json` column | Byte-exact, but every query re-parses, and it cannot be indexed with GIN |
+| `raw json` (or `text`) for the audit copy + `jsonb` (or real columns) for the fields you query | Both needs met; the raw copy is written once and never read in hot paths |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Indexing Session 7, GIN](/blogs/databases/indexing/session-7-specialist-indexes/concept-1-gin) | How the inverted index used in Concept 2 is built |
+| Concept 2 | Operators and GIN classes on `jsonb` |
+| Concept 3 | MySQL's ways to index inside a `JSON` column |
+| Concept 5 | Why a binary document is rewritten whole on update |
+
+## Key takeaways
+
+1. `json` stores text: duplicates, order and spacing preserved, re-parsed on every read, no equality and no GIN.
+2. `jsonb` parses once: sorted keys, last duplicate wins, 7x faster key reads in the lab, but 21% larger and 2.4x slower to insert.
+3. MySQL `JSON` is binary like `jsonb` and also normalizes numbers (`1.50` → `1.5`, 21 digits → double).
+4. A `TEXT` column holding JSON defers syntax errors to read time and parses on every read (388 vs 37 ms).
+5. Keep external ids as strings; keep a raw copy only when you need byte-exact evidence.
+
+## Check questions
+
+1. A webhook payload contains `"status"` twice. What does each of `json`, `jsonb` and MySQL `JSON` store, and what does `->>'status'` return?
+2. Why was `jsonb` larger than `json` on the lab documents, when it removes whitespace?
+3. Why did reading one key take 156 ms on `json` and 21 ms on `jsonb`?
+4. Name three operations that fail on a `json` column and work on `jsonb`.
+5. What did MySQL store for `1.50` and for `172900000000000000001`, and why does the second matter for marketplace data?
+6. A team stores documents in a MySQL `TEXT` column. List two costs, with the lab's numbers or errors.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-3-json-columns/concept-1-json-vs-jsonb/answers">Worked answers to Q1–Q6</DeepDive>
