@@ -1,0 +1,326 @@
+---
+title: "Concept 3: Every move is one Lua script"
+description: "BullMQ changes a queue only through Lua scripts that Redis runs one at a time, so a job is never half moved and two workers can never take the same job. MONITOR showed one job's whole life as 3 scripts (add, moveToActive, moveToFinished) running 41 Redis commands, plus the worker's BZPOPMIN. Four workers with concurrency 25 processed 20,000 jobs with 0 duplicates in 3 runs; a naive queue that reads the head and then removes it gave 17,463 to 17,609 duplicate pick-ups out of 20,000."
+type: "concept"
+tags: ["bullmq", "redis", "lua", "atomicity", "concurrency"]
+status: "draft"
+sources:
+  - "https://redis.io/docs/latest/develop/interact/programmability/eval-intro/"
+  - "https://redis.io/docs/latest/commands/rpoplpush/"
+  - "https://redis.io/docs/latest/commands/bzpopmin/"
+  - "https://docs.bullmq.io/guide/architecture"
+---
+
+<Tldr>
+Redis runs one command at a time, and a **Lua script counts as one command**: while it runs, no other client's command can interleave. BullMQ puts every state change in a script: `add` (8 commands inside), `moveToActive` (9) and `moveToFinished` (24, including fetching the next job). `MONITOR` recorded one job's entire life as **3 scripts and 41 Redis commands**, plus the worker's blocking `BZPOPMIN` on the marker. Because `moveToActive` pops the id with `RPOPLPUSH` and sets the lock inside the same script, two workers cannot take the same job: **4 workers × concurrency 25 processed 20,000 jobs with 0 duplicates**, in 1,018–1,327 ms, in 3 runs. A naive queue that looks at the head with `LINDEX` and removes it with `LREM` as two commands handed out **17,463–17,609 duplicates** out of 20,000 in the same test.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Lua script | Code sent with `EVAL` (or `EVALSHA` once cached) that Redis runs to completion before the next command from any client |
+| Atomic | Other clients see the state before the script or after it, never in between |
+| `RPOPLPUSH src dst` | Removes the rightmost element of `src` and pushes it onto `dst` in one command |
+| `BZPOPMIN key timeout` | Blocks until the sorted set has a member, then pops the lowest score; BullMQ workers block on the marker key |
+| Round trip | One request and its reply over the network: what you pay latency for |
+| Duplicate pick-up | Two workers both believe they own the same job |
+| **✓ / ✗** | The command returns a job / returns nothing or loses the race |
+
+What `MONITOR` recorded for one job, added while the worker was idle (timestamps in seconds; `[lua]` lines run inside the script above them):
+
+| Script (client sends) | At | Commands inside | What they do |
+|---|---|---|---|
+| `addStandardJob` | .886524 | 8 | `INCR id`, `HMSET` job, `XADD added`, `HMGET meta`, `LPUSH wait`, `ZADD marker`, `XADD waiting` (+ `HGET meta`) |
+| worker wakes from `BZPOPMIN marker` | | | the `ZADD marker` above released it |
+| `moveToActive` | .887633 | 9 | `HMGET meta`, promote due delayed jobs, `RPOPLPUSH wait active`, `SET lock PX 30000`, `XADD active`, `HMSET processedOn`, `HINCRBY ats`, `ZADD marker`, `HGETALL` job |
+| `moveToFinished` | .895950 | 24 | check lock, `DEL` lock, `LREM active`, `HINCRBY atm`, `ZADD completed`, `HSET returnvalue`, `XADD completed`, then try the next job: `RPOPLPUSH` ✗, `ZPOPMIN prioritized` ✗, `XADD drained` |
+| `BZPOPMIN marker 5` | .903472 | | the worker blocks again, up to 5 s (`drainDelay`) |
+
+The worker started the job **1.1 ms** after `add()` was sent.
+
+## One job, three scripts
+
+<Flow
+  title="BullMQ: the scripts one job passes through"
+  height={340}
+  nodes={[
+    { id: "producer", label: "Queue.add()", sub: "producer process", x: 20, y: 20, w: 170 },
+    { id: "add", label: "add script", sub: "8 commands", x: 315, y: 20, w: 170 },
+    { id: "marker", label: "marker zset", sub: "bull:orders:marker", x: 610, y: 20, w: 170 },
+    { id: "blocked", label: "BZPOPMIN", sub: "worker, blocking conn", x: 610, y: 150, w: 170 },
+    { id: "mta", label: "moveToActive", sub: "9 commands", x: 315, y: 150, w: 170 },
+    { id: "proc", label: "processor", sub: "your function", x: 20, y: 150, w: 170 },
+    { id: "mtf", label: "moveToFinished", sub: "24 commands", x: 20, y: 280, w: 170 },
+    { id: "keys", label: "queue keys", sub: "wait, active, hash …", x: 315, y: 280, w: 170 },
+    { id: "next", label: "next job?", sub: "RPOPLPUSH inside mtf", x: 610, y: 280, w: 170 },
+  ]}
+  edges={[
+    { id: "p-add", from: "producer", to: "add", label: "EVAL" },
+    { id: "add-m", from: "add", to: "marker", label: "ZADD" },
+    { id: "m-b", from: "marker", to: "blocked", label: "wakes" },
+    { id: "b-mta", from: "blocked", to: "mta", label: "EVALSHA" },
+    { id: "mta-proc", from: "mta", to: "proc", label: "job data" },
+    { id: "proc-mtf", from: "proc", to: "mtf", label: "return" },
+    { id: "mtf-keys", from: "mtf", to: "keys", quiet: true },
+    { id: "mta-keys", from: "mta", to: "keys", quiet: true },
+    { id: "keys-next", from: "keys", to: "next", quiet: true },
+  ]}
+  cases={[
+    {
+      title: "Add",
+      path: "producer → 1 EVAL ✓ → 8 commands inside Redis ✓ → marker ✓ member added",
+      summary: "One round trip writes the job, pushes its id and wakes a worker.",
+      steps: [
+        {
+          title: "EVAL addStandardJob",
+          note: "At .886524 the producer sends one EVAL. Inside Redis: INCR, HGET meta, HMSET bull:orders:1, XADD added, HMGET meta paused/concurrency, LPUSH wait, ZADD marker, XADD waiting. No client can see the hash without the id in the wait list, or the reverse.",
+          active: ["producer", "add"],
+          edges: ["p-add"],
+        },
+        {
+          title: "ZADD marker wakes the worker",
+          note: "The worker's blocking connection has been sitting in BZPOPMIN bull:orders:marker 5. ZADD marker 0 \"0\" makes it return immediately.",
+          active: ["add", "marker", "blocked"],
+          edges: ["add-m", "m-b"],
+          subs: { marker: "\"0\" popped" },
+        },
+      ],
+    },
+    {
+      title: "Pick up",
+      path: "BZPOPMIN ✓ → EVALSHA moveToActive ✓ → RPOPLPUSH ✓ + SET lock ✓ in the same script → processor ✓ starts 1.1 ms after add",
+      summary: "Taking the job and locking it are one indivisible step.",
+      steps: [
+        {
+          title: "EVALSHA moveToActive",
+          note: "At .887633, 1.1 ms after the add: the worker's main connection sends EVALSHA d96ca626… with 11 keys. Inside: HMGET meta (paused? rate limit?), ZRANGEBYSCORE delayed (promote due jobs), RPOPLPUSH wait active.",
+          active: ["blocked", "mta", "keys"],
+          edges: ["b-mta", "mta-keys"],
+          subs: { keys: "1: wait → active" },
+        },
+        {
+          title: "Lock and hand over",
+          note: "Still inside the script: SET bull:orders:1:lock <token> PX 30000, XADD active, HMSET processedOn, HINCRBY ats 1, HGETALL bull:orders:1. The job data comes back in the same reply, so the processor starts without another round trip.",
+          active: ["mta", "proc"],
+          edges: ["mta-proc"],
+          subs: { proc: "running job 1" },
+        },
+      ],
+    },
+    {
+      title: "Finish and fetch the next job",
+      path: "processor ✓ returns → moveToFinished ✓ lock check + completed → next job? ✗ wait empty → drained → BZPOPMIN again",
+      summary: "Finishing one job and asking for the next is one script.",
+      steps: [
+        {
+          title: "EVAL moveToFinished",
+          note: "At .895950 the processor has returned. Inside: EXISTS, SCARD dependencies, ZCARD unsuccessful (flows), GET lock == token ✓, DEL lock, SREM stalled, LREM active, XTRIM events, HINCRBY atm, ZADD completed, HSET returnvalue finishedOn, XADD completed.",
+          active: ["proc", "mtf", "keys"],
+          edges: ["proc-mtf", "mtf-keys"],
+          subs: { keys: "1: active → completed" },
+        },
+        {
+          title: "Try the next job in the same script",
+          note: "fetchNext = 1, so the script continues: RPOPLPUSH wait active ✗ nil, ZPOPMIN prioritized ✗ empty, ZRANGE delayed ✗ empty, LLEN wait/active 0, XADD drained. Under load this step returns the next job instead, saving a round trip per job.",
+          active: ["keys", "next"],
+          edges: ["keys-next"],
+          subs: { next: "✗ none: drained" },
+        },
+        {
+          title: "Block again",
+          note: "At .903472 the blocking connection sends BZPOPMIN bull:orders:marker 5: sleep up to 5 s (drainDelay) or until the next ZADD marker.",
+          active: ["next", "blocked", "marker"],
+          subs: { blocked: "waiting ≤ 5 s" },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Two workers, one job
+
+The test: 20,000 jobs, 4 `Worker` objects with `concurrency: 25`, so up to 100 `moveToActive` calls in flight. Each processor counts how often it sees each job id.
+
+<Flow
+  title="BullMQ: two workers ask for work at the same moment"
+  height={330}
+  nodes={[
+    { id: "wa", label: "Worker A", sub: "EVALSHA moveToActive", x: 20, y: 20, w: 170 },
+    { id: "wb", label: "Worker B", sub: "EVALSHA moveToActive", x: 610, y: 20, w: 170 },
+    { id: "redis", label: "Redis", sub: "one script at a time", x: 315, y: 20, w: 170 },
+    { id: "wait", label: "wait list", sub: "[…, 8, 7]", x: 315, y: 150, w: 170 },
+    { id: "gota", label: "A owns job 7", sub: "lock token A", x: 20, y: 270, w: 170 },
+    { id: "gotb", label: "B owns job 8", sub: "lock token B", x: 610, y: 270, w: 170 },
+    { id: "none", label: "B gets nothing", sub: "→ BZPOPMIN marker", x: 315, y: 270, w: 170 },
+  ]}
+  edges={[
+    { id: "a-r", from: "wa", to: "redis", label: "first" },
+    { id: "b-r", from: "wb", to: "redis", label: "queued" },
+    { id: "r-w", from: "redis", to: "wait", label: "RPOPLPUSH" },
+    { id: "w-a", from: "wait", to: "gota", quiet: true },
+    { id: "w-b", from: "wait", to: "gotb", quiet: true },
+    { id: "w-n", from: "wait", to: "none", quiet: true },
+  ]}
+  cases={[
+    {
+      title: "Two jobs waiting",
+      path: "A's script ✓ runs whole: RPOPLPUSH → 7, lock A → B's script ✓ runs after: RPOPLPUSH → 8, lock B · duplicates 0",
+      summary: "Scripts are serialized, so each RPOPLPUSH sees the list the previous one left.",
+      subs: { wait: "[\"8\", \"7\"]" },
+      steps: [
+        {
+          title: "Both send at once",
+          note: "A's and B's EVALSHA arrive within microseconds. Redis executes one of them to the end first; the other waits in line. No command of B's script can run between A's RPOPLPUSH and A's SET lock.",
+          active: ["wa", "wb", "redis"],
+          edges: ["a-r", "b-r"],
+        },
+        {
+          title: "A's script: job 7",
+          note: "RPOPLPUSH wait active returns 7; SET bull:orders:7:lock tokenA PX 30000. The script ends. The list is now [\"8\"].",
+          active: ["redis", "wait", "gota"],
+          edges: ["r-w", "w-a"],
+          subs: { wait: "[\"8\"]" },
+        },
+        {
+          title: "B's script: job 8",
+          note: "B's RPOPLPUSH sees the list after A's script and gets 8. In the lab, 20,000 jobs, 4 workers × 25: 20,000 distinct ids, 0 processed twice, 1,018–1,327 ms (3 runs).",
+          active: ["redis", "wait", "gotb"],
+          edges: ["r-w", "w-b"],
+          subs: { wait: "[ ]" },
+        },
+      ],
+    },
+    {
+      title: "One job waiting",
+      path: "A's script ✓ gets 7 → B's script: RPOPLPUSH ✗ nil, ZPOPMIN prioritized ✗, delayed ✗ → B blocks on the marker",
+      summary: "The loser of the race gets nothing, never a copy.",
+      subs: { wait: "[\"7\"]" },
+      steps: [
+        {
+          title: "A wins",
+          note: "A's script runs first: RPOPLPUSH → 7, lock A.",
+          active: ["wa", "redis", "wait", "gota"],
+          edges: ["a-r", "r-w", "w-a"],
+          subs: { wait: "[ ]" },
+        },
+        {
+          title: "B finds nothing",
+          note: "B's script: RPOPLPUSH ✗ nil, ZPOPMIN prioritized ✗ nothing, next delayed timestamp ✗ none; it returns [0, 0, 0, 0]. Worker B goes back to BZPOPMIN on the marker.",
+          active: ["wb", "redis", "wait", "none"],
+          edges: ["b-r", "w-n"],
+        },
+      ],
+    },
+  ]}
+/>
+
+## The same race without a script
+
+To see what the scripts prevent, the lab built a "queue" from two separate commands: `LINDEX naive:wait 0` to read the head, then `LREM naive:wait 1 <id>` to remove it. Four clients, 20,000 ids.
+
+<Flow
+  title="Naive queue: read the head, then remove it"
+  height={300}
+  nodes={[
+    { id: "ca", label: "Client A", sub: "LINDEX, then LREM", x: 20, y: 20, w: 170 },
+    { id: "cb", label: "Client B", sub: "LINDEX, then LREM", x: 610, y: 20, w: 170 },
+    { id: "list", label: "naive:wait", sub: "[7, 8, 9 …]", x: 315, y: 20, w: 170 },
+    { id: "rema", label: "A: LREM", sub: "removed 1", x: 20, y: 220, w: 170 },
+    { id: "remb", label: "B: LREM", sub: "removed 0", x: 610, y: 220, w: 170 },
+    { id: "dup", label: "job 7 done twice", sub: "17,463–17,609 of 20,000", x: 315, y: 220, w: 170 },
+  ]}
+  edges={[
+    { id: "a-l", from: "ca", to: "list", label: "LINDEX" },
+    { id: "b-l", from: "cb", to: "list", label: "LINDEX" },
+    { id: "a-rem", from: "ca", to: "rema" },
+    { id: "b-rem", from: "cb", to: "remb" },
+    { id: "rema-dup", from: "rema", to: "dup", quiet: true },
+    { id: "remb-dup", from: "remb", to: "dup", quiet: true },
+  ]}
+  cases={[
+    {
+      title: "Both read before either removes",
+      path: "A LINDEX ✓ 7 → B LINDEX ✓ 7 → A LREM ✓ 1 removed → B LREM ✗ 0 removed, processes 7 anyway → duplicate",
+      summary: "Between two commands, another client's commands can run.",
+      steps: [
+        {
+          title: "A reads the head",
+          note: "LINDEX naive:wait 0 returns 7. A has not removed it yet: that is a second round trip.",
+          active: ["ca", "list"],
+          edges: ["a-l"],
+        },
+        {
+          title: "B reads the same head",
+          note: "B's LINDEX runs between A's two commands and also returns 7. Redis did nothing wrong: each command was atomic, the pair was not.",
+          active: ["cb", "list"],
+          edges: ["b-l"],
+        },
+        {
+          title: "Both remove, both process",
+          note: "A's LREM removes 7 (1); B's LREM finds nothing (0), but B's code already decided to process 7. Measured: 17,463–17,609 of 20,000 ids processed more than once, in 3 runs: with 4 clients reading the same head, most ids were seen by several clients.",
+          active: ["rema", "remb", "dup"],
+          edges: ["a-rem", "b-rem", "rema-dup", "remb-dup"],
+          subs: { list: "[8, 9 …]" },
+        },
+      ],
+    },
+    {
+      title: "Lucky ordering",
+      path: "A LINDEX ✓ 7 → A LREM ✓ → B LINDEX ✓ 8 → no duplicate this time",
+      summary: "The naive queue works when nothing interleaves, which is why it passes single-worker tests.",
+      steps: [
+        {
+          title: "A finishes both commands first",
+          note: "If A's LREM runs before B's LINDEX, B sees 8. With one client, every run looks like this: the bug only appears under concurrency, which is exactly when you need the queue.",
+          active: ["ca", "list", "rema"],
+          edges: ["a-l", "a-rem"],
+          subs: { list: "[8, 9 …]" },
+        },
+        {
+          title: "B takes the next one",
+          note: "B's LINDEX returns 8 and its LREM removes it. A script, or a single command such as RPOPLPUSH or LMOVE, removes the need for luck.",
+          active: ["cb", "list", "remb"],
+          edges: ["b-l", "b-rem"],
+          subs: { remb: "removed 1" },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Pitfall>
+Atomic is not the same as durable. A script runs as a unit in memory, but Redis writes it to disk later: with the lab's `appendfsync everysec`, a crash can lose up to about a second of completed scripts, jobs added and jobs finished alike. Session 6 measures that loss.
+</Pitfall>
+
+## Real-world scenario: the homemade Redis queue
+
+Before adopting BullMQ, a team syncing Shopee orders to their ERP ran a hand-written Redis queue: `LRANGE orders 0 9` to take ten ids, then `LTRIM orders 10 -1` to remove them. With one pod it worked for a year. During 11.11 they scaled to six pods, and the ERP received the same order up to six times; the warehouse picked some items twice before anyone noticed. The fix was not more locking in the application, but moving "take" and "mark as taken" into one atomic step, which is what `RPOPLPUSH`/`LMOVE` or a Lua script gives you, and what BullMQ's `moveToActive` does for every job.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | Each arrow between states is one of these scripts |
+| [Transactions Session 5, Concept 4](/blogs/databases/transactions/session-5-locks-and-indexes/concept-4-nowait-skip-locked-timeouts) | The SQL way to hand out each row once: `FOR UPDATE SKIP LOCKED` |
+| [Session 2 lab](/blogs/message-queues/bullmq/session-2-workers/lab) | Atomic pick-up prevents double delivery at fetch time; a lost lock can still cause it later |
+
+## Key takeaways
+
+1. Redis executes one command at a time; a Lua script is one command, so its writes are never interleaved with another client's.
+2. BullMQ's add, pick-up and finish are 3 scripts; one job's life was 41 commands inside them.
+3. `moveToActive` pops the id and sets the lock in one script, so two workers can never take the same job: 0 duplicates in 20,000 × 3 runs.
+4. Two separate commands (read, then remove) handed 17,463–17,609 of 20,000 ids to more than one client.
+5. `moveToFinished` also fetches the next job, saving a round trip per job under load.
+6. Atomic is not durable: a crash can still lose recent scripts (Session 6).
+
+## Check questions
+
+1. Why can no command from another client run between the `RPOPLPUSH` and the `SET … PX` inside `moveToActive`?
+2. The naive queue passed every test with one client. Why did it fail with four?
+3. How many round trips does one job cost the worker when the queue is busy, and why fewer than when it is idle?
+4. Why does BullMQ use `EVALSHA` after the first call instead of `EVAL`?
+5. A long-running Lua script blocks every other client. Why is that acceptable for BullMQ's scripts?
+6. Does "atomic" mean a completed job can never be lost? Explain.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-1-jobs-in-redis/concept-3-atomic-lua-scripts/answers">Worked answers to Q1–Q6</DeepDive>

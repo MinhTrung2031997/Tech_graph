@@ -1,0 +1,398 @@
+---
+title: "Lab and session quiz: How a job lives in Redis"
+description: "Start Redis 8.8.4 in Docker, install BullMQ 6.7.10, then read a queue key by key: the 6 keys of one job, where delayed, prioritized and LIFO jobs go, the state fields of a completed and a failed job, every Redis command of one job's life with MONITOR, a race of 4 workers against a naive queue, and the memory of 100,000 jobs with three retention settings."
+type: "how-to"
+tags: ["bullmq", "redis", "lab"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/architecture"
+  - "https://docs.bullmq.io/guide/queues/auto-removal-of-jobs"
+  - "https://redis.io/docs/latest/commands/monitor/"
+---
+
+<Tldr>
+The whole BullMQ course runs against **one Redis container** and a small Node project. Readers use the container `mq-redis` on the standard port 6379; the numbers on these pages come from the same scripts run against another container of the same image on one laptop, so byte counts should match closely and timings will not. Each exercise is **predict, run, compare**: write down what you expect before running the script.
+</Tldr>
+
+## Setup script
+
+The Message queues section uses one setup for Kafka, RabbitMQ and Redis; this course needs only the Redis part. Redis runs with AOF persistence (`appendfsync everysec`), a 200 MB memory limit and `maxmemory-policy noeviction`, the policy BullMQ requires.
+
+```bash
+#!/bin/bash
+# Message queues lab, Redis part: the Redis that every BullMQ session uses.
+# Usage: bash mq-redis.sh          (container mq-redis on localhost:6379)
+docker run -d --name mq-redis --memory 256m -p 6379:6379 redis:8.8.4 \
+  redis-server --appendonly yes --appendfsync everysec --maxmemory 200mb --maxmemory-policy noeviction
+sleep 2
+docker exec mq-redis redis-cli PING     # PONG
+docker exec mq-redis redis-cli CONFIG GET maxmemory-policy
+```
+
+Remove it with `docker rm -f mq-redis` (this deletes its data).
+
+The Node project. Create a folder, save this as `package.json`, run `npm install` (Node 22 or newer; the lab used Node 24). The Kafka and RabbitMQ clients are used by the other courses of this section; BullMQ needs only `bullmq` and `ioredis`.
+
+```json
+{
+  "name": "mq-lab",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@confluentinc/kafka-javascript": "1.11.0",
+    "amqplib": "2.4.2",
+    "bullmq": "6.7.10",
+    "ioredis": "5.8.2"
+  }
+}
+```
+
+Every script in this course imports this helper. Save it as `common.mjs` in the same folder. The port can be changed with `REDIS_PORT`:
+
+```js
+// Shared helpers for the BullMQ lab scripts.
+import { Redis } from 'ioredis';
+export const connection = { host: 'localhost', port: Number(process.env.REDIS_PORT ?? 6379) };
+export const redis = new Redis(connection);
+// A marketplace order, about 300 bytes of JSON.
+export const order = (i) => ({
+  orderId: `SHP-${240000 + i}`, shopId: 1000 + (i % 50), marketplace: 'shopee',
+  items: [{ sku: 'SKU-RED-M', qty: 2, price: 149000 }, { sku: 'SKU-BLU-L', qty: 1, price: 199000 }],
+  total: 497000, currency: 'VND', createdAt: '2026-11-11T00:00:05.000Z',
+});
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+```
+
+Run each script with `node <file>.mjs` from that folder. To watch Redis directly:
+
+```bash
+alias rcli='docker exec -it mq-redis redis-cli'
+```
+
+## Exercise 1: the keys of one job (Concept 1)
+
+**Predict:** how many keys does adding one job create, and which one holds the order's JSON? How big is the job hash for a 228-byte order?
+
+Save as `s1-keys.mjs`:
+
+```js
+// Session 1: which Redis keys one job creates, and how they change when it is processed.
+import { Queue, Worker } from 'bullmq';
+import { connection, redis, order, sleep } from './common.mjs';
+const q = new Queue('orders', { connection });
+await q.obliterate({ force: true });
+const show = async (label) => {
+  const keys = (await redis.keys('bull:orders:*')).sort();
+  console.log(`\n== ${label}: ${keys.length} keys`);
+  for (const k of keys) console.log(k.padEnd(28), (await redis.type(k)).padEnd(7), await redis.memory('USAGE', k), 'B');
+};
+const job = await q.add('sync-order', order(1));
+console.log('job id', job.id, 'data bytes', JSON.stringify(order(1)).length);
+await show('after add');
+console.log(await redis.hgetall('bull:orders:1'));
+console.log('wait', await redis.lrange('bull:orders:wait', 0, -1), 'marker', await redis.zrange('bull:orders:marker', 0, -1, 'WITHSCORES'));
+console.log('events', JSON.stringify(await redis.xrange('bull:orders:events', '-', '+')));
+console.log('meta', await redis.hgetall('bull:orders:meta'));
+let seenLock;
+const w = new Worker('orders', async (j) => {
+  seenLock = [await redis.get(`bull:orders:${j.id}:lock`), await redis.pttl(`bull:orders:${j.id}:lock`)];
+  await show('while active'); console.log('active', await redis.lrange('bull:orders:active', 0, -1));
+  console.log('job hash while active', await redis.hgetall('bull:orders:1'));
+  return { invoice: 'INV-1' };
+}, { connection });
+await new Promise((r) => w.on('completed', r)); await sleep(100);
+console.log('lock seen', seenLock);
+await show('after completed');
+console.log(await redis.hgetall('bull:orders:1'));
+console.log('completed', await redis.zrange('bull:orders:completed', 0, -1, 'WITHSCORES'));
+console.log('events', (await redis.xrange('bull:orders:events', '-', '+')).map((e) => e[1].join(' ')));
+await w.close(); await q.close(); redis.disconnect();
+```
+
+**Compare** (lab output, abridged):
+
+```text
+job id 1 data bytes 228
+
+== after add: 6 keys
+bull:orders:1                hash    667 B
+bull:orders:events           stream  379 B
+bull:orders:id               string  40 B
+bull:orders:marker           zset    51 B
+bull:orders:meta             hash    70 B
+bull:orders:wait             list    49 B
+
+== while active: 8 keys        (+ bull:orders:1:lock 96 B, bull:orders:active, bull:orders:stalled-check; wait and marker gone)
+lock seen [ '323dcca3-9c45-4441-9842-c988ae1ea37a:0', 29999 ]
+
+== after completed: 6 keys
+bull:orders:1                hash    1030 B
+bull:orders:completed        zset    59 B
+events [ 'event added jobId 1 name sync-order', 'event waiting jobId 1',
+  'event active jobId 1 prev waiting',
+  'event completed jobId 1 returnvalue {"invoice":"INV-1"} prev active', 'event drained' ]
+```
+
+Then save as `s1-targets.mjs` and run it. **Predict** the order of the wait list after adding jobs 1 (plain), 2 (`delay`), 3 (`priority: 5`), 4 (`lifo: true`) and 5 (plain).
+
+```js
+// Session 1: where add() puts a job: wait list, delayed zset or prioritized zset.
+import { Queue } from 'bullmq';
+import { connection, redis, order } from './common.mjs';
+const q = new Queue('orders', { connection });
+await q.obliterate({ force: true });
+await q.add('sync-order', order(1));                       // plain
+await q.add('sync-order', order(2), { delay: 60000 });     // delayed 60 s
+await q.add('sync-order', order(3), { priority: 5 });      // priority 5
+await q.add('sync-order', order(4), { lifo: true });       // LIFO
+await q.add('sync-order', order(5));
+console.log((await redis.keys('bull:orders:*')).sort().join('  '));
+console.log('wait (head=left)', await redis.lrange('bull:orders:wait', 0, -1));
+const d = await redis.zrange('bull:orders:delayed', 0, -1, 'WITHSCORES');
+console.log('delayed', d, 'score/4096 =', Math.floor(d[1] / 4096), 'job ts+delay =', Number(await redis.hget('bull:orders:2', 'timestamp')) + 60000);
+console.log('prioritized', await redis.zrange('bull:orders:prioritized', 0, -1, 'WITHSCORES'), 'pc', await redis.get('bull:orders:pc'));
+console.log('marker', await redis.zrange('bull:orders:marker', 0, -1, 'WITHSCORES'));
+console.log('counts', await q.getJobCounts());
+await q.close(); redis.disconnect();
+```
+
+**Compare:**
+
+```text
+wait (head=left) [ '5', '1', '4' ]
+delayed [ '2', '7356060393459712' ] score/4096 = 1795913181997 job ts+delay = 1795913181997
+prioritized [ '3', '21474836481' ] pc 1
+marker [ '0', '0', '1', '1795913181997' ]
+counts { active: 0, completed: 0, delayed: 1, failed: 0, prioritized: 1, waiting: 3, 'waiting-children': 0 }
+```
+
+## Exercise 2: states of a completed, a failed and a delayed job (Concept 2)
+
+**Predict:** job 2 throws and has no `attempts`. Is it retried? How long after `add()` does a job with `delay: 2000` start?
+
+Save as `s1-states.mjs`:
+
+```js
+// Session 1: follow a job through states: failing job, delayed job, prioritized job.
+import { Queue, Worker, QueueEvents } from 'bullmq';
+import { connection, redis, order, sleep } from './common.mjs';
+const q = new Queue('orders', { connection });
+await q.obliterate({ force: true });
+const qe = new QueueEvents('orders', { connection }); await qe.waitUntilReady();
+const log = [];
+for (const ev of ['added', 'waiting', 'delayed', 'active', 'completed', 'failed', 'drained'])
+  qe.on(ev, (a) => log.push(`${Date.now() % 100000} ${ev} ${a.jobId ?? ''}`));
+const w = new Worker('orders', async (job) => {
+  if (job.data.orderId === 'SHP-240002') throw new Error('Shopee API 500: upstream timeout');
+  return { ok: true };
+}, { connection });
+const a = await q.add('sync-order', order(1));
+const b = await q.add('sync-order', order(2));
+const c = await q.add('sync-order', order(3), { delay: 2000 });
+await sleep(2600);
+console.log(log.join('\n'));
+console.log('failed set', await redis.zrange('bull:orders:failed', 0, -1, 'WITHSCORES'));
+const h = await redis.hgetall('bull:orders:2');
+console.log('failed job hash fields', Object.keys(h).join(','), '| failedReason:', h.failedReason, '| atm', h.atm, 'ats', h.ats);
+console.log('stacktrace', h.stacktrace.slice(0, 120));
+const hc = await redis.hgetall('bull:orders:3');
+console.log('delayed job: timestamp', hc.timestamp, 'processedOn', hc.processedOn, 'waited', hc.processedOn - hc.timestamp, 'ms; delay', hc.delay);
+console.log('state of 2:', await (await q.getJob('2')).getState(), 'state of 3:', await (await q.getJob('3')).getState());
+await w.close(); await qe.close(); await q.close(); redis.disconnect();
+```
+
+**Compare** (event times are the last five digits of the clock in ms):
+
+```text
+36906 added 2          36909 delayed 3        36912 active 2         38995 waiting 3
+36906 waiting 2        36911 active 1         36913 failed 2         38995 active 3
+36909 added 3          36912 completed 1                             38995 completed 3
+failed set [ '2', '1795913236912' ]
+failed job hash fields timestamp,name,ats,finishedOn,delay,priority,stacktrace,processedOn,opts,failedReason,atm,data | failedReason: Shopee API 500: upstream timeout | atm 1 ats 1
+delayed job: timestamp 1795913236906 processedOn 1795913238994 waited 2088 ms; delay 0
+state of 2: failed state of 3: completed
+```
+
+Job 1's `added` event can be missing: `QueueEvents` starts reading the stream from its end, and the first `add()` can win the race.
+
+## Exercise 3: one job under MONITOR, and the race (Concept 3)
+
+`MONITOR` streams every command Redis executes. Start it in a second terminal, writing to a file:
+
+```bash
+docker exec mq-redis redis-cli monitor > monitor.txt
+```
+
+Save as `s1-monitor.mjs`, run it, stop `MONITOR` with Ctrl-C, then read the part between the two markers:
+
+```js
+// Session 1: one job added and processed while MONITOR records every command Redis receives.
+import { Queue, Worker } from 'bullmq';
+import { connection, redis, order, sleep } from './common.mjs';
+const q = new Queue('orders', { connection });
+await q.obliterate({ force: true });
+const w = new Worker('orders', async () => ({ invoice: 'INV-1' }), { connection });
+await w.waitUntilReady(); await sleep(500);
+console.log('MARK-START'); await redis.echo('MARK-START');
+await q.add('sync-order', order(1));
+await new Promise((r) => w.on('completed', r));
+await redis.echo('MARK-END');
+await w.close(); await q.close(); redis.disconnect();
+```
+
+```bash
+awk '/MARK-START/{f=1} f; /MARK-END/{exit}' monitor.txt | cut -c1-160
+```
+
+**Predict:** how many scripts, and how many commands inside them? **Compare:** 3 scripts (`eval` of the add script, `evalsha` of `moveToActive`, `eval` of `moveToFinished`) with 8 + 9 + 24 = 41 `[0 lua]` lines, then `"bzpopmin" "bull:orders:marker" "5"`. The table in Concept 3 lists them.
+
+Now the race. Save as `s1-race.mjs`. **Predict** the number of duplicates in each half.
+
+```js
+// Session 1: 4 workers race for 20,000 jobs. BullMQ's atomic moves vs a naive two-command "queue".
+import { Queue, Worker } from 'bullmq';
+import { Redis } from 'ioredis';
+import { connection, redis, order } from './common.mjs';
+const N = 20000;
+// 1) BullMQ: count how many times each job id is processed.
+const q = new Queue('orders', { connection });
+await q.obliterate({ force: true });
+for (let i = 0; i < N; i += 1000)
+  await q.addBulk(Array.from({ length: 1000 }, (_, k) => ({ name: 'sync-order', data: order(i + k), opts: { removeOnComplete: true } })));
+const seen = new Map(); let done = 0;
+const t0 = Date.now();
+await new Promise((resolve) => {
+  for (let w = 0; w < 4; w++) {
+    const worker = new Worker('orders', async (job) => { seen.set(job.id, (seen.get(job.id) ?? 0) + 1); }, { connection, concurrency: 25 });
+    worker.on('completed', () => { if (++done === N) resolve(); });
+  }
+});
+console.log(`BullMQ: ${N} jobs, 4 workers x concurrency 25, ${Date.now() - t0} ms; distinct ids ${seen.size}; processed twice: ${[...seen.values()].filter((v) => v > 1).length}`);
+// 2) Naive queue: read the next id with LINDEX, then remove it with LREM, as two separate commands.
+await redis.del('naive:wait');
+for (let i = 0; i < N; i += 1000) await redis.rpush('naive:wait', ...Array.from({ length: 1000 }, (_, k) => i + k + 1));
+const naive = new Map();
+await Promise.all(Array.from({ length: 4 }, async () => {
+  const c = new Redis(connection);
+  for (;;) {
+    const id = await c.lindex('naive:wait', 0);      // step 1: look at the head
+    if (id === null) break;
+    await c.lrem('naive:wait', 1, id);                // step 2: remove it (another client may have read it too)
+    naive.set(id, (naive.get(id) ?? 0) + 1);
+  }
+  c.disconnect();
+}));
+console.log(`Naive LINDEX + LREM: ${N} ids, 4 clients; distinct ${naive.size}; processed twice or more: ${[...naive.values()].filter((v) => v > 1).length}`);
+process.exit(0);
+```
+
+**Compare** (3 runs):
+
+```text
+BullMQ: 20000 jobs, 4 workers x concurrency 25, 1037 ms; distinct ids 20000; processed twice: 0
+Naive LINDEX + LREM: 20000 ids, 4 clients; distinct 20000; processed twice or more: 17609
+BullMQ: ... 1018 ms ... processed twice: 0      Naive: ... processed twice or more: 17487
+BullMQ: ... 1327 ms ... processed twice: 0      Naive: ... processed twice or more: 17463
+```
+
+## Exercise 4: memory of 100,000 jobs (Concept 4)
+
+**Predict:** bytes per waiting job and per completed job, and what is left after processing with each setting.
+
+Save as `s1-memory.mjs` (about 30 s per setting):
+
+```js
+// Session 1: Redis memory for 100,000 waiting jobs, then after processing with different removeOnComplete settings.
+import { Queue, Worker } from 'bullmq';
+import { connection, redis, order } from './common.mjs';
+const N = 100000;
+const used = async () => Number((await redis.info('memory')).match(/used_memory:(\d+)/)[1]);
+const fmt = (b) => (b / 1048576).toFixed(1) + ' MB';
+async function run(label, removeOnComplete) {
+  const q = new Queue('orders', { connection });
+  await q.obliterate({ force: true });
+  const base = await used();
+  const t0 = Date.now();
+  for (let i = 0; i < N; i += 1000)
+    await q.addBulk(Array.from({ length: 1000 }, (_, k) => ({ name: 'sync-order', data: order(i + k), opts: { removeOnComplete } })));
+  const addMs = Date.now() - t0;
+  const waiting = (await used()) - base;
+  const t1 = Date.now();
+  const w = new Worker('orders', async () => ({ invoice: 'INV' }), { connection, concurrency: 50 });
+  let done = 0;
+  await new Promise((r) => w.on('completed', () => { if (++done === N) r(); }));
+  const procMs = Date.now() - t1;
+  await w.close();
+  const after = (await used()) - base;
+  const keys = (await redis.dbsize());
+  const ev = await redis.xlen('bull:orders:events');
+  console.log(`${label}: add ${N} in ${addMs} ms (${Math.round(N / addMs * 1000)}/s); waiting ${fmt(waiting)} = ${Math.round(waiting / N)} B/job; processed in ${procMs} ms (${Math.round(N / procMs * 1000)}/s); after ${fmt(after)} = ${Math.round(after / N)} B/job; keys ${keys}; events stream ${ev}`);
+  await q.obliterate({ force: true }); await q.close();
+}
+await run('keep all (default)', false);
+await run('removeOnComplete: true', true);
+await run('removeOnComplete: { count: 1000 }', { count: 1000 });
+redis.disconnect();
+```
+
+**Compare:**
+
+```text
+keep all (default): add 100000 in 2980 ms (33557/s); waiting 61.0 MB = 640 B/job; processed in 4780 ms (20921/s); after 96.7 MB = 1014 B/job; keys 100005; events stream 10063
+removeOnComplete: true: add 100000 in 3047 ms (32819/s); waiting 60.0 MB = 629 B/job; processed in 4812 ms (20781/s); after 0.5 MB = 5 B/job; keys 4; events stream 10002
+removeOnComplete: { count: 1000 }: add 100000 in 3039 ms (32906/s); waiting 61.7 MB = 647 B/job; processed in 6497 ms (15392/s); after 1.4 MB = 15 B/job; keys 1005; events stream 10065
+```
+
+Optional, and only on the lab container: fill Redis to its 200 MB limit with the default retention. Save as `s1-oom.mjs`:
+
+```js
+// Session 1: keep every completed job (the default) until Redis reaches maxmemory (200 MB in the lab container).
+import { Queue, Worker } from 'bullmq';
+import { connection, redis, order } from './common.mjs';
+const q = new Queue('orders', { connection });
+await q.obliterate({ force: true });
+const w = new Worker('orders', async () => ({ invoice: 'INV' }), { connection, concurrency: 50 });
+let added = 0;
+try {
+  for (;;) {
+    await q.addBulk(Array.from({ length: 1000 }, (_, k) => ({ name: 'sync-order', data: order(added + k) })));
+    added += 1000;
+  }
+} catch (e) {
+  const mem = (await redis.info('memory')).match(/used_memory_human:(\S+)/)[1];
+  console.log(`add failed after ${added} jobs: ${e.message}`);
+  console.log('used_memory', mem, 'maxmemory-policy', (await redis.config('GET', 'maxmemory-policy'))[1], 'counts', JSON.stringify(await q.getJobCounts('completed', 'waiting', 'active')));
+}
+await w.close(true);
+await q.obliterate({ force: true }).catch((e) => console.log('obliterate:', e.message));
+console.log('after obliterate', (await redis.info('memory')).match(/used_memory_human:(\S+)/)[1]);
+await q.close(); redis.disconnect(); process.exit(0);
+```
+
+```text
+add failed after 282000 jobs: OOM command not allowed when used memory > 'maxmemory'. script: 5ab432e8…, on @user_script:589.
+used_memory 200.17M maxmemory-policy noeviction counts {"completed":96708,"waiting":185353,"active":50}
+obliterate: OOM command not allowed when used memory > 'maxmemory'. script: 8c25f7be…, on @user_script:54.
+after obliterate 200.00M
+```
+
+Recover with `docker exec mq-redis redis-cli FLUSHALL` (lab only: it deletes everything).
+
+## Reset
+
+```bash
+docker exec mq-redis redis-cli FLUSHALL     # empty Redis, keep the container for the next sessions
+```
+
+## Session quiz
+
+1. A queue's dashboard shows 0 waiting jobs. Name three other places in Redis where unfinished jobs of that queue can be.
+2. Why does `add()` need only one round trip, and what would go wrong if the client wrote the hash and pushed the id with two separate commands?
+3. What exactly makes a job "active", and how can a job be in the active list without being worked on?
+4. In `MONITOR`, `moveToFinished` contained `RPOPLPUSH wait active`. Why is a command that takes a new job inside the script that finishes the old one?
+5. 4 BullMQ workers had 0 duplicates, the naive queue 17,463–17,609. What single property of `moveToActive` explains the difference?
+6. Your orders average 1 KB of JSON. Estimate bytes per waiting job and per kept completed job, and say how you would measure it properly.
+7. Redis is at `maxmemory` with `noeviction`. What do producers, workers and `obliterate()` see?
+8. A colleague proposes `allkeys-lru` so that "old jobs get cleaned up automatically". What do you answer?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-1-jobs-in-redis/lab/answers">Answers to the session quiz</DeepDive>

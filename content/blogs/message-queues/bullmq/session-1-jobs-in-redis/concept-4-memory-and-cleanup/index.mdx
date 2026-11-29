@@ -1,0 +1,250 @@
+---
+title: "Concept 4: What 100,000 jobs cost in memory"
+description: "Every BullMQ job lives in Redis memory. 100,000 waiting orders of 228 bytes took 60.0 to 61.7 MB (629 to 647 bytes per job); after processing, the default of keeping every completed job left 96.7 MB (1,014 bytes per job) and 100,005 keys. removeOnComplete: true left 0.5 MB and 4 keys; keeping the newest 1,000 left 1.4 MB. With the default, a 200 MB Redis refused new jobs after 282,000 with OOM, and even obliterate() failed."
+type: "concept"
+tags: ["bullmq", "redis", "memory", "removeOnComplete", "capacity"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/queues/auto-removal-of-jobs"
+  - "https://docs.bullmq.io/guide/going-to-production"
+  - "https://redis.io/docs/latest/commands/memory-usage/"
+  - "https://redis.io/docs/latest/develop/reference/eviction/"
+---
+
+<Tldr>
+A BullMQ queue is only as big as Redis's memory, and **by default nothing is ever deleted**: every completed and failed job stays in its sorted set with its full hash. Measured with 100,000 orders of 228 bytes each: waiting, they used **60.0–61.7 MB** (629–647 bytes per job). After processing with the default (keep all), Redis held **96.7 MB**, **1,014 bytes per job**, in 100,005 keys, because a finished job's hash gains `returnvalue`, `finishedOn` and counters. With `removeOnComplete: true` it held **0.5 MB** and 4 keys; with `removeOnComplete: { count: 1000 }`, **1.4 MB** and 1,005 keys, at the price of slower completion (15,392 instead of 20,921 jobs/s). With the default and a 200 MB `maxmemory`, `add()` failed after **282,000 jobs** with `OOM command not allowed when used memory > 'maxmemory'`, and `obliterate()` failed with the same error.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `MEMORY USAGE key` | Bytes Redis uses for one key, including its internal structures |
+| `used_memory` | Total bytes allocated by Redis (`INFO memory`); the number `maxmemory` is compared with |
+| `removeOnComplete` / `removeOnFail` | Job option: `false` (default, keep), `true` (delete at once), `{ count: N }` (keep the newest N), `{ age: seconds }` (keep for that long) |
+| `maxmemory` | The memory limit of Redis (200 MB in the lab container) |
+| `maxmemory-policy noeviction` | At the limit, refuse writes with an OOM error instead of deleting keys; the setting BullMQ requires |
+| Events stream | `bull:orders:events`, trimmed to about 10,000 entries: its size does not grow with job count |
+| **✓ / ✗** | Kept in Redis / deleted |
+
+Measured, 100,000 jobs added with `addBulk` in batches of 1,000, processed by one worker with `concurrency: 50`, a processor that returns `{ invoice: 'INV' }` at once:
+
+| Setting | Add time | Waiting | After processing | Keys after | Processing rate |
+|---|---|---|---|---|---|
+| default (keep all) | 2,980 ms | 61.0 MB, 640 B/job | **96.7 MB, 1,014 B/job** | 100,005 | 20,921 jobs/s |
+| `removeOnComplete: true` | 3,047 ms | 60.0 MB, 629 B/job | **0.5 MB** | 4 | 20,781 jobs/s |
+| `removeOnComplete: { count: 1000 }` | 3,039 ms | 61.7 MB, 647 B/job | **1.4 MB** | 1,005 | 15,392 jobs/s |
+
+The events stream held 10,002–10,065 entries in all three runs. Memory per job depends mostly on the size of `data` and `returnvalue`: this lab's orders are 228 bytes of JSON, and a hash holding values over 64 bytes is stored as a real hash table rather than the compact listpack encoding.
+
+## What happens to a finished job
+
+<Flow
+  title="BullMQ: what moveToFinished keeps"
+  height={360}
+  nodes={[
+    { id: "worker", label: "Worker", sub: "processor returned", x: 20, y: 20, w: 170 },
+    { id: "mtf", label: "moveToFinished", sub: "reads keepJobs", x: 315, y: 20, w: 170 },
+    { id: "events", label: "events stream", sub: "~10,000 entries", x: 610, y: 20, w: 170 },
+    { id: "completed", label: "completed zset", sub: "bull:orders:completed", x: 20, y: 160, w: 170 },
+    { id: "hash", label: "job hash", sub: "bull:orders:<id>", x: 315, y: 160, w: 170 },
+    { id: "trim", label: "trim oldest", sub: "removeJobsByMaxCount", x: 610, y: 160, w: 170 },
+    { id: "memory", label: "used_memory", sub: "INFO memory", x: 315, y: 290, w: 170 },
+  ]}
+  edges={[
+    { id: "w-m", from: "worker", to: "mtf" },
+    { id: "m-ev", from: "mtf", to: "events", label: "XADD" },
+    { id: "m-c", from: "mtf", to: "completed", quiet: true },
+    { id: "m-h", from: "mtf", to: "hash", quiet: true },
+    { id: "m-t", from: "mtf", to: "trim", quiet: true },
+    { id: "h-mem", from: "hash", to: "memory", quiet: true },
+  ]}
+  cases={[
+    {
+      title: "Default: keep everything",
+      path: "completed ✓ ZADD → hash ✓ kept and grows (+returnvalue, finishedOn, atm) → trim ✗ never → memory ✓ 96.7 MB for 100,000",
+      summary: "Every finished job stays forever, with its data.",
+      subs: { completed: "(empty)", hash: "640 B waiting", memory: "61.0 MB waiting" },
+      steps: [
+        {
+          title: "keepJobs = { count: -1 }",
+          note: "removeOnComplete is false, which the worker passes to the script as 'keep without limit'. The script ZADDs the id to bull:orders:completed with score finishedOn.",
+          active: ["worker", "mtf", "completed", "events"],
+          edges: ["w-m", "m-c", "m-ev"],
+          subs: { completed: "+1 per job" },
+        },
+        {
+          title: "The hash grows",
+          note: "HSET returnvalue and finishedOn, HINCRBY atm. The job's data is still there. In the single-job trace the hash went from 667 to 1,030 B; averaged over 100,000 jobs, 1,014 B per finished job against 640 B waiting.",
+          active: ["mtf", "hash"],
+          edges: ["m-h"],
+          subs: { hash: "1,014 B per job" },
+        },
+        {
+          title: "Nothing is ever trimmed",
+          note: "No cleanup runs. After 100,000 jobs: 96.7 MB above the starting point and 100,005 keys. Memory grows by about 1 KB per order processed, every day, until Redis reaches maxmemory.",
+          active: ["trim", "memory"],
+          edges: ["h-mem"],
+          subs: { trim: "✗ never", memory: "96.7 MB, 100,005 keys" },
+        },
+      ],
+    },
+    {
+      title: "removeOnComplete: true",
+      path: "completed ✗ not added → hash ✗ deleted (removeJobKeys) → events ✓ still written → memory ✓ 0.5 MB",
+      summary: "The job disappears the moment it completes.",
+      subs: { completed: "(empty)", hash: "629 B waiting", memory: "60.0 MB waiting" },
+      steps: [
+        {
+          title: "keepJobs = { count: 0 }",
+          note: "With count 0 the script skips the ZADD and calls removeJobKeys: DEL bull:orders:<id> and its satellite keys (logs, dependencies, lock).",
+          active: ["worker", "mtf", "hash", "completed"],
+          edges: ["w-m", "m-h"],
+          subs: { hash: "✗ deleted", completed: "✗ not added" },
+        },
+        {
+          title: "Only the event remains",
+          note: "XADD completed still goes to the events stream, so QueueEvents listeners see it. After 100,000 jobs: 0.5 MB and 4 keys (id counter, meta, events, stalled-check). Processing rate 20,781 jobs/s, the same as keeping everything.",
+          active: ["mtf", "events", "memory"],
+          edges: ["m-ev", "h-mem"],
+          subs: { memory: "0.5 MB, 4 keys" },
+        },
+      ],
+    },
+    {
+      title: "removeOnComplete: { count: 1000 }",
+      path: "completed ✓ ZADD → trim ✓ oldest beyond 1,000 deleted on every completion → memory ✓ 1.4 MB → rate ✗ 15,392/s",
+      summary: "Keep a window of recent jobs for debugging, at a CPU cost per completion.",
+      subs: { completed: "(empty)", memory: "61.7 MB waiting" },
+      steps: [
+        {
+          title: "Add, then trim",
+          note: "The script ZADDs the job, then removeJobsByMaxCount: ZRANGE completed 0 -(1000+1) and deletes every older job's keys. Once the set is full, each completion deletes one old job.",
+          active: ["worker", "mtf", "completed", "trim"],
+          edges: ["w-m", "m-c", "m-t"],
+          subs: { completed: "newest 1,000", trim: "✓ 1 per completion" },
+        },
+        {
+          title: "Bounded, but slower",
+          note: "After 100,000 jobs: 1.4 MB and 1,005 keys. Processing took 6,497 ms (15,392 jobs/s) against 4,780 ms keeping everything: each completion did extra ZRANGE and DEL work. { age: 3600 } works the same way, by time instead of count.",
+          active: ["hash", "memory"],
+          edges: ["h-mem"],
+          subs: { memory: "1.4 MB, 1,005 keys" },
+        },
+      ],
+    },
+  ]}
+/>
+
+## When Redis is full
+
+The lab container has `maxmemory 200mb` and `maxmemory-policy noeviction`. A producer adding batches of 1,000 jobs while one worker processes them, with the default (keep all):
+
+<Flow
+  title="BullMQ at maxmemory with noeviction"
+  height={300}
+  nodes={[
+    { id: "producer", label: "Queue.addBulk()", sub: "batches of 1,000", x: 20, y: 20, w: 170 },
+    { id: "redis", label: "Redis", sub: "maxmemory 200 MB", x: 315, y: 20, w: 170 },
+    { id: "worker", label: "Worker", sub: "concurrency 50", x: 610, y: 20, w: 170 },
+    { id: "ok", label: "write accepted", sub: "under the limit", x: 20, y: 200, w: 170 },
+    { id: "oom", label: "OOM error", sub: "write refused", x: 315, y: 200, w: 170 },
+    { id: "stuck", label: "cleanup refused", sub: "obliterate() fails", x: 610, y: 200, w: 170 },
+  ]}
+  edges={[
+    { id: "p-r", from: "producer", to: "redis", label: "EVAL add" },
+    { id: "w-r", from: "worker", to: "redis", label: "EVAL finish" },
+    { id: "r-ok", from: "redis", to: "ok", quiet: true },
+    { id: "r-oom", from: "redis", to: "oom", quiet: true },
+    { id: "r-stuck", from: "redis", to: "stuck", quiet: true },
+  ]}
+  cases={[
+    {
+      title: "Under the limit",
+      path: "addBulk ✓ → used_memory under 200 MB ✓ → every script accepted",
+      summary: "Until the limit, everything looks healthy.",
+      steps: [
+        {
+          title: "Jobs pile up",
+          note: "The producer adds faster than one worker finishes, and every finished job is kept. Memory rises by about 640 B per waiting job and 1 KB per completed job.",
+          active: ["producer", "redis", "worker", "ok"],
+          edges: ["p-r", "w-r", "r-ok"],
+          subs: { redis: "rising" },
+        },
+      ],
+    },
+    {
+      title: "At the limit",
+      path: "addBulk ✗ OOM after 282,000 jobs → 111 jobs of that batch stored anyway → obliterate() ✗ OOM too",
+      summary: "noeviction protects the queue's keys, but every write is refused, including cleanup.",
+      steps: [
+        {
+          title: "add() refused",
+          note: "After 282,000 jobs: 'OOM command not allowed when used memory > maxmemory. script: 5ab432e8…'. used_memory 200.17M; counts completed 96,708, waiting 185,353, active 50.",
+          active: ["producer", "redis", "oom"],
+          edges: ["p-r", "r-oom"],
+          subs: { redis: "200.17 MB" },
+        },
+        {
+          title: "Half a batch",
+          note: "The counts add up to 282,111: 111 jobs of the failing batch were stored. addBulk sends its scripts in a pipeline, not a transaction, so each script succeeds or fails on its own. Retrying the whole batch would duplicate those 111.",
+          active: ["redis", "ok", "oom"],
+          edges: ["r-ok", "r-oom"],
+        },
+        {
+          title: "Even cleanup fails",
+          note: "queue.obliterate() is itself a Lua script whose first writes need memory: it failed with the same OOM error, and used_memory stayed at 200.00M. Recovery needed a manual FLUSHALL in the lab; in production, raising maxmemory first, then cleaning.",
+          active: ["worker", "redis", "stuck"],
+          edges: ["w-r", "r-stuck"],
+        },
+      ],
+    },
+  ]}
+/>
+
+<Pitfall>
+Never "fix" an OOM error by switching Redis to an eviction policy such as `allkeys-lru`. Redis would then delete keys it considers old, which can be a waiting job's hash or the `wait` list itself: jobs vanish or become impossible to process. BullMQ warns at startup when the policy is not `noeviction`: `IMPORTANT! Eviction policy is allkeys-lru. It should be "noeviction"`. Session 6 measures what eviction does to a queue.
+</Pitfall>
+
+## Sizing rule of thumb
+
+Memory ≈ (jobs waiting × bytes per waiting job) + (jobs kept after finishing × bytes per finished job) + events stream. With this lab's 228-byte orders: 640 B waiting, about 1 KB finished. Measure your own with `MEMORY USAGE bull:<queue>:<id>` on a real job, since `data` and `returnvalue` dominate. Then choose the retention:
+
+| Need | Setting |
+|---|---|
+| Nothing after success | `removeOnComplete: true` |
+| Recent history for debugging | `removeOnComplete: { age: 3600, count: 1000 }` |
+| Keep failures for investigation | `removeOnFail: { age: 7 * 24 * 3600 }` (failed jobs are fewer and more valuable) |
+| Audit trail | Write to your database in the processor; do not keep it in Redis |
+
+## Real-world scenario: the queue that filled Redis on 12.12
+
+A brand's order-sync service kept every completed job "in case we need to debug". Normal days processed 80,000 orders, about 80 MB a day at 1 KB per finished job, and nobody noticed the slow climb on a 2 GB Redis shared with the session cache. On 12.12 the service processed 900,000 orders in a day; Redis reached `maxmemory`, `add()` started failing with OOM, and webhooks from Shopee were answered with HTTP 500. Shopee retried them, adding more load. The cleanup script failed with the same OOM until an engineer raised `maxmemory` by hand. Afterwards: `removeOnComplete: { age: 86400 }`, `removeOnFail: { age: 604800 }`, a dedicated Redis for queues, and an alert at 70% of `maxmemory`.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | The job hash is most of the memory |
+| Concept 2 | Finished jobs live in the `completed` and `failed` sorted sets |
+| [Session 6 lab](/blogs/message-queues/bullmq/session-6-redis-underneath/lab) | Eviction policies, persistence and failover under BullMQ |
+
+## Key takeaways
+
+1. Every job lives in Redis memory: 629–647 B per waiting 228-byte order, about 1,014 B once finished and kept.
+2. The default keeps every completed and failed job forever: 100,000 jobs left 96.7 MB.
+3. `removeOnComplete: true` left 0.5 MB; `{ count: 1000 }` 1.4 MB but slower completion (15,392 vs 20,921 jobs/s).
+4. At `maxmemory` with `noeviction`, every write fails with OOM, including `obliterate()`.
+5. `addBulk` is a pipeline: a failing batch can be partly stored.
+6. Never switch a queue's Redis to an eviction policy; set retention instead.
+
+## Check questions
+
+1. Why does a finished job use more memory than a waiting one?
+2. Estimate the memory of a queue that processes 500,000 orders a day and keeps completed jobs for 3 days, using this lab's numbers.
+3. Why was `{ count: 1000 }` slower than both `true` and the default?
+4. At the OOM point, why did `obliterate()` fail too, and how do you get out of that state?
+5. The failing `addBulk` stored 111 of its 1,000 jobs. What does that mean for a producer that retries the whole batch?
+6. Why is `allkeys-lru` dangerous for a queue, when it is fine for a cache?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-1-jobs-in-redis/concept-4-memory-and-cleanup/answers">Worked answers to Q1–Q6</DeepDive>

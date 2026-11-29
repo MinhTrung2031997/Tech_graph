@@ -1,0 +1,229 @@
+---
+title: "Concept 2: A job's state is the key that holds its id"
+description: "A BullMQ job has no state field: it is waiting because its id is in the wait list, active because it is in the active list and has a lock key, completed or failed because it is in that sorted set. Measured: a worker moved job 1 from wait to active 7 ms after it was added, set a 30,000 ms lock, and completed it 4 ms later; the job hash grew from 667 to 1,030 bytes. A failing job went to the failed set 1 ms after starting, a job delayed 2,000 ms started after 2,088 ms."
+type: "concept"
+tags: ["bullmq", "redis", "job-states", "job-lifecycle"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/architecture"
+  - "https://docs.bullmq.io/guide/jobs"
+  - "https://docs.bullmq.io/guide/events"
+---
+
+<Tldr>
+A BullMQ job never stores "my state is X". Its state **is the structure that holds its id**: the `wait` list, the `active` list (plus a `bull:orders:<id>:lock` key while a worker owns it), the `delayed` or `prioritized` sorted set, or the `completed` / `failed` sorted set scored by finish time. The job hash collects the history in fields: `processedOn` and `ats` (attempts started) when it becomes active, `finishedOn`, `atm` (attempts made) and `returnvalue` or `failedReason` + `stacktrace` when it finishes. Measured: job 1 went from `wait` to `active` **7 ms** after `add()`, got a lock with a TTL of **30,000 ms**, completed **4 ms** later, and its hash grew from **667 to 1,030 bytes**. A job that threw went to `failed` **1 ms** after it became active. A job with `delay: 2000` started **2,088 ms** after it was added.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| waiting | Id in `bull:orders:wait` (list) |
+| prioritized | Id in `bull:orders:prioritized` (sorted set) |
+| delayed | Id in `bull:orders:delayed` (sorted set, score = due time × 4096) |
+| active | Id in `bull:orders:active` (list) **and** a lock key `bull:orders:<id>:lock` holding the worker's token |
+| completed / failed | Id in `bull:orders:completed` / `bull:orders:failed` (sorted sets, score = `finishedOn`) |
+| Lock | String key set with `SET … PX lockDuration` (default 30,000 ms); the worker that holds the token owns the job |
+| `ats` / `atm` | Hash fields: attempts **started** (incremented on every move to active) / attempts **made** (incremented on every finish) |
+| `processedOn` / `finishedOn` | Hash fields: when the current attempt started / when the job finished (ms) |
+| **✓ / ✗** | The step succeeds / fails or is not taken |
+
+The same job hash at three moments (lab, `HGETALL bull:orders:1`):
+
+| Moment | Fields | `MEMORY USAGE` |
+|---|---|---|
+| after `add()` | `name`, `data`, `opts`, `timestamp`, `delay`, `priority` | 667 B |
+| while active | + `processedOn`, `ats: 1` | 755 B |
+| after completion | + `finishedOn`, `atm: 1`, `returnvalue: {"invoice":"INV-1"}` | 1,030 B |
+
+## The life of a job
+
+<Flow
+  title="BullMQ: one job from wait to a finished set"
+  height={360}
+  nodes={[
+    { id: "delayed", label: "delayed zset", sub: "bull:orders:delayed", x: 20, y: 20, w: 170 },
+    { id: "wait", label: "wait list", sub: "bull:orders:wait", x: 315, y: 20, w: 170 },
+    { id: "worker", label: "Worker", sub: "processor function", x: 610, y: 20, w: 170 },
+    { id: "hash", label: "job hash", sub: "bull:orders:1", x: 20, y: 160, w: 170 },
+    { id: "active", label: "active list", sub: "bull:orders:active", x: 315, y: 160, w: 170 },
+    { id: "lock", label: "lock key", sub: "bull:orders:1:lock", x: 610, y: 160, w: 170 },
+    { id: "completed", label: "completed zset", sub: "score = finishedOn", x: 170, y: 300, w: 170 },
+    { id: "failed", label: "failed zset", sub: "score = finishedOn", x: 460, y: 300, w: 170 },
+  ]}
+  edges={[
+    { id: "d-w", from: "delayed", to: "wait", label: "due" },
+    { id: "w-a", from: "wait", to: "active", label: "RPOPLPUSH" },
+    { id: "a-h", from: "active", to: "hash", label: "HMSET" },
+    { id: "wk-l", from: "worker", to: "lock", label: "SET PX" },
+    { id: "a-c", from: "active", to: "completed" },
+    { id: "a-f", from: "active", to: "failed" },
+  ]}
+  cases={[
+    {
+      title: "Job 1 completes",
+      path: "wait ✓ → active ✓ RPOPLPUSH → lock ✓ SET PX 30000 → processor ✓ returns → lock ✓ token matches, DEL → completed ✓",
+      summary: "The happy path, with the measured timings and hash sizes.",
+      subs: { wait: "[\"1\"]", hash: "6 fields, 667 B", active: "[ ]", lock: "(none)", completed: "(empty)" },
+      steps: [
+        {
+          title: "t = 0: waiting",
+          note: "After add(), the id is in the wait list and the hash has 6 fields (667 B). getState() returns 'waiting' because LPOS finds the id in the wait list, not because a field says so.",
+          active: ["wait", "hash"],
+        },
+        {
+          title: "t = 7 ms: moveToActive",
+          note: "One script: RPOPLPUSH bull:orders:wait bull:orders:active, then HMSET processedOn and HINCRBY ats 1 on the hash (now 755 B), then XADD active. The id is now in the active list.",
+          active: ["wait", "active", "hash"],
+          edges: ["w-a", "a-h"],
+          subs: { wait: "[ ]", active: "[\"1\"]", hash: "ats 1, 755 B" },
+        },
+        {
+          title: "Same script: the lock",
+          note: "SET bull:orders:1:lock 323dcca3-…:0 PX 30000. The value is the worker's token plus a counter; the processor saw PTTL 29999. Only the holder of this token may finish the job.",
+          active: ["worker", "lock"],
+          edges: ["wk-l"],
+          subs: { lock: "token, PTTL 29999" },
+        },
+        {
+          title: "t = 11 ms: moveToFinished (completed)",
+          note: "The processor returned { invoice: 'INV-1' }. moveToFinished checks GET lock == token ✓, DELs it, LREMs the id from active, HINCRBY atm 1, ZADD bull:orders:completed 1795913112701 1, HSET returnvalue and finishedOn. Hash: 1,030 B.",
+          active: ["worker", "lock", "active", "completed", "hash"],
+          edges: ["a-c"],
+          subs: { lock: "✓ deleted", active: "[ ]", completed: "\"1\" @ finishedOn", hash: "atm 1, 1,030 B" },
+        },
+      ],
+    },
+    {
+      title: "Job 2 throws (no attempts set)",
+      path: "wait ✓ → active ✓ → processor ✗ throws → retry? ✗ attempts 0 → failed ✓ with failedReason + stacktrace",
+      summary: "Without attempts, the first error is final.",
+      subs: { wait: "[\"2\"]", active: "[ ]", failed: "(empty)", lock: "(none)" },
+      steps: [
+        {
+          title: "Active",
+          note: "Same moveToActive as job 1: RPOPLPUSH, lock with PX 30000, ats 1.",
+          active: ["wait", "active", "lock", "hash"],
+          edges: ["w-a", "a-h"],
+          subs: { wait: "[ ]", active: "[\"2\"]", lock: "token, PX 30000" },
+        },
+        {
+          title: "The processor throws",
+          note: "throw new Error('Shopee API 500: upstream timeout'). The job was added with no attempts option (opts {\"attempts\":0}), so there is no retry: the worker calls moveToFinished with target 'failed' 1 ms after the job became active.",
+          active: ["worker", "active"],
+        },
+        {
+          title: "Failed set",
+          note: "ZADD bull:orders:failed 1795913236912 2; HSET failedReason 'Shopee API 500: upstream timeout', stacktrace (a JSON array of stack strings), finishedOn; atm 1. The job stays there until you retry or remove it.",
+          active: ["active", "failed", "hash", "lock"],
+          edges: ["a-f"],
+          subs: { active: "[ ]", failed: "\"2\" @ finishedOn", hash: "failedReason, atm 1", lock: "✓ deleted" },
+        },
+      ],
+    },
+    {
+      title: "Job 3 is delayed 2,000 ms",
+      path: "delayed ✓ → due? ✗ not yet → due ✓ promoted to wait → active ✓ at +2,088 ms → completed ✓",
+      summary: "A delayed job moves to wait when a worker notices it is due.",
+      subs: { delayed: "\"3\" due +2000 ms", wait: "[ ]", active: "[ ]" },
+      steps: [
+        {
+          title: "t = 0: delayed",
+          note: "add() with delay: 2000 put id 3 in the delayed set and a marker with score = due time. The worker pops the marker, sees the time is in the future, and blocks until then.",
+          active: ["delayed", "hash"],
+        },
+        {
+          title: "Not due yet",
+          note: "Every moveToActive starts with promoteDelayedJobs: ZRANGEBYSCORE delayed 0 (now × 4096). Before the due time it returns nothing, so the job stays delayed.",
+          active: ["delayed", "worker"],
+          subs: { delayed: "✗ not due" },
+        },
+        {
+          title: "t = 2,088 ms: promoted and active",
+          note: "Once due, promoteDelayedJobs moves the id from delayed to wait, and the same script's RPOPLPUSH takes it to active. processedOn − timestamp = 2,088 ms: 88 ms after the due time in this run. Session 4 measures delay accuracy.",
+          active: ["delayed", "wait", "active", "lock"],
+          edges: ["d-w", "w-a"],
+          subs: { delayed: "(empty)", active: "[\"3\"]", lock: "token, PX 30000" },
+        },
+        {
+          title: "Completed",
+          note: "The processor returns; moveToFinished moves it to completed exactly like job 1.",
+          active: ["active", "completed"],
+          edges: ["a-c"],
+          subs: { active: "[ ]", completed: "\"3\"" },
+        },
+      ],
+    },
+    {
+      title: "The lock is gone when the job finishes",
+      path: "active ✓ → processor ✓ returns → lock ✗ expired (another worker took the job) → moveToFinished ✗ Missing lock",
+      summary: "Without its lock, a worker cannot finish the job it was running.",
+      subs: { active: "[\"2\"]", lock: "PX 2000 (expiring)" },
+      steps: [
+        {
+          title: "The lock expires",
+          note: "In Session 2's lab the processor blocked the event loop for 6 s with lockDuration 2000. Nothing renewed the lock, so after 2 s the key bull:orders:2:lock no longer existed, and another worker's stalled-job check gave the job to that worker.",
+          active: ["worker", "lock", "active"],
+          subs: { lock: "✗ expired" },
+        },
+        {
+          title: "Finish refused",
+          note: "When the first processor finally returned, moveToFinished found no lock with its token and returned -2. The worker emitted 'Missing lock for job 2. moveToFinished'. Its result was thrown away; the job had already been completed by the other worker. Session 2 explains locks and stalled jobs.",
+          active: ["worker", "lock", "completed"],
+          subs: { completed: "done by worker B" },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Events: the same story as a stream
+
+Every move also appends to `bull:orders:events`. `QueueEvents` reads that stream (`XREAD BLOCK`) and turns it into events. For the three jobs above:
+
+```text
+36906 added 2        36909 added 3          36911 active 1        36913 failed 2
+36906 waiting 2      36909 delayed 3        36912 completed 1     38995 waiting 3
+                                            36912 active 2        38995 active 3
+                                                                  38995 completed 3
+                                                                  38995 drained
+```
+
+The numbers are milliseconds (last five digits of the clock). `drained` means the wait list, the active list and the prioritized set are all empty. The stream is trimmed to about 10,000 entries (`opts.maxLenEvents`), so it is a live feed, not an audit log.
+
+<Pitfall>
+`getState()` and the counts are computed from where the id is, so a job hash whose id is in **no** structure (left behind by a crash during a manual edit, or by an `LREM` typed by hand) has state `unknown` and is invisible to workers, the stalled checker and dashboards. It is one more reason never to write to BullMQ keys yourself.
+</Pitfall>
+
+## Real-world scenario: invoices stuck in "active"
+
+A brand's invoice service renders VAT invoices for TikTok Shop orders. After a deploy, the dashboard shows 12 jobs "active" for an hour, while the workers log nothing. The keys explain it: the 12 ids are in `bull:invoices:active`, but `EXISTS bull:invoices:<id>:lock` returns 0 for each. The old pods were killed with `SIGKILL` mid-job, so the locks expired and nobody finished the jobs. The new pods' stalled-job checker will move them back to wait (Session 2 measures how long: up to 60 s with default settings), but only if a worker for that queue is running. The team had scaled the invoice workers to zero "until the deploy is verified", so the jobs sat there. Reading `active` together with the lock keys is the fastest way to tell "being worked on" from "abandoned".
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | The keys themselves |
+| Concept 3 | Each arrow in the diagram is one atomic Lua script |
+| [Session 2 lab](/blogs/message-queues/bullmq/session-2-workers/lab) | Locks, stalled jobs and the Missing lock error, measured |
+| [Session 3 lab](/blogs/message-queues/bullmq/session-3-retries-and-failures/lab) | What happens between active and failed when attempts and backoff are set |
+
+## Key takeaways
+
+1. A job's state is the list or sorted set that holds its id; the hash keeps history fields.
+2. Active = in the active list **and** holding a lock key (`SET … PX 30000` by default).
+3. Finishing checks the lock token, deletes the lock, and adds the id to `completed` or `failed` scored by `finishedOn`.
+4. `ats` counts attempts started, `atm` attempts made; the hash grew from 667 to 1,030 bytes over one run.
+5. Without `attempts`, the first error is final; the job waits in `failed` with `failedReason` and `stacktrace`.
+6. Delayed jobs are promoted to wait by the next `moveToActive` after they are due; here 88 ms late.
+
+## Check questions
+
+1. `getState()` returns `active` for a job. Which two keys exist for it, and what does each contain?
+2. What is the difference between `ats` and `atm`, and when can they differ?
+3. Job 2 threw an error. Why did it go straight to `failed` instead of being retried?
+4. Why are `completed` and `failed` sorted sets scored by `finishedOn` rather than lists?
+5. A worker's processor returns, but the job does not complete and the worker logs `Missing lock for job 2. moveToFinished`. What happened?
+6. Why is `bull:orders:events` not a reliable audit log of every job?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-1-jobs-in-redis/concept-2-job-states/answers">Worked answers to Q1–Q6</DeepDive>
