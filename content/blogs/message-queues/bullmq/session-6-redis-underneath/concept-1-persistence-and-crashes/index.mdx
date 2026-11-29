@@ -1,0 +1,305 @@
+---
+title: "Concept 1: What a Redis crash takes from your queue"
+description: "BullMQ jobs are only as durable as Redis's persistence setting. kill -9 right after 2,000 acknowledged adds, 10 runs per mode on Redis 8.8.4: no persistence and RDB snapshots (none taken yet) kept 0 jobs; AOF with appendfsync no and always kept all 2,000; AOF everysec kept all 2,000 in only 3 of 10 runs; in the other 7 only the part already fsynced came back (1 to 1,551 jobs). appendfsync always cost 2.5 ms per sequential add instead of 0.14 ms."
+type: "concept"
+tags: ["bullmq", "redis", "aof", "rdb", "durability", "fsync"]
+status: "draft"
+sources:
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/"
+  - "https://docs.bullmq.io/guide/going-to-production"
+---
+
+<Tldr>
+An acknowledged `queue.add` means **Redis has the job in memory**. Whether it survives a crash depends on persistence. Test: 2,000 acknowledged adds, then `docker kill -s KILL` at once, restart, count; 10 runs per mode (two batches of 5). **No persistence: 0 of 2,000** in every run. **RDB snapshots** (`save 60 10000`, no snapshot taken yet): **0 of 2,000**. **AOF `appendfsync always`** and **AOF `appendfsync no`**: **2,000 of 2,000** in every run. **AOF `everysec`**: 2,000 in only **3 of 10** runs (two batches of 5); in the other 7 only the part fsynced before the kill came back (**1** job in 5 runs, **1,257** and **1,551** in two): the jobs written after the last fsync were gone. On a real Linux server a process crash should lose nothing with any AOF mode, because the AOF bytes are already in the kernel (from the documentation). Our lab runtime lost the unsynced tail anyway, which is what a **machine** crash or power loss does: everything written since the last fsync, up to about 1 s with `everysec`, is at risk. The price of `always`: **2.5 ms** per sequential add (399 adds/s) instead of **0.14 ms** (7,256/s).
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| RDB snapshot | A forked child writes the whole dataset to `dump.rdb` when a `save <seconds> <changes>` rule fires; changes after the last snapshot exist only in memory |
+| AOF | Append-only file: every write command (here, the effects of each BullMQ script) appended to `appendonlydir/appendonly.aof.N.incr.aof` before the reply is sent |
+| `appendfsync always` | `fsync` the AOF before replying: on disk when the client sees OK |
+| `appendfsync everysec` | `fsync` once a second in a background thread: up to about 1 s of acknowledged writes only in the OS page cache |
+| `appendfsync no` | Never `fsync`; the kernel flushes when it wants (typically within 30 s) |
+| Process crash vs machine crash | A killed process leaves its written bytes in the kernel's page cache; a power loss or kernel crash loses everything not yet fsynced |
+| **✓ / ✗** | The job is in the file Redis loads at restart / the job existed only in memory or in unsynced bytes |
+
+The AOF directory after a run with `appendfsync always` (23,001 jobs, 13.3 MB: about 579 bytes of AOF per job):
+
+```text
+/data/appendonlydir:
+appendonly.aof.1.base.rdb          88     # snapshot the AOF starts from (empty)
+appendonly.aof.1.incr.aof    13317332     # every write since
+appendonly.aof.manifest           102     # which files make up the AOF
+```
+
+## No persistence
+
+<Flow
+  title="No persistence: a restart starts empty"
+  height={360}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: '2,000 × add', x: 20, y: 20, w: 180 },
+    { id: 'mem', label: 'Redis memory', sub: 'job hashes + wait', x: 300, y: 20, w: 200 },
+    { id: 'disk', label: 'Disk', sub: 'nothing written', x: 600, y: 20, w: 180 },
+    { id: 'kill', label: 'kill -9', sub: 'right after last ack', x: 300, y: 160, w: 200 },
+    { id: 'restart', label: 'Redis restarts', sub: 'loads files', x: 600, y: 160, w: 180 },
+    { id: 'lost', label: '✗ Jobs lost', sub: 'only in memory', x: 610, y: 290, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-m', from: 'producer', to: 'mem', label: 'ack' },
+    { id: 'm-d', from: 'mem', to: 'disk' },
+    { id: 'k-m', from: 'kill', to: 'mem', label: 'SIGKILL' },
+    { id: 'd-r', from: 'disk', to: 'restart' },
+    { id: 'r-l', from: 'restart', to: 'lost' },
+  ]}
+  cases={[
+    {
+      title: 'Kill after 2,000 adds',
+      path: 'add ✓ in memory → nothing on disk → kill -9 → restart loads nothing → ✗ 0 of 2,000 (10 of 10 runs)',
+      summary: 'Fastest mode, and the whole queue disappears with the process.',
+      steps: [
+        {
+          title: 'Adds acknowledged from memory',
+          note: '--appendonly no --save "": each add script runs and Redis replies. 3,000 sequential adds ran at 8,458/s (0.12 ms each).',
+          active: ['producer', 'mem'],
+          edges: ['p-m'],
+          subs: { mem: '2,000 jobs' },
+        },
+        {
+          title: 'kill -9',
+          note: 'docker kill -s KILL right after the last acknowledgement. Nothing was ever written to disk.',
+          active: ['kill', 'mem', 'disk'],
+          edges: ['k-m', 'm-d'],
+          subs: { mem: 'gone' },
+        },
+        {
+          title: '✗ Restart: an empty Redis',
+          note: 'LLEN bull:labels:wait = 0 in 10 of 10 runs; even bull:labels:id (the id counter) was gone, so new jobs restart at id 1 and can collide with ids your database stored.',
+          active: ['disk', 'restart', 'lost'],
+          edges: ['d-r', 'r-l'],
+          subs: { lost: '0 of 2,000' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## RDB snapshots only
+
+<Flow
+  title="RDB snapshots: everything since the last snapshot is lost"
+  height={360}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: '2,000 × add', x: 20, y: 20, w: 180 },
+    { id: 'mem', label: 'Redis memory', sub: 'job hashes + wait', x: 300, y: 20, w: 200 },
+    { id: 'disk', label: 'dump.rdb', sub: 'save 60 10000', x: 600, y: 20, w: 180 },
+    { id: 'kill', label: 'kill -9', sub: 'right after last ack', x: 300, y: 160, w: 200 },
+    { id: 'restart', label: 'Redis restarts', sub: 'loads dump.rdb', x: 600, y: 160, w: 180 },
+    { id: 'kept', label: '✓ Jobs back', sub: 'in last snapshot', x: 420, y: 290, w: 170 },
+    { id: 'lost', label: '✗ Jobs lost', sub: 'after last snapshot', x: 610, y: 290, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-m', from: 'producer', to: 'mem', label: 'ack' },
+    { id: 'm-d', from: 'mem', to: 'disk', label: 'BGSAVE' },
+    { id: 'k-m', from: 'kill', to: 'mem', label: 'SIGKILL' },
+    { id: 'd-r', from: 'disk', to: 'restart' },
+    { id: 'r-k', from: 'restart', to: 'kept' },
+    { id: 'r-l', from: 'restart', to: 'lost' },
+  ]}
+  cases={[
+    {
+      title: 'Kill before the save rule fires',
+      path: 'add ✓ in memory → rule "60 s and 10,000 changes" not met → no snapshot → kill -9 → ✗ 0 of 2,000 (10 of 10)',
+      summary: 'Snapshots bound the loss to the time since the last snapshot, which is minutes, not seconds.',
+      steps: [
+        {
+          title: 'Adds in memory, no snapshot yet',
+          note: '2,000 changes in under a second do not meet "60 s and 10,000 changes". 3,000 sequential adds ran at 6,889/s.',
+          active: ['producer', 'mem'],
+          edges: ['p-m'],
+          subs: { mem: '2,000 jobs', disk: 'no snapshot yet' },
+        },
+        {
+          title: 'kill -9',
+          note: 'The process dies before any BGSAVE.',
+          active: ['kill', 'mem'],
+          edges: ['k-m'],
+        },
+        {
+          title: '✗ Restart from the last snapshot',
+          note: '0 of 2,000 in 10 of 10 runs. With an older snapshot present, the queue would come back as it was at that snapshot: jobs completed since then would reappear and run again, newer jobs would be missing.',
+          active: ['disk', 'restart', 'lost'],
+          edges: ['d-r', 'r-l'],
+          subs: { lost: '0 of 2,000' },
+        },
+        {
+          title: 'When the snapshot exists',
+          note: 'Jobs saved by the last BGSAVE come back (✓); the gap is everything after it. A queue whose jobs trigger payments or labels cannot accept "minutes of jobs lost or re-run".',
+          active: ['mem', 'disk', 'restart', 'kept'],
+          edges: ['m-d', 'd-r', 'r-k'],
+        },
+      ],
+    },
+  ]}
+/>
+
+## AOF with appendfsync everysec (and no)
+
+<Flow
+  title="AOF everysec: written at once, fsynced once a second"
+  height={360}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: '2,000 × add', x: 20, y: 20, w: 180 },
+    { id: 'mem', label: 'Redis memory', sub: 'script runs', x: 300, y: 20, w: 200 },
+    { id: 'disk', label: 'incr.aof', sub: 'write ✓, fsync 1/s', x: 600, y: 20, w: 180 },
+    { id: 'kill', label: 'kill -9', sub: 'right after last ack', x: 300, y: 160, w: 200 },
+    { id: 'restart', label: 'Redis restarts', sub: 'replays the AOF', x: 600, y: 160, w: 180 },
+    { id: 'kept', label: '✓ Jobs back', sub: 'replayed from AOF', x: 420, y: 290, w: 170 },
+    { id: 'lost', label: '✗ Tail lost', sub: 'after last fsync', x: 610, y: 290, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-m', from: 'producer', to: 'mem', label: 'ack' },
+    { id: 'm-d', from: 'mem', to: 'disk', label: 'write' },
+    { id: 'k-m', from: 'kill', to: 'mem', label: 'SIGKILL' },
+    { id: 'd-r', from: 'disk', to: 'restart' },
+    { id: 'r-k', from: 'restart', to: 'kept' },
+    { id: 'r-l', from: 'restart', to: 'lost' },
+  ]}
+  cases={[
+    {
+      title: 'Process crash, bytes survive',
+      path: 'add → AOF write ✓ before reply → kill -9 → kernel still has the bytes → replay ✓ 2,000 of 2,000 (3 of 10 runs; appendfsync no: 10 of 10)',
+      summary: 'On a process crash the written AOF survives even without fsync.',
+      steps: [
+        {
+          title: 'Each add is appended before the reply',
+          note: 'Redis writes the AOF buffer to the file in its event loop before sending replies, then fsyncs in a background thread once a second. 3,000 sequential adds: 7,256/s (0.14 ms each), about the same as no persistence.',
+          active: ['producer', 'mem', 'disk'],
+          edges: ['p-m', 'm-d'],
+          subs: { disk: '1.14 MB written' },
+        },
+        {
+          title: 'kill -9 and restart',
+          note: 'Redis logged "DB loaded from incr file appendonly.aof.1.incr.aof" and LLEN wait was 2,000. With appendfsync no (never fsync), 10 of 10 runs kept all 2,000: for a process crash, the write is what counts.',
+          active: ['kill', 'mem', 'disk', 'restart', 'kept'],
+          edges: ['k-m', 'd-r', 'r-k'],
+          subs: { kept: '2,000 of 2,000' },
+        },
+      ],
+    },
+    {
+      title: 'Unsynced tail lost (machine-crash picture)',
+      path: 'add → AOF write ✓ → fsync ✗ not yet → kill -9 → file back at its last fsynced size → ✗ 449 to 1,999 lost (7 of 10 runs)',
+      summary: 'Anything written since the last fsync can be lost when the machine, not just the process, goes down.',
+      steps: [
+        {
+          title: 'The burst falls between two fsyncs',
+          note: '2,000 adds take about 0.3 s, so most or all of them can be written after the last background fsync.',
+          active: ['producer', 'mem', 'disk'],
+          edges: ['p-m', 'm-d'],
+          subs: { disk: 'tail not fsynced' },
+        },
+        {
+          title: '✗ Restart with the fsynced part only',
+          note: 'In 7 of 10 runs Redis came back with only what was fsynced: 1 job in 5 runs (the incr.aof was back to 809 bytes, from 1,144,215 at the kill), 1,257 and 1,551 in two. Waiting 1.5 s or more before the kill (one fsync later) kept all 2,000 in the runs we tried. On a normal Linux host a process kill should not do this (from the documentation); this lab runtime (Docker on macOS) dropped unsynced bytes, which is exactly what a power loss does on any machine: up to about 1 s of acknowledged jobs at risk with everysec.',
+          active: ['kill', 'disk', 'restart', 'lost'],
+          edges: ['k-m', 'd-r', 'r-l'],
+          subs: { lost: '449–1,999 lost' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## AOF with appendfsync always
+
+<Flow
+  title="AOF always: on disk before the reply"
+  height={360}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: '2,000 × add', x: 20, y: 20, w: 180 },
+    { id: 'mem', label: 'Redis memory', sub: 'script runs', x: 300, y: 20, w: 200 },
+    { id: 'disk', label: 'incr.aof', sub: 'write + fsync', x: 600, y: 20, w: 180 },
+    { id: 'kill', label: 'kill -9', sub: 'right after last ack', x: 300, y: 160, w: 200 },
+    { id: 'restart', label: 'Redis restarts', sub: 'replays the AOF', x: 600, y: 160, w: 180 },
+    { id: 'kept', label: '✓ All jobs back', sub: 'every ack fsynced', x: 420, y: 290, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-m', from: 'producer', to: 'mem', label: 'ack' },
+    { id: 'm-d', from: 'mem', to: 'disk', label: 'fsync' },
+    { id: 'k-m', from: 'kill', to: 'mem', label: 'SIGKILL' },
+    { id: 'd-r', from: 'disk', to: 'restart' },
+    { id: 'r-k', from: 'restart', to: 'kept' },
+  ]}
+  cases={[
+    {
+      title: 'Kill after 2,000 adds',
+      path: 'add → write + fsync ✓ → reply → kill -9 → replay → ✓ 2,000 of 2,000 (10 of 10)',
+      summary: 'No acknowledged job is lost, at 18 times the cost per sequential add.',
+      steps: [
+        {
+          title: 'fsync before every reply',
+          note: '3,000 sequential adds: 399/s, 2.5 ms each (everysec: 0.14 ms). In batches the cost spreads: 20,000 jobs via addBulk took 635 ms against 315 ms.',
+          active: ['producer', 'mem', 'disk'],
+          edges: ['p-m', 'm-d'],
+          subs: { disk: '13.3 MB for 23,001 jobs' },
+        },
+        {
+          title: '✓ Everything comes back',
+          note: 'kill -9, restart: 2,000 of 2,000 in 10 of 10 runs (and 23,001 of 23,001 in the larger run).',
+          active: ['kill', 'mem', 'disk', 'restart', 'kept'],
+          edges: ['k-m', 'd-r', 'r-k'],
+          subs: { kept: '2,000 of 2,000' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## The numbers
+
+| Mode | Jobs back after kill -9 (2 batches of 5 runs) | Sequential add | 20,000 via addBulk | Risk on a machine crash |
+|---|---|---|---|---|
+| No persistence | 0 in 10 of 10 | 0.12 ms (8,458/s) | 320 ms | everything |
+| RDB `save 60 10000` | 0 in 10 of 10 (no snapshot yet) | 0.15 ms (6,889/s) | 317 ms | since the last snapshot (minutes) |
+| AOF `appendfsync no` | 2,000 × 10 | not timed separately | not timed | up to the kernel's flush interval (about 30 s) |
+| AOF `appendfsync everysec` | 2,000 × 3, then 1,257 · 1,551 · 1 × 5 (10 runs) | 0.14 ms (7,256/s) | 315 ms | about 1 s (2 s worst case, from the documentation) |
+| AOF `appendfsync always` | 2,000 × 10 | 2.5 ms (399/s) | 635 ms | none for acknowledged adds |
+
+<Pitfall>
+Redis's default configuration in the official image has **no AOF**. A BullMQ deployment on a default Redis (or a managed Redis with persistence switched off to save cost) loses every waiting, delayed and scheduled job on a restart, and even the id counter, so new jobs reuse ids. Check `CONFIG GET appendonly` and `CONFIG GET appendfsync` on the Redis your queues use, not only on your laptop.
+</Pitfall>
+
+## Real-world scenario: invoices after a Redis restart
+
+An e-invoice queue for a Vietnamese brand issues invoices for each delivered marketplace order. Its Redis ran with RDB snapshots only (the managed default). After a node replacement at 10:42, Redis came back from the 10:31 snapshot: 11 minutes of new invoice jobs were gone, and about 900 jobs that had completed between 10:31 and 10:42 reappeared as waiting and ran again. The duplicates were caught only because the invoice service rejects a second invoice for the same order id. The fix was AOF `everysec` (about 1 s at risk on a machine crash), an idempotent consumer for the jobs that must not run twice, and a reconciliation job that re-adds invoices for delivered orders that have none.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 3 | Replication and failover lose writes for a different reason: the replica is behind |
+| [Session 5, Concept 5](/blogs/message-queues/bullmq/session-5-flows-and-events/concept-5-postgresql-backend) | On PostgreSQL an acknowledged add is a committed row |
+| [Transactions Session 1, Concept 3](/blogs/databases/transactions/session-1-transaction-guarantees/concept-3-durability) | The same fsync trade-off for database commits |
+| [Comparing Session 4 lab](/blogs/message-queues/comparing/session-4-broker-failure/lab) | Kafka and RabbitMQ under the same broker kill |
+
+## Key takeaways
+
+1. An acknowledged add means "in Redis memory"; durability is the persistence setting's job.
+2. No persistence and not-yet-taken RDB snapshots lost all 2,000 jobs in every run.
+3. AOF writes each change before the reply; `always` also fsyncs it and kept every job in every run.
+4. `everysec` risks the writes since the last fsync (about 1 s); in this lab it lost part or all of a 2,000-job burst in 7 of 10 kills.
+5. `always` cost 2.5 ms per sequential add instead of 0.14 ms; batching hides most of it.
+
+## Check questions
+
+1. With no persistence, even `bull:labels:id` was gone after the restart. Why is that worse than losing the jobs alone?
+2. Why did RDB snapshots keep none of the 2,000 jobs, and what would come back if a snapshot had been taken 10 minutes earlier?
+3. What does Redis do with each write between running the script and replying, under `everysec` and under `always`?
+4. `appendfsync no` kept all jobs in 10 of 10 kills. Why is it still a weak setting for a job queue?
+5. Why did `always` cost 2.5 ms per sequential add but only doubled the time of `addBulk`?
+6. Which mode would you choose for a queue of invoice jobs, and what would you add on the application side?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-6-redis-underneath/concept-1-persistence-and-crashes/answers">Worked answers to Q1–Q6</DeepDive>

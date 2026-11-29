@@ -1,0 +1,285 @@
+---
+title: "Concept 3: Failover keeps the queue running and can lose acknowledged jobs"
+description: "Redis replication is asynchronous: the primary acknowledges an add before the replica has it. With a primary, a replica and three Sentinels, killing the primary under load lost 0 jobs and stopped adds for 3.2–4.1 s. When the replica was 3 s behind, the failover promoted it and 216–321 acknowledged jobs were lost (3 runs). min-replicas-to-write rejected adds once the lag passed 2–3 s but still lost 272–354; WAIT 1 after each add confirmed 11,360 and 30,716 jobs in two runs and lost none of them."
+type: "concept"
+tags: ["bullmq", "redis", "replication", "sentinel", "failover", "wait"]
+status: "draft"
+sources:
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/replication/"
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/"
+  - "https://redis.io/docs/latest/commands/wait/"
+---
+
+<Tldr>
+A Redis replica receives the primary's writes **after** the primary has replied, so an acknowledged add can exist only on the primary. Three Sentinels watch the primary; when a majority (quorum 2) agrees it is down for `down-after-milliseconds` (2,000 here), they promote the replica and BullMQ, connected through Sentinel, reconnects to it. The test added a job every 5 ms through Sentinel and killed the primary. **Healthy replica:** 0 acknowledged jobs lost, adds paused for **3.2–4.1 s**. **Replica 3 s behind** (paused): the stale replica was promoted and **216–321** acknowledged jobs vanished (3 runs). **`min-replicas-to-write 1`, `min-replicas-max-lag 2`:** the primary rejected adds with `NOREPLICAS` once the replica was 2 s behind, but the jobs acknowledged before that were still lost (**272**, **289**, **354**). **`WAIT 1 200`** after each add tells the producer whether a replica has the job: **11,360** and **30,716** confirmed in two runs, **0** of them lost, 48 reported as not replicated each time.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Asynchronous replication | The primary replies to the client, then streams the write to the replica; the replica acknowledges its offset about once a second |
+| Sentinel | Separate process that pings the primary; `+sdown` (one Sentinel thinks it is down), `+odown` (quorum agrees), then promotes a replica: `+promoted-slave`, `+switch-master` |
+| `down-after-milliseconds 2000` | How long the primary must be unreachable before a Sentinel marks it down |
+| `min-replicas-to-write 1` + `min-replicas-max-lag 2` | The primary refuses writes (`NOREPLICAS Not enough good replicas to write.`) when no replica has acknowledged within 2 s |
+| `WAIT numreplicas timeout` | Blocks the calling connection until that many replicas have this connection's writes, or the timeout; returns the count |
+| BullMQ via Sentinel | `connection: { sentinels: [{ host, port }, …], name: 'mymaster' }`: ioredis asks Sentinel for the current primary |
+| **✓ / ✗** | The replica had the job when it was promoted / the job existed only on the dead primary |
+
+## Default asynchronous replication
+
+<Flow
+  title="Async replication: what the promoted replica has"
+  height={360}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'add every 5 ms', x: 20, y: 20, w: 180 },
+    { id: 'r1', label: 'Primary r1', sub: 'acks the add', x: 300, y: 20, w: 200 },
+    { id: 'r2', label: 'Replica r2', sub: 'applies the stream', x: 600, y: 20, w: 180 },
+    { id: 'sent', label: '3 Sentinels', sub: 'quorum 2, 2 s', x: 300, y: 160, w: 200 },
+    { id: 'has', label: '✓ Replica has it', sub: 'job survives', x: 430, y: 290, w: 170 },
+    { id: 'miss', label: '✗ Not replicated', sub: 'acked job lost', x: 620, y: 290, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-r1', from: 'producer', to: 'r1', label: 'add' },
+    { id: 'r1-r2', from: 'r1', to: 'r2', label: 'stream' },
+    { id: 's-r1', from: 'sent', to: 'r1', label: 'ping' },
+    { id: 's-r2', from: 'sent', to: 'r2', label: 'promote' },
+    { id: 'r2-has', from: 'r2', to: 'has' },
+    { id: 'r2-miss', from: 'r2', to: 'miss' },
+  ]}
+  cases={[
+    {
+      title: 'Primary killed, replica up to date',
+      path: 'add ✓ → stream ✓ within ms → kill r1 → +sdown 2 s → +odown → promote r2 (0.9 s) → producer reconnects → ✓ 0 lost',
+      summary: 'Failover costs a few seconds of unavailability and, with a current replica, no jobs.',
+      steps: [
+        {
+          title: 'Normal operation',
+          note: 'Each add is acknowledged by r1 and streamed to r2 within milliseconds (INFO replication: slave0 … state=online, lag=0).',
+          active: ['producer', 'r1', 'r2'],
+          edges: ['p-r1', 'r1-r2'],
+          subs: { r2: 'lag 0' },
+        },
+        {
+          title: 'kill the primary',
+          note: 'docker kill on r1 while the producer adds every 5 ms. Adds start to hang: ioredis queues them while it reconnects.',
+          active: ['producer', 'r1', 'sent'],
+          edges: ['s-r1'],
+          subs: { r1: '✗ dead' },
+        },
+        {
+          title: 'Sentinels promote r2',
+          note: 'Sentinel log: +sdown master (2 s after the kill), +odown quorum 2/2 57 ms later, +promoted-slave 0.9 s later, +switch-master. ioredis asks Sentinel again and reconnects to r2.',
+          active: ['sent', 'r2'],
+          edges: ['s-r2'],
+          subs: { r2: 'new primary' },
+        },
+        {
+          title: '✓ Nothing lost',
+          note: 'Three runs: 3,086, 3,342 and 3,299 acknowledged adds, 0 missing on the new primary. The longest gap between acknowledgements: 3,185, 4,118 and 4,081 ms.',
+          active: ['r2', 'has'],
+          edges: ['r2-has'],
+          subs: { has: '0 lost, 3.2–4.1 s gap' },
+        },
+      ],
+    },
+    {
+      title: 'Primary killed, replica 3 s behind',
+      path: 'replica paused → r1 keeps acking ✓ → kill r1 → replica resumes → promoted without the last writes → ✗ 216–321 acked jobs lost',
+      summary: 'Asynchronous replication loses what the replica had not received when it was promoted.',
+      steps: [
+        {
+          title: 'The replica falls behind',
+          note: 'docker pause on r2 for 3 s (a stand-in for a slow network, a long fork or a GC-like stall). r1 keeps acknowledging adds; nothing tells the producer the replica is behind.',
+          active: ['producer', 'r1', 'r2'],
+          edges: ['p-r1', 'r1-r2'],
+          subs: { r2: '✗ paused, behind' },
+        },
+        {
+          title: 'kill r1, the stale replica is promoted',
+          note: 'r1 is killed while r2 is still behind, then r2 resumes. Sentinels reach odown with quorum 3/2 and promote r2, the only candidate.',
+          active: ['sent', 'r1', 'r2'],
+          edges: ['s-r1', 's-r2'],
+          subs: { r1: '✗ dead', r2: 'promoted, stale' },
+        },
+        {
+          title: '✗ Acknowledged jobs are gone',
+          note: '321, 257 and 216 acknowledged jobs were missing on the new primary in three runs, all acknowledged in a window of about 2 s just before the kill (+5,062 to +6,905 ms in the first run). Writes earlier in the pause most likely reached r2 through its socket buffer and were applied after it resumed. Producers that logged "job added" have no record of the loss.',
+          active: ['r2', 'miss'],
+          edges: ['r2-miss'],
+          subs: { miss: '216–321 lost' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## min-replicas-to-write: stop accepting when the replica is behind
+
+<Flow
+  title="min-replicas-to-write 1, max lag 2 s"
+  height={360}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'add every 5 ms', x: 20, y: 20, w: 180 },
+    { id: 'r1', label: 'Primary r1', sub: 'checks replica lag', x: 300, y: 20, w: 200 },
+    { id: 'r2', label: 'Replica r2', sub: 'acks once a second', x: 600, y: 20, w: 180 },
+    { id: 'sent', label: '3 Sentinels', sub: 'quorum 2, 2 s', x: 300, y: 160, w: 200 },
+    { id: 'rej', label: '✗ NOREPLICAS', sub: 'add rejected', x: 20, y: 160, w: 180 },
+    { id: 'has', label: '✓ Replica has it', sub: 'job survives', x: 430, y: 290, w: 170 },
+    { id: 'miss', label: '✗ Not replicated', sub: 'acked job lost', x: 620, y: 290, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-r1', from: 'producer', to: 'r1', label: 'add' },
+    { id: 'r1-r2', from: 'r1', to: 'r2', label: 'stream' },
+    { id: 'r1-rej', from: 'r1', to: 'rej' },
+    { id: 's-r1', from: 'sent', to: 'r1', label: 'ping' },
+    { id: 's-r2', from: 'sent', to: 'r2', label: 'promote' },
+    { id: 'r2-has', from: 'r2', to: 'has' },
+    { id: 'r2-miss', from: 'r2', to: 'miss' },
+  ]}
+  cases={[
+    {
+      title: 'Replica paused, then primary killed',
+      path: 'replica stops acking → r1 accepts ✓ for 2–3 s → lag > 2 s → ✗ NOREPLICAS → kill r1 → promote r2 → ✗ jobs from the first 2–3 s lost',
+      summary: 'The setting caps the window of unreplicated writes at about max-lag; it does not close it.',
+      steps: [
+        {
+          title: 'Lag below 2 s: adds still accepted',
+          note: 'The replica\'s last acknowledgement is under 2 s old, so r1 accepts. These writes are acknowledged but not on r2.',
+          active: ['producer', 'r1', 'r2'],
+          edges: ['p-r1', 'r1-r2'],
+          subs: { r2: '✗ paused' },
+        },
+        {
+          title: '✗ Lag above 2 s: NOREPLICAS',
+          note: 'r1 now rejects each add: NOREPLICAS Not enough good replicas to write. 87 and 101 adds were rejected in two runs. Redis recounts good replicas once a second, so rejections start 2–3 s into the lag: in a third run the primary was killed 3 s into the pause before any rejection (0 rejected). The producer knows rejected jobs were not stored and can retry later.',
+          active: ['producer', 'r1', 'rej'],
+          edges: ['p-r1', 'r1-rej'],
+          subs: { rej: '87 / 101 / 0 rejected' },
+        },
+        {
+          title: 'Failover',
+          note: 'r1 killed, r2 resumed and promoted. In one run the promotion came 21 s after odown (Sentinel retried the failover), so adds stopped for 39 s; in the other two, 4.0 and 4.7 s.',
+          active: ['sent', 'r1', 'r2'],
+          edges: ['s-r1', 's-r2'],
+          subs: { r1: '✗ dead', r2: 'promoted' },
+        },
+        {
+          title: '✓ Jobs replicated before the pause survive',
+          note: 'Every job acknowledged before the replica was paused was on r2 when it was promoted: the checker found only jobs from the last 1.6–2.1 s missing.',
+          active: ['r2', 'has'],
+          edges: ['r2-has'],
+          subs: { has: 'all pre-pause jobs' },
+        },
+        {
+          title: '✗ The first 2 s are still lost',
+          note: '272, 289 and 354 acknowledged jobs missing: those acknowledged between the pause and the first NOREPLICAS (+4,526 to +6,134 ms in the first run; 2.1 s and 354 jobs in the run without rejections).',
+          active: ['r2', 'miss'],
+          edges: ['r2-miss'],
+          subs: { miss: '272–354 lost' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## WAIT after each add: know what is replicated
+
+<Flow
+  title="add + WAIT 1 200: the producer learns the truth"
+  height={360}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'add, then WAIT 1 200', x: 20, y: 20, w: 180 },
+    { id: 'r1', label: 'Primary r1', sub: 'acks the add', x: 300, y: 20, w: 200 },
+    { id: 'r2', label: 'Replica r2', sub: 'acks its offset', x: 600, y: 20, w: 180 },
+    { id: 'sent', label: '3 Sentinels', sub: 'quorum 2, 2 s', x: 300, y: 160, w: 200 },
+    { id: 'w1', label: '✓ WAIT = 1', sub: 'replicated', x: 20, y: 160, w: 120 },
+    { id: 'w0', label: '✗ WAIT = 0', sub: 'not yet', x: 160, y: 160, w: 120 },
+    { id: 'has', label: '✓ Replica has it', sub: 'confirmed job safe', x: 430, y: 290, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-r1', from: 'producer', to: 'r1', label: 'add' },
+    { id: 'r1-r2', from: 'r1', to: 'r2', label: 'stream' },
+    { id: 'p-w1', from: 'producer', to: 'w1' },
+    { id: 'p-w0', from: 'producer', to: 'w0' },
+    { id: 's-r1', from: 'sent', to: 'r1', label: 'ping' },
+    { id: 's-r2', from: 'sent', to: 'r2', label: 'promote' },
+    { id: 'r2-has', from: 'r2', to: 'has' },
+  ]}
+  cases={[
+    {
+      title: 'Replica paused, then primary killed',
+      path: 'add ✓ → WAIT ✓ 1 (healthy) … replica paused → WAIT ✗ 0 after 200 ms → kill r1 → promote → ✓ every confirmed job present',
+      summary: 'WAIT does not make replication synchronous, but it tells you which jobs are safe.',
+      steps: [
+        {
+          title: '✓ Healthy: WAIT returns 1 at once',
+          note: 'The producer adds one job at a time and calls WAIT 1 200 on the same connection (await (await queue.backend.client).wait(1, 200)). With the replica up, WAIT returns 1 within about a millisecond: 11,360 adds confirmed in 4.6 s, about 2,470 per second (a second run: 30,716 confirmed in 20 s).',
+          code: "await queue.add('label', data, { jobId });\nconst replicas = await (await queue.backend.client).wait(1, 200);",
+          active: ['producer', 'r1', 'r2', 'w1'],
+          edges: ['p-r1', 'r1-r2', 'p-w1'],
+          subs: { w1: '11,360 confirmed' },
+        },
+        {
+          title: '✗ Paused: WAIT times out with 0',
+          note: 'Each add is still acknowledged by r1, but WAIT returns 0 after 200 ms: the producer knows the job is not replicated and can keep it in its own retry list. After the failover the new primary had no replica at all, so WAIT kept returning 0: 48 adds unconfirmed in total.',
+          active: ['producer', 'r1', 'r2', 'w0'],
+          edges: ['p-r1', 'p-w0'],
+          subs: { r2: '✗ paused', w0: '48 unconfirmed' },
+        },
+        {
+          title: '✓ Every confirmed job survived',
+          note: 'After kill, resume and promotion: 0 of the 11,360 confirmed jobs missing (and 0 of 30,716 in the second run). The price: one extra round trip per add and a blocked connection while WAIT waits, so adds must be sequential or on a dedicated connection.',
+          active: ['sent', 'r1', 'r2', 'has'],
+          edges: ['s-r1', 's-r2', 'r2-has'],
+          subs: { r1: '✗ dead', has: '0 of 11,360 lost' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+| Setting | Unavailability on primary loss | Acknowledged jobs at risk | Cost |
+|---|---|---|---|
+| Async replica + Sentinel (default) | 3.2–4.1 s measured (up to tens of seconds if a failover is retried) | Whatever the replica had not received: 0 when current, 216–321 with a 3 s lag | None |
+| + `min-replicas-to-write 1`, `max-lag 2` | Same, plus rejected adds while the replica is behind | About `max-lag` to `max-lag` + 1 seconds of writes (272–354 measured) | Producers must handle `NOREPLICAS` |
+| + `WAIT 1 <ms>` after adds | Same | 0 among confirmed jobs; the rest are known to be unconfirmed | Extra round trip; WAIT blocks its connection |
+| AOF on the replica too | – | Protects the promoted replica against its own restart (Concept 1) | – |
+
+<Pitfall>
+`WAIT` blocks the connection it runs on for up to its timeout, and BullMQ pipelines many commands over one connection. In the lab, a producer that fired adds every 5 ms and called `WAIT 1 500` after each on the shared connection stalled for minutes once no replica was left: every WAIT waited the full 500 ms and every add queued behind it. Use WAIT only from a producer that adds sequentially, with a short timeout, or on a dedicated connection; and decide what to do with unconfirmed jobs (retry later, store in your database) before you need it.
+</Pitfall>
+
+## Real-world scenario: payment-captured jobs during a Redis failover
+
+A brand's checkout adds a `capture-payment` job for every TikTok Shop order paid via a wallet. Redis runs with one replica and Sentinel. During a cloud maintenance event the replica was slow for a few seconds, then the primary host was replaced; Sentinel promoted the replica and about 300 capture jobs acknowledged in the last two seconds were gone. Nobody noticed until the finance reconciliation found orders paid at the gateway but never captured. The team kept the async replica for throughput, added a nightly (now hourly) reconciliation that re-adds captures for paid orders without one, using `jobId: capture:<orderId>` so a re-add cannot double-charge, and moved the capture producer to `add` + `WAIT 1 200`, writing unconfirmed jobs to an outbox table that a sweeper retries.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Persistence protects one server against restarts; replication protects against losing the server |
+| [Replication Session 2 lab](/blogs/databases/replication/session-2-sync-vs-async/lab) | The same async vs sync trade-off in PostgreSQL, MySQL and MongoDB |
+| [Replication Session 7, Concept 5](/blogs/databases/replication/session-7-logical-replication-cdc/concept-5-delivery-and-outbox) | The outbox pattern for jobs that must not be lost |
+| [Comparing Session 4 lab](/blogs/message-queues/comparing/session-4-broker-failure/lab) | Kafka `acks=all` and RabbitMQ quorum queues under the same failure |
+
+## Key takeaways
+
+1. Redis replication is asynchronous: an acknowledged add may exist only on the primary.
+2. With a current replica, killing the primary lost 0 jobs and paused adds for 3.2–4.1 s.
+3. With a replica 3 s behind, the promoted replica was missing 216–321 acknowledged jobs.
+4. `min-replicas-to-write` rejects adds after `max-lag` seconds of lag, but the jobs acknowledged before that are still lost.
+5. `WAIT 1 <ms>` after an add tells the producer whether a replica has it: 0 of 11,360 and 0 of 30,716 confirmed jobs lost.
+
+## Check questions
+
+1. Why can a job that `queue.add` acknowledged be missing after a failover with no Redis bug involved?
+2. What happened between the kill of the primary and the first acknowledged add on the new primary, and how long did it take?
+3. Why did `min-replicas-to-write 1` with `max-lag 2` still lose 272–354 jobs, and why were 0 adds rejected in one run?
+4. What does `WAIT 1 200` returning 0 tell the producer, and what should it do with that job?
+5. Why did a producer that called `WAIT` after every pipelined add stall for minutes?
+6. Design the producer side for payment-capture jobs that must never be lost. Which Redis settings and which application measures?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-6-redis-underneath/concept-3-replication-and-failover/answers">Worked answers to Q1–Q6</DeepDive>

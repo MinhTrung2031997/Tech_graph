@@ -1,0 +1,208 @@
+---
+title: "Concept 5: Capstone: a label queue for marketplace orders"
+description: "Designing BullMQ for shipping-label generation across TikTok Shop, Shopee and Lazada, sized with measured numbers: a waiting label job with a 268-byte payload costs 686 bytes of Redis memory (2 million waiting ≈ 1.4 GB), a completed one kept by default 1,079 bytes, and removeOnComplete count 1000 kept 100,000 processed jobs at 1.8 MB. A custom jobId deduplicated a re-add while the job existed, including as completed, but not after the completed job had been removed."
+type: "concept"
+tags: ["bullmq", "redis", "capstone", "sizing", "marketplace", "design"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/going-to-production"
+  - "https://docs.bullmq.io/guide/jobs/job-ids"
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/"
+---
+
+<Tldr>
+The design: one **flow per order** (a `ship-order` parent with one `make-label` child per parcel, Session 5), one **queue pair per marketplace** with hash-tag prefixes `{tiktok}`, `{shopee}`, `{lazada}` (Concept 4), a **rate limit** per queue set to the carrier account's limit with `rateLimit` on 429 (Session 4), a **dedicated Redis** with `noeviction` (Concept 2), AOF `everysec` (Concept 1), a replica and three Sentinels (Concept 3), and custom job ids `label:<orderId>:<parcel>`. Sizing measured with a realistic 268-byte payload: **686 bytes per waiting job** (100,000 = 68.6 MB, so a 2-million-label 11.11 backlog ≈ **1.4 GB**), **1,079 bytes per completed job** if kept (the default keeps all), and **1.8 MB** after 100,000 jobs with `removeOnComplete: { count: 1000 }`. The safety net is a **reconciler** that re-adds labels for orders that should have one. Measured: a re-add with the same `jobId` was ignored while the job existed, even as completed, but **ran again** once the completed job had been removed. So the reconciler checks the order database, not just Redis.
+</Tldr>
+
+## The moving parts
+
+| Component | Setting | From |
+|---|---|---|
+| Order flow | parent `ship-order` in `order`, children `make-label` in `label`, `ignoreDependencyOnFailure` | Session 5, Concepts 1–2 |
+| Queues | `prefix: '{tiktok}'` etc., one `order` + one `label` queue per marketplace | Concept 4 |
+| Throughput limits | `setGlobalRateLimit` per label queue = carrier limit; `worker.rateLimit(retryAfter)` + `RateLimitError` on 429 | Session 4, Concept 4 |
+| Job ids | `jobId: label:<orderId>:<parcel>`, `ship:<orderId>` | measured below |
+| Retention | `removeOnComplete: { count: 1000 }`, `removeOnFail: { count: 10000 }` | measured below |
+| Redis | dedicated, `maxmemory` with headroom, `noeviction`, AOF `everysec`, 1 replica + 3 Sentinels | Concepts 1–3 |
+| Safety net | reconciler every 15 min: delivered-ready orders with no label in the database → re-add | Concept 3 |
+| **✓ / ✗** | The step succeeds / it fails and the named mechanism takes over | |
+
+Memory per job, measured with this payload (268 bytes of JSON: order id, marketplace, shop, carrier, two items, address):
+
+```text
+100,000 waiting jobs                         68.6 MB    686 B per job   (one job hash: MEMORY USAGE 731 B)
+100,000 completed, all kept (default)       107.9 MB  1,079 B per job   (one completed hash: 1,145 B)
+100,000 processed, removeOnComplete 1000      1.8 MB    (completed zset: 1,000)
+```
+
+## The design in motion
+
+<Flow
+  title="Label queue for marketplace orders: normal day, 11.11 peak, lost primary"
+  height={500}
+  nodes={[
+    { id: 'webhook', label: 'Order webhook', sub: 'TikTok Shop order', x: 20, y: 20, w: 170 },
+    { id: 'api', label: 'Order service', sub: 'flow.add, jobIds', x: 260, y: 20, w: 200 },
+    { id: 'redis', label: 'Redis primary', sub: 'AOF, noeviction', x: 560, y: 20, w: 200 },
+    { id: 'recon', label: 'Reconciler', sub: 'every 15 min', x: 20, y: 160, w: 170 },
+    { id: 'worker', label: 'Label workers', sub: '{tiktok}:label', x: 260, y: 160, w: 200 },
+    { id: 'replica', label: 'Replica + Sentinel', sub: 'async stream', x: 560, y: 160, w: 200 },
+    { id: 'dup', label: '✓ Already there', sub: 'jobId deduped', x: 20, y: 300, w: 150 },
+    { id: 'readd', label: '✗ Missing: re-add', sub: 'label:<order>:<n>', x: 190, y: 300, w: 160 },
+    { id: 'carrier', label: 'Carrier API', sub: 'GHN / J&T label', x: 400, y: 300, w: 180 },
+    { id: 'ok', label: '✓ Label created', sub: 'tracking number', x: 300, y: 420, w: 170 },
+    { id: 'r429', label: '✗ 429', sub: 'rateLimit(retryAfter)', x: 500, y: 420, w: 180 },
+  ]}
+  edges={[
+    { id: 'w-a', from: 'webhook', to: 'api', label: 'POST' },
+    { id: 'a-r', from: 'api', to: 'redis', label: 'flow.add' },
+    { id: 'r-rep', from: 'redis', to: 'replica', label: 'stream' },
+    { id: 'wk-r', from: 'worker', to: 'redis', label: 'fetch' },
+    { id: 'wk-c', from: 'worker', to: 'carrier' },
+    { id: 'c-ok', from: 'carrier', to: 'ok' },
+    { id: 'c-429', from: 'carrier', to: 'r429' },
+    { id: 'rc-a', from: 'recon', to: 'api', label: 're-add' },
+    { id: 'rc-d', from: 'recon', to: 'dup' },
+    { id: 'rc-r', from: 'recon', to: 'readd' },
+  ]}
+  cases={[
+    {
+      title: 'A normal order with two parcels',
+      path: 'webhook → flow.add (ship:TT-58001 + 2 labels) ✓ → AOF + replica ✓ → workers under the limiter → carrier ✓ ×2 → parent ships',
+      summary: 'Every component from Sessions 4–6 in one path.',
+      steps: [
+        {
+          title: 'The order arrives',
+          note: 'The order service adds one flow: parent ship:TT-58001 in {tiktok}:order, children label:TT-58001:1 and :2 in {tiktok}:label. Custom ids make a retried webhook harmless while the jobs exist.',
+          code: "await flow.add({ name: 'ship-order', queueName: 'order', prefix: '{tiktok}', opts: { jobId: `ship:${id}` },\n  children: parcels.map(n => ({ name: 'make-label', queueName: 'label', prefix: '{tiktok}',\n    data, opts: { jobId: `label:${id}:${n}`, ignoreDependencyOnFailure: true, attempts: 5 } })) });",
+          active: ['webhook', 'api', 'redis'],
+          edges: ['w-a', 'a-r'],
+          subs: { redis: '+3 jobs, ~2 KB' },
+        },
+        {
+          title: 'Durable enough, replicated',
+          note: 'AOF everysec writes the change before the reply (about 1 s at risk on a machine crash, Concept 1); the replica receives it within milliseconds (Concept 3).',
+          active: ['redis', 'replica'],
+          edges: ['r-rep'],
+        },
+        {
+          title: '✓ Labels created',
+          note: 'Label workers fetch under the queue\'s rate limit and call the carrier; each child returns only the tracking number (small results, Session 5 Concept 1). The last child releases the parent, which marks the order ready to ship on TikTok Shop.',
+          active: ['worker', 'redis', 'carrier', 'ok'],
+          edges: ['wk-r', 'wk-c', 'c-ok'],
+          subs: { ok: '2 tracking numbers' },
+        },
+      ],
+    },
+    {
+      title: '11.11 peak: the carrier throttles',
+      path: 'carrier ✗ 429 → rateLimit + RateLimitError (no attempt used) → backlog grows → 686 B per waiting job → memory alert, not eviction',
+      summary: 'The backlog is expected; it must fit in memory and drain without losing attempts.',
+      subs: { redis: 'backlog growing' },
+      steps: [
+        {
+          title: '✗ 429 from the carrier',
+          note: 'The label job reads Retry-After, calls worker.rateLimit(ms) and throws Worker.RateLimitError(): the whole {tiktok}:label queue pauses for that long and no job uses an attempt. Shopee and Lazada labels are unaffected: their queues have their own limiters (and here, their own masters).',
+          active: ['worker', 'carrier', 'r429'],
+          edges: ['wk-c', 'c-429'],
+          subs: { r429: 'paused, 0 attempts used' },
+        },
+        {
+          title: 'The backlog in memory',
+          note: 'At 686 bytes per waiting label job, 2 million waiting labels need about 1.4 GB, plus the parents. With maxmemory at 4 GB and an alert at 75 %, the team gets paged long before noeviction would refuse adds (Concept 2).',
+          active: ['api', 'redis'],
+          edges: ['a-r'],
+          subs: { redis: '2M waiting ≈ 1.4 GB' },
+        },
+        {
+          title: 'Retention keeps it from filling',
+          note: 'Kept as completed (the default), the same jobs would cost 1,079 bytes each after processing: 100,000 = 108 MB, growing all night. removeOnComplete: { count: 1000 } kept 100,000 processed jobs at 1.8 MB.',
+          active: ['worker', 'redis'],
+          edges: ['wk-r'],
+          subs: { redis: 'completed capped at 1,000' },
+        },
+      ],
+    },
+    {
+      title: 'The primary is lost',
+      path: 'primary dies → Sentinel promotes replica (3.2–4.1 s) → ✗ jobs acked in the last ~2 s may be gone → reconciler: ✓ existing jobId deduped / ✗ missing → re-added',
+      summary: 'Failover restores service; the reconciler restores the jobs it could not.',
+      steps: [
+        {
+          title: 'Failover',
+          note: 'Sentinel promotes the replica; producers and workers reconnect through Sentinel after 3.2–4.1 s (Concept 3). If the replica was behind, the labels acknowledged in its lag window (216–321 jobs with a 3 s lag in the lab) are gone, and no producer knows.',
+          active: ['redis', 'replica'],
+          edges: ['r-rep'],
+          subs: { redis: '✗ dead', replica: 'new primary' },
+        },
+        {
+          title: 'The reconciler asks the database',
+          note: 'Every 15 minutes: orders in status ready-for-label for more than 10 minutes with no label row in the order database. For each, it re-adds the flow with the same job ids.',
+          active: ['recon', 'api'],
+          edges: ['rc-a'],
+        },
+        {
+          title: '✓ Still in Redis: deduplicated',
+          note: 'Measured: a re-add with a jobId that exists (waiting, active, or kept as completed) is ignored; the job ran once.',
+          active: ['recon', 'dup'],
+          edges: ['rc-d'],
+        },
+        {
+          title: '✗ Lost or removed: re-added',
+          note: 'A job lost in the failover is added again and runs. Measured caveat: a completed job already removed by removeOnComplete is also "missing" to Redis, and the same jobId ran a second time. That is why the reconciler selects orders with no label row in the database, and the label job checks the database before calling the carrier.',
+          active: ['recon', 'readd', 'api', 'redis'],
+          edges: ['rc-r', 'rc-a', 'a-r'],
+          subs: { readd: 'runs again' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Design checklist
+
+| Question | Answer in this design | Measured basis |
+|---|---|---|
+| What if Redis restarts? | AOF everysec: about 1 s of acknowledged jobs at risk on a machine crash; `always` if adds are rare and must not be lost | Concept 1: 0 of 2,000 without AOF, 2,000 with `always` |
+| What if Redis fills up? | Dedicated instance, `noeviction`, `maxmemory` ≥ 2–3× the peak backlog, alert at 75 %, retention limits | Concept 2: silent loss with `allkeys-lru`; 686 B per waiting job |
+| What if the primary dies? | Replica + 3 Sentinels; reconciler for the lag window | Concept 3: 3.2–4.1 s unavailable, 216–321 lost with a lagging replica |
+| What if one marketplace is slow? | Separate queues and limiters per marketplace; hash tags spread them over masters if on a cluster | Concept 4; Session 4, Concept 4 |
+| What if a label fails for good? | `ignoreDependencyOnFailure`: the parent ships the rest and opens a ticket | Session 5, Concept 2 |
+| What if a job runs twice? | Label job checks the database before buying a label; carrier idempotency key = `label:<orderId>:<n>` | jobId dedup only while the job exists |
+| What does it cost? | ~2 KB per order in flight, ~1.4 GB for a 2-million-label backlog | this concept |
+
+<Pitfall>
+"We use custom job ids, so duplicates are impossible" is only true while the job is still in Redis. Retention removes completed jobs (that is its purpose), and after that the same id is a brand-new job: measured, the second add ran. Every job with an external side effect (buying a label, capturing a payment, issuing an invoice) needs its own idempotency check against the system of record.
+</Pitfall>
+
+## Real-world scenario: the team's 11.11 runbook
+
+Two weeks before 11.11 the team load-tested 3× last year's peak with the production payload and confirmed the measured 686 bytes per waiting job. They raised `maxmemory` to cover a 6-hour carrier outage, set the memory alert at 75 %, and verified `CONFIG GET maxmemory-policy` returned `noeviction` on the managed instance. They ran a failover drill (`SENTINEL FAILOVER mymaster`) at 14:00 on a weekday: workers resumed within 4 seconds and the reconciler re-added 0 jobs. On the night, the J&T API throttled for 40 minutes; the `{tiktok}:label` backlog peaked at 380,000 jobs (260 MB), drained by 02:10, and no label job used an attempt on a 429.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 4 lab](/blogs/message-queues/bullmq/session-4-delays-priorities-schedules/lab) | Rate limits and 429 handling measured |
+| [Session 5 lab](/blogs/message-queues/bullmq/session-5-flows-and-events/lab) | Flows and child-failure options measured |
+| [Comparing Session 2 lab](/blogs/message-queues/comparing/session-2-delivery-under-consumer-crash/lab) | The same idempotency problem in Kafka and RabbitMQ consumers |
+| [Replication Session 7, Concept 5](/blogs/databases/replication/session-7-logical-replication-cdc/concept-5-delivery-and-outbox) | Outbox: making "order saved" and "job added" one decision |
+
+## Key takeaways
+
+1. Size Redis from measured bytes per job: 686 B waiting, 1,079 B completed-and-kept with this payload.
+2. Retention is part of capacity: `removeOnComplete: { count: 1000 }` kept 100,000 processed jobs at 1.8 MB instead of 108 MB.
+3. One queue (and limiter) per marketplace isolates throttling and spreads load.
+4. Persistence, `noeviction` and Sentinel reduce loss; a reconciler against the database closes the gap.
+5. Custom job ids deduplicate only while the job exists; side effects need their own idempotency.
+
+## Check questions
+
+1. Estimate the Redis memory for a backlog of 2 million waiting label jobs with this payload, and what you would set `maxmemory` to.
+2. Why does the design use one label queue per marketplace instead of one queue with priorities?
+3. After a failover, why does the reconciler query the order database instead of checking whether the job exists in Redis?
+4. A re-add with `jobId: label:TT-58001:1` ran a second time. Under which condition, and what prevents a second label being bought?
+5. Which settings from Concepts 1–3 would you change if the queue issued payment captures instead of labels?
+6. List three alerts you would configure for this queue and the threshold for each, using numbers from this session.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-6-redis-underneath/concept-5-capstone-label-queue/answers">Worked answers to Q1–Q6</DeepDive>

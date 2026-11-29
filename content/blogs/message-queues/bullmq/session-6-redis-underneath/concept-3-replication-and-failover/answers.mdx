@@ -1,0 +1,71 @@
+---
+title: "Answers: Failover keeps the queue running and can lose acknowledged jobs"
+description: "Worked answers to the Session 6 Concept 3 check questions."
+companion: "answers"
+tags: ["bullmq", "redis", "replication", "sentinel", "failover", "answers"]
+status: "draft"
+sources:
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/replication/"
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/"
+  - "https://redis.io/docs/latest/commands/wait/"
+---
+
+<Tldr>
+Sentinel buys availability, not durability. The acknowledged writes a replica had not received when it was promoted are gone; `min-replicas-to-write` narrows that window and `WAIT` tells you which writes made it.
+</Tldr>
+
+## Q1. Missing without a bug
+
+**Question:** why can a job that `queue.add` acknowledged be missing after a failover with no Redis bug involved?
+
+Redis replication is asynchronous by design: the primary runs the add script, replies to the client, and only then streams the change to the replica. If the primary dies after the reply but before the replica has received or applied the change, the replica that Sentinel promotes simply never had the job. Measured with the replica paused 3 s: 216–321 acknowledged jobs missing in three runs, all acknowledged in the last 1.8–2.1 s before the kill.
+
+> **Common mistake:** reading "OK" from Redis as "safe on two machines". It means "applied on the primary's memory".
+
+## Q2. From kill to the next add
+
+**Question:** what happened between the kill of the primary and the first acknowledged add on the new primary, and how long did it take?
+
+1. The producer's adds stopped being answered; ioredis queued them and tried to reconnect.
+2. After `down-after-milliseconds` (2,000 ms) each Sentinel marked the primary subjectively down (`+sdown`); about 50–70 ms later the quorum agreed (`+odown`).
+3. One Sentinel was elected leader and promoted the replica (`+promoted-slave` about 0.9 s later), then announced `+switch-master`.
+4. ioredis asked Sentinel for the master address again, connected to the new primary and sent the queued adds.
+
+Measured: 3,185, 4,118 and 4,081 ms without acknowledgements; in one `min-replicas` run the failover was retried and adds stopped for 39 s.
+
+> **Common mistake:** setting `down-after-milliseconds` very low to shorten this. A short network blip then triggers a needless failover, which is itself a chance to lose writes.
+
+## Q3. min-replicas still lost jobs
+
+**Question:** why did `min-replicas-to-write 1` with `max-lag 2` still lose 272–354 jobs, and why were 0 adds rejected in one run?
+
+The primary only knows how long ago the replica last acknowledged its offset (replicas acknowledge about once a second). It keeps accepting writes until that age exceeds 2 s, and the writes accepted before that were acknowledged to the producer but never reached the replica. Then it rejected adds with `NOREPLICAS` (87 and 101 rejected in two runs), which is the part the setting protects. Redis recounts its "good" replicas only once a second, so rejections begin 2–3 s into the lag; in the third run the primary was killed 3 s into the pause, before the first rejection: 0 rejected, 354 lost. It limits the loss window to roughly `max-lag`; it cannot make replication synchronous.
+
+> **Common mistake:** expecting `min-replicas-to-write` to work like synchronous replication. It is a circuit breaker on lag, not a per-write guarantee.
+
+## Q4. WAIT returned 0
+
+**Question:** what does `WAIT 1 200` returning 0 tell the producer, and what should it do with that job?
+
+That within 200 ms no replica confirmed it had received this connection's writes up to the add: the job exists on the primary but would be lost if the primary died now. The job is not lost yet. Sensible handling: record it as unconfirmed (an outbox row or the producer's own retry list) and re-add it later with the same custom `jobId`, so that if it did survive, the re-add is deduplicated instead of doubled. Measured: 48 unconfirmed adds in each of two runs, 11,360 and 30,716 confirmed, 0 of the confirmed lost.
+
+> **Common mistake:** treating `WAIT … = 0` as a failed add and re-adding at once with a new id. That creates duplicates when the original survives.
+
+## Q5. The stalled producer
+
+**Question:** why did a producer that called `WAIT` after every pipelined add stall for minutes?
+
+`WAIT` blocks the connection it is sent on until enough replicas acknowledge or the timeout expires, and commands sent on the same connection after it wait behind it. The producer fired an add every 5 ms on BullMQ's single connection and a `WAIT 1 500` after each. After the failover there was no replica left, so every `WAIT` waited the full 500 ms: thousands of queued adds × 500 ms each is many minutes. With sequential add + `WAIT 1 200` the lab ran at about 2,470 confirmed adds per second while the replica was healthy.
+
+> **Common mistake:** adding `WAIT` to a high-rate shared connection. Use it from a sequential producer or a dedicated connection, with a short timeout.
+
+## Q6. Payment-capture jobs
+
+**Question:** design the producer side for payment-capture jobs that must never be lost. Which Redis settings and which application measures?
+
+- **Redis:** dedicated instance, `noeviction` (Concept 2), AOF `everysec` on primary and replica (Concept 1), one or more replicas with three Sentinels, `min-replicas-to-write 1` and a small `min-replicas-max-lag`, so a lagging replica stops writes instead of silently widening the loss window.
+- **Producer:** custom `jobId: capture:<orderId>`; `add` followed by `WAIT 1 200` on a sequential producer; an unconfirmed or failed add goes into an outbox table in the order database, in the same transaction as the order status change, and a sweeper re-adds outbox rows.
+- **Consumer:** idempotent capture (the payment gateway's idempotency key = order id).
+- **Safety net:** an hourly reconciliation that re-adds captures for paid orders without one.
+
+> **Common mistake:** trying to make Redis alone lossless. The guarantee comes from the order database (outbox and reconciliation); Redis replication shortens the time to recover.
