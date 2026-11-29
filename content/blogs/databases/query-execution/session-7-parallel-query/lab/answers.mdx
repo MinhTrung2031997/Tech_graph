@@ -1,0 +1,85 @@
+---
+title: "Answers: Parallel query session quiz"
+description: "Worked answers to the Session 7 quiz, with the lab's measured values."
+companion: "answers"
+tags: ["query-execution", "parallel-query", "lab", "answers"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/parallel-plans.html"
+  - "https://www.postgresql.org/docs/17/when-can-parallel-query-be-used.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-parameters.html#sysvar_innodb_parallel_read_threads"
+---
+
+<Tldr>
+PostgreSQL splits one query across processes when the table is big, every function is safe, the statement only reads and the estimate favours it; MySQL and MongoDB run one query on one thread, so their parallelism is something you build (split queries, shards) or limited to a few whole-index scans.
+</Tldr>
+
+## Q1. Who scanned
+
+**Question:** a plan shows `Workers Planned: 3, Workers Launched: 3` and `Parallel Seq Scan … (actual rows=250000 loops=4)`. How many processes scanned, and who were they?
+
+Four: the three launched workers and the leader. `loops` counts every process that ran the node, and the leader takes part by default (`parallel_leader_participation = on`). `rows=250000` is the average per process (4 × 250,000 = 1,000,000); the per-worker lines (`Worker 0: actual rows=…`) give the exact split, and the leader's share is the total minus the workers'.
+
+> **Common mistake:** reading `loops` as the number of workers. It is workers plus the leader, unless leader participation is off.
+
+## Q2. Two aggregate nodes
+
+**Question:** why does a parallel aggregate need two aggregate nodes, and what flows between them?
+
+Each process sees only part of the rows, so it can only compute a partial result per group: a partial count and a partial sum (for `avg`, a count and a sum, not an average). The `Partial HashAggregate` in each process sends one partial row per group up through Gather; the `Finalize` aggregate in the leader combines the partial rows of the same group. In Exercise 1: 3 processes × 5 statuses = 15 rows into Gather Merge, 5 rows out of Finalize.
+
+> **Common mistake:** thinking the workers send their raw rows to the leader. They send one row per group, which is why aggregates parallelize so well.
+
+## Q3. The curve flattens
+
+**Question:** your query got 2.4× faster with 2 workers but only 3× with 4. Give two reasons the curve flattens.
+
+1. Only part of the work splits. Starting workers, passing partial results through Gather, sorting them and finalizing stay the same size, so as the split part shrinks, the fixed part dominates (Amdahl's law). Lab: 109.3 → 59.3 → 46.5 → 36.4 ms for 0 → 3 workers; each worker removed less than the one before.
+2. The workers compete for the same CPUs, memory bandwidth and disk with each other and with every other session. On the shared lab server, the same query took 98.4 ms serial in a quiet build and 109.3 ms in a busy one.
+
+A third reason in the lab: the planner caps workers by table size, so asking for 4 on `orders` still gave 3.
+
+> **Common mistake:** setting `max_parallel_workers_per_gather` to the CPU count and expecting a linear speed-up.
+
+## Q4. Serial in production, parallel on a laptop
+
+**Question:** a colleague's query is serial in production but parallel on their laptop. List four things you would check, in order.
+
+1. `EXPLAIN ANALYZE` in production: is it planned serial (no Gather) or planned parallel with `Workers Launched: 0`? The second means an exhausted pool (`max_parallel_workers`, `max_worker_processes`), not a planning issue.
+2. The settings for that role and database: `max_parallel_workers_per_gather` may be 0 for the application role (`ALTER ROLE … SET`), or `parallel_setup_cost` raised.
+3. Functions in the query: a function that is UNSAFE in production (created without `PARALLEL SAFE`, or a different version) makes the whole query serial (Exercise 2b: 195.2 ms serial vs 81.6 ms when marked safe).
+4. The statement and its context: an `INSERT … SELECT`, `FOR UPDATE`, a cursor, or a call through a driver that fetches in batches is serial (Exercise 2d: INSERT 81.2 ms serial, CREATE TABLE AS 36.9 ms parallel). Then table size and statistics: a smaller production table, or a row estimate high enough that `parallel_tuple_cost` makes the serial plan cheaper.
+
+> **Common mistake:** jumping to cost parameters before checking whether the plan was parallel but got no workers.
+
+## Q5. UNSAFE by default
+
+**Question:** why is the default `CREATE FUNCTION` marking UNSAFE, and when is it correct to change it to SAFE?
+
+PostgreSQL cannot inspect a function body to prove it is harmless, so it assumes the worst: the function might write data, use a sequence, change a setting or depend on session state, none of which a worker can do. Mark it `PARALLEL SAFE` when it only computes from its arguments and reads data without changing anything (a currency conversion that reads a rate table is fine). The marking is a promise PostgreSQL does not check: the lab function calling `nextval()`, falsely marked safe, failed with `ERROR:  cannot execute nextval() during a parallel operation`.
+
+> **Common mistake:** marking every function SAFE to "turn parallelism on". A wrong marking can give errors or wrong results in workers.
+
+## Q6. Parallel Hash vs private hash
+
+**Question:** in the join of Exercise 3, why is the Parallel Hash plan faster than the plan with a private hash per process, although both split `order_items`?
+
+The probe side (`order_items`, 2M rows) is split in both. The difference is the build side: with Parallel Hash, the three processes each read a third of `orders` and fill one shared table (`rows=333333 loops=3`), so 1,000,000 rows are hashed once. With private hash tables, every process reads all of `orders` and builds its own copy (`rows=1000000 loops=3`): 3,000,000 rows hashed and three times the memory. Lab: 357.7 ms against 417.4 ms (serial 789.7 ms).
+
+> **Common mistake:** assuming every part of a parallel plan below Gather is split. A plain `Hash` under a `Parallel Seq Scan` join is repeated in full by each process.
+
+## Q7. innodb_parallel_read_threads
+
+**Question:** which MySQL statements get faster when you raise `innodb_parallel_read_threads`, and why does a nightly `SUM()` report not?
+
+`SELECT COUNT(*)` with no `WHERE` (the plan shows `Count rows in order_items`) and `CHECK TABLE`: both walk the clustered index through InnoDB's parallel reader. Lab: `COUNT(*)` 93.2 ms with 1 thread, 30.3 ms with 8; `CHECK TABLE` 433.9 → 235.9 ms. Every other query goes through the normal executor, which reads rows in the connection's thread: `SUM(price)` 142.7 ms with 1 and 146.0 ms with 8, and `COUNT(*) … WHERE qty > 0` 128.8 ms with 8.
+
+> **Common mistake:** expecting MySQL to parallelize big reports because the server has many cores. One SELECT uses one core.
+
+## Q8. A 40 s MongoDB aggregation
+
+**Question:** a MongoDB aggregation over 50M documents takes 40 s. What can you do to use more than one core, and when will it not help?
+
+Split it yourself: run the pipeline on N ranges of an indexed field (for example `_id` or a date) on N connections at once, then merge the partial results in the application, as the Finalize step does in PostgreSQL. On a sharded cluster, mongos does this split across shards for you. It will not help when the cores are already busy (lab: four concurrent quarters finished in 150–162 ms against 162–167 ms for one query while other databases loaded the server; 100 vs 148 ms in a quieter run), when each range must be read through an index that costs more per document than a collection scan (one quarter alone took 74–77 ms, more than a quarter of the full time), or when disk is the bottleneck. Often the better fix is not to scan 50M documents: pre-aggregate, or add a `$match` an index can serve.
+
+> **Common mistake:** splitting into as many ranges as there are cores without checking how busy the server is.

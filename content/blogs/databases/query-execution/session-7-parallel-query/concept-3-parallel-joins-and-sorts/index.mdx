@@ -1,0 +1,221 @@
+---
+title: "Concept 3: Parallel joins, sorts and index scans"
+description: "Joins, top-N sorts and index range scans run in parallel too. Revenue by country over 2M order items, 1M orders and 100k customers took 634 ms serial, 258 ms with 2 workers sharing one hash table (Parallel Hash) and 332 ms when each process built its own copy of the 1M-row hash. ORDER BY amount DESC LIMIT 100 took 57.1 ms serial and 25.3 ms with Gather Merge; a primary-key range of 300k rows took 20.4 ms serial and 10.2 ms as a Parallel Index Scan."
+type: "concept"
+tags: ["query-execution", "parallel-query", "postgresql", "hash-join", "gather-merge"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/parallel-plans.html"
+  - "https://www.postgresql.org/docs/17/runtime-config-query.html#RUNTIME-CONFIG-QUERY-ENABLE"
+  - "https://www.postgresql.org/docs/17/runtime-config-resource.html#GUC-HASH-MEM-MULTIPLIER"
+---
+
+<Tldr>
+In a parallel join only the **outer** side is split between processes; the **inner** side must either be read in full by every process or built once and shared. PostgreSQL's **Parallel Hash** builds one shared hash table that all processes fill together: revenue by country (2M `order_items` ⋈ 1M `orders` ⋈ 100k `customers`) took **634 ms** serial, **258 ms** with 2 workers and Parallel Hash, and **332 ms** with `enable_parallel_hash = off`, where each of the 3 processes hashed all 1,000,000 orders itself (`rows=1000000 loops=3`). Asking for 4 workers gave 3 (the outer table's size decides): 229 ms vs 303 ms. Sorted output goes through **Gather Merge**: `ORDER BY amount DESC LIMIT 100` took **57.1 ms** serial and **25.3 ms** with each process keeping its own top 100. A primary-key range of 300,000 rows ran as a **Parallel Index Scan**: **20.4 ms** → **10.2 ms**.
+</Tldr>
+
+## Splitting a join
+
+| Term | Meaning |
+|---|---|
+| Outer side | The side of a join that is scanned and probed row by row (here `order_items`); split between processes |
+| Inner side | The side that is hashed (hash join) or looked up (nested loop); every process needs all of it |
+| Parallel Hash | One hash table in shared memory, built by all processes together; each inner row is hashed once |
+| Parallel-oblivious hash | Each process builds its own private hash table of the whole inner side |
+| Batches | A hash table larger than its memory budget is split into batches written to temp files |
+| Gather Merge | Merges already-sorted streams from each process, so sorted output and top-N stay parallel |
+| **✓ / ✗** | Work done once and shared / work repeated in every process |
+
+## PostgreSQL
+
+The join (2 workers per Gather, `work_mem` = 4 MB, `jit = off`):
+
+```sql
+SELECT c.country, sum(oi.price * oi.qty)
+FROM order_items oi
+JOIN orders o    ON o.id = oi.order_id
+JOIN customers c ON c.id = o.customer_id
+GROUP BY c.country;
+```
+
+<Flow
+  title="PostgreSQL: who builds the hash of 1M orders"
+  height={480}
+  nodes={[
+    { id: 'ord', label: 'orders heap', sub: '1,000,000 rows', x: 20, y: 20, w: 220 },
+    { id: 'items', label: 'order_items heap', sub: '2,000,000 rows, outer', x: 560, y: 20, w: 220 },
+    { id: 'shared', label: 'Shared hash table', sub: 'Parallel Hash', x: 20, y: 150, w: 220 },
+    { id: 'w0', label: 'Worker 0', sub: 'probes its items', x: 20, y: 280, w: 220 },
+    { id: 'ldr', label: 'Leader', sub: 'probes its items', x: 290, y: 280, w: 220 },
+    { id: 'w1', label: 'Worker 1', sub: 'probes its items', x: 560, y: 280, w: 220 },
+    { id: 'h0', label: 'Private hash, worker 0', sub: 'all 1M orders', x: 20, y: 410, w: 220 },
+    { id: 'hl', label: 'Private hash, leader', sub: 'all 1M orders', x: 290, y: 410, w: 220 },
+    { id: 'h1', label: 'Private hash, worker 1', sub: 'all 1M orders', x: 560, y: 410, w: 220 },
+  ]}
+  edges={[
+    { id: 'ord-shared', from: 'ord', to: 'shared', label: 'a third each' },
+    { id: 'shared-w0', from: 'shared', to: 'w0', quiet: true },
+    { id: 'shared-ldr', from: 'shared', to: 'ldr', quiet: true },
+    { id: 'shared-w1', from: 'shared', to: 'w1', quiet: true },
+    { id: 'items-w0', from: 'items', to: 'w0', quiet: true },
+    { id: 'items-ldr', from: 'items', to: 'ldr', quiet: true },
+    { id: 'items-w1', from: 'items', to: 'w1', quiet: true },
+    { id: 'w0-h0', from: 'w0', to: 'h0', quiet: true },
+    { id: 'ldr-hl', from: 'ldr', to: 'hl', quiet: true },
+    { id: 'w1-h1', from: 'w1', to: 'h1', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Parallel Hash (default)',
+      path: 'orders hashed once ✓ (333,333 rows per process) → shared table ✓ → each process probes 666,667 items → 258 ms',
+      summary: 'The inner side is split too: three processes build one table.',
+      subs: { h0: '✗ not built', hl: '✗ not built', h1: '✗ not built' },
+      steps: [
+        {
+          title: 'Build together',
+          note: 'Parallel Seq Scan on orders: each process reads about a third (333,333 rows, loops=3) and inserts it into one hash table in shared memory. Buckets 262,144, Batches 8 (the 4 MB work_mem × hash_mem_multiplier 2 × 3 processes is too small for 1M rows).',
+          code: 'Parallel Hash Join\n  ->  Parallel Seq Scan on order_items  (rows=666667 loops=3)\n  ->  Parallel Hash  (rows=333333 loops=3)  Batches: 8',
+          active: ['ord', 'shared', 'w0', 'ldr', 'w1', 'h0', 'hl', 'h1'],
+          edges: ['ord-shared'],
+          subs: { shared: '✓ 1M rows, built once' },
+        },
+        {
+          title: 'Probe in parallel',
+          note: 'Each process scans its share of order_items (666,667 rows) and probes the shared table. The small customers table (100k rows) is hashed by each process separately (Hash, rows=100000 loops=3): it is under 8 MB, so not worth sharing.',
+          active: ['items', 'w0', 'ldr', 'w1', 'shared'],
+          edges: ['items-w0', 'items-ldr', 'items-w1', 'shared-w0', 'shared-ldr', 'shared-w1'],
+          subs: { w0: '✓ 666,667 probes', ldr: '✓ 666,667 probes', w1: '✓ 666,667 probes' },
+        },
+        {
+          title: 'Result',
+          note: 'Partial HashAggregate per process, Gather Merge, Finalize: 5 countries. Median 258 ms against 634 ms serial (2.5×).',
+          active: ['w0', 'ldr', 'w1'],
+          edges: [],
+          subs: { ldr: '✓ 258 ms total' },
+        },
+      ],
+    },
+    {
+      title: 'enable_parallel_hash = off',
+      path: 'shared table ✗ → each process hashes all 1M orders ✗ 3× → probes its items → 332 ms',
+      summary: 'The probe side is still split, but the build is repeated in every process.',
+      subs: { shared: '✗ not used' },
+      steps: [
+        {
+          title: 'Three private builds',
+          note: 'The plan shows Hash (rows=1000000 loops=3) over a plain Seq Scan on orders: each process reads the whole orders table and builds its own hash table, 8 batches each. 3,000,000 rows hashed instead of 1,000,000.',
+          code: 'Hash Join\n  ->  Parallel Seq Scan on order_items  (rows=666667 loops=3)\n  ->  Hash  (rows=1000000 loops=3)  Batches: 8',
+          active: ['ord', 'w0', 'ldr', 'w1', 'h0', 'hl', 'h1'],
+          edges: ['w0-h0', 'ldr-hl', 'w1-h1'],
+          subs: { h0: '✗ 1M rows again', hl: '✗ 1M rows again', h1: '✗ 1M rows again' },
+        },
+        {
+          title: 'Probe',
+          note: 'Probing is split as before (666,667 items each). Median 332 ms: 74 ms slower than with Parallel Hash. With 3 workers launched: 303 ms against 229 ms.',
+          active: ['items', 'w0', 'ldr', 'w1'],
+          edges: ['items-w0', 'items-ldr', 'items-w1'],
+          subs: { ldr: '332 ms total' },
+        },
+      ],
+    },
+    {
+      title: 'Serial',
+      path: 'Worker 0 ✗ → Worker 1 ✗ → Leader ✓ builds and probes everything → 634 ms',
+      summary: 'The baseline.',
+      subs: { w0: '✗ not started', w1: '✗ not started', shared: '✗ not used', h0: '✗', h1: '✗' },
+      steps: [
+        {
+          title: 'One process',
+          note: 'Hash Join over Seq Scan order_items and Hash of orders, all in the leader. Median 634 ms.',
+          active: ['ord', 'items', 'ldr', 'hl'],
+          edges: ['items-ldr', 'ldr-hl'],
+          subs: { hl: '1M rows, once', ldr: '634 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Plan | Workers launched | Median |
+|---|---|---|
+| Serial | 0 | 634.2 ms |
+| 2 workers, Parallel Hash | 2 | 258.4 ms |
+| 2 workers, private hash per process | 2 | 332.1 ms |
+| 4 requested, Parallel Hash | 3 | 229.0 ms |
+| 4 requested, private hash per process | 3 | 303.2 ms |
+
+Asking for 4 gave 3 workers: the worker count of a join comes from the outer table (`order_items`, 130 MB → 3), not from the request.
+
+### Sorted output: Gather Merge and top-N
+
+```sql
+SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 100;
+```
+
+```text
+Limit  (actual rows=100 loops=1)
+  ->  Gather Merge  (actual rows=100 loops=1)
+        Workers Launched: 2
+        ->  Sort  (actual rows=77 loops=3)
+              Sort Method: top-N heapsort  Memory: 31kB
+              ->  Parallel Seq Scan on orders  (actual rows=333333 loops=3)
+```
+
+Each process keeps only its own top 100 in a small heap (31 kB) and sends them in order; Gather Merge merges the three sorted streams and stops once the Limit has 100 rows. `rows=77` is the average each process had sent by then (processes send rows ahead in batches, so the total is above 100). 57.1 ms serial, 25.3 ms parallel.
+
+### Index scans
+
+```sql
+SELECT sum(amount) FROM orders WHERE id BETWEEN 100000 AND 400000;
+```
+
+The planner chose a **Parallel Index Scan** on `orders_pkey` by default: the processes take turns claiming leaf pages of the B-tree, so each index entry and its heap row are visited once. 300,001 rows: 20.4 ms serial (`Index Scan`), 10.2 ms parallel.
+
+| Query | Serial | Parallel (2 workers) | Parallel node |
+|---|---|---|---|
+| 3-table join, revenue by country | 634.2 ms | 258.4 ms | Parallel Hash Join |
+| Top 100 by amount | 57.1 ms | 25.3 ms | Gather Merge over top-N sorts |
+| Primary-key range, 300k rows | 20.4 ms | 10.2 ms | Parallel Index Scan |
+
+<Pitfall>
+A Parallel Hash shares one memory budget of `work_mem` × `hash_mem_multiplier` × the number of processes. With `work_mem` = 4 MB the 1M-row hash still needed 8 batches written to temp files. Raising `work_mem` for one big report can remove the batches (in the lab, `SET work_mem = '32MB'` gave `Batches: 1`, a 55 MB shared table, and 262 → 246 ms), but every hash and sort node in every process of every query can use that much, so a server-wide raise multiplies quickly. [Session 6](/blogs/databases/query-execution/session-6-memory-sort-hash/concept-2-hash-joins-and-aggregates) covers spills.
+</Pitfall>
+
+## Real-world scenario: the nightly sell-through join
+
+A commercial team joins hundreds of millions of order lines to tens of millions of orders to compute sell-through per SKU and marketplace every night. On PostgreSQL 10 the job ran far into the morning; after an upgrade it finished in less than half the time with the same settings. A large part of such a gain is Parallel Hash (added in PostgreSQL 11): before it, a parallel hash join had every worker build its own hash table of the whole orders side, as in the `enable_parallel_hash = off` case above. (Illustrative; the lab measured the same effect at 1M rows: 332 → 258 ms.)
+
+| Check | Command |
+|---|---|
+| Is the inner side shared? | `EXPLAIN` shows `Parallel Hash` under `Parallel Hash Join` |
+| Is the build repeated? | `Hash  (… loops=3)` with the full row count means each process built it |
+| Does it spill? | `Batches:` above 1 means temp files |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Indexing Session 9, join algorithms](/blogs/databases/indexing/session-9-indexes-for-joins/concept-1-join-algorithms) | Nested loop, hash and merge joins in one process |
+| [Concept 1](/blogs/databases/query-execution/session-7-parallel-query/concept-1-gather-and-workers) | Gather and partial aggregates |
+| [Concept 2](/blogs/databases/query-execution/session-7-parallel-query/concept-2-when-postgres-goes-parallel) | Why `customers` is hashed per process |
+| [Session 7 lab](/blogs/databases/query-execution/session-7-parallel-query/lab) | Parallel Hash on and off, top-N and the index range, measured |
+| [Session 6, hash joins](/blogs/databases/query-execution/session-6-memory-sort-hash/concept-2-hash-joins-and-aggregates) | Batches and temp files when hashes outgrow memory |
+
+## Key takeaways
+
+1. In a parallel join the outer side is split; the inner side is either shared (Parallel Hash) or repeated in every process.
+2. 3-table join: 634 ms serial, 258 ms with Parallel Hash, 332 ms when each process hashed all 1M orders.
+3. The worker count of a join follows the outer table's size: 4 requested gave 3.
+4. Gather Merge keeps sorted output parallel; top-100 by amount took 25.3 ms instead of 57.1 ms.
+5. B-tree range scans run in parallel too: 300k rows by primary key, 20.4 → 10.2 ms.
+
+## Check questions
+
+1. Which side of a hash join does PostgreSQL split between processes, and which side does Parallel Hash share?
+2. What in the plan tells you that each process built its own copy of the hash table?
+3. Why did `customers` get a private hash per process even with Parallel Hash enabled?
+4. In the top-N plan, why does the Sort node show `rows=77` when the query returns 100 rows?
+5. Why did asking for 4 workers produce 3 on the join?
+6. The Parallel Hash shows `Batches: 8`. What does that cost, and what would you change for one report?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-7-parallel-query/concept-3-parallel-joins-and-sorts/answers">Worked answers to Q1–Q6</DeepDive>
