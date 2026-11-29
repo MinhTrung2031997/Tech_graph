@@ -1,0 +1,78 @@
+---
+title: "Answers: Kafka replays from the last committed offset"
+description: "Worked answers to the Comparing Session 2 Concept 1 check questions."
+companion: "answers"
+tags: ["kafka", "offsets", "auto-commit", "idempotency", "answers"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#consumerconfigs_enable.auto.commit"
+  - "https://kafka.apache.org/documentation/#consumerconfigs_session.timeout.ms"
+  - "https://kafka.apache.org/documentation/#semantics"
+---
+
+<Tldr>
+The committed offset is the only thing a restarted Kafka consumer knows. Duplicates are the work done after it; losses are offsets committed ahead of the work. Idempotent side effects make the first harmless; keeping work inside the handler prevents the second.
+</Tldr>
+
+## Q1. 3,003 vs 50 duplicates
+
+**Question:** with auto-commit, why did one run give 3,003 duplicates and another only 50?
+
+Auto-commit runs every 5,000 ms and commits the offsets of messages the handler has returned from. The consumer spent about 2.5 s joining the group and then processed 3,000 messages in about 1 s.
+
+| Run | Killed after start | Auto-commit before the kill? | Restart began at | Duplicates |
+|---|---|---|---|---|
+| 1 | 3.7 s | No | Offset 0 (no committed offset) | 3,003 |
+| 3 | 5.2 s | Yes, shortly before the kill | The committed offsets | 50 |
+
+The number of duplicates is "messages processed since the last commit". It ranges from 0 to 5 s of throughput, depending only on where the kill falls in the commit cycle.
+
+> **Common mistake:** quoting "at-least-once with a few duplicates" for auto-commit. The upper bound is the commit interval times your throughput: at 2,000 messages per second, 10,000.
+
+## Q2. Losing orders with everything working
+
+**Question:** explain how the fire-and-forget handler lost orders when the broker, the network and the commit all worked.
+
+Auto-commit commits what the handler has **returned** from. The handler pushed each message into an in-memory array and returned immediately, so within milliseconds the client considered all 10,000 messages processed, while the background loop had done only about 3,000 side effects. The next auto-commit committed the end offsets. After the kill, the in-memory array was gone and the group's committed offsets said "done": the restarted consumer had nothing to read, and 6,996–6,998 orders never got their side effect. Every component did exactly what it was told.
+
+> **Common mistake:** "processing asynchronously" inside `eachMessage` without awaiting it, for throughput. Use `partitionsConsumedConcurrently` or batch processing, and await the work.
+
+## Q3. The 30-second gap
+
+**Question:** why did the restarted consumer wait about 30 s before reading anything, and what would a graceful shutdown change?
+
+A `SIGKILL` gives the client no chance to tell the group coordinator it is leaving. The coordinator keeps the dead member in the group, with its partitions, until it has missed heartbeats for `session.timeout.ms`: 30,000 ms by default in the KafkaJS-style API used here (45,000 ms in the Java client). Only then does it rebalance and give the partitions to consumer B; B's first message arrived 29.5–30.1 s after the kill. A graceful shutdown (`await consumer.disconnect()` on SIGTERM) sends a LeaveGroup request: the rebalance starts at once, and with manual commits the final offsets are committed first. Lowering `session.timeout.ms` (the lab tries 10 s) shortens the gap for real crashes, at the risk of expelling consumers that pause briefly (long garbage collection, network blips).
+
+> **Common mistake:** blaming Kafka for a 30-45 s outage after every deploy. Kubernetes sends SIGTERM first; handle it and disconnect.
+
+## Q4. The cost of committing every message
+
+**Question:** committing after every message gave 1 duplicate in two runs. What does it cost compared with auto-commit?
+
+One commit request per message, and the handler waits for the broker's reply before taking the next message of that partition. Commits go to the group coordinator and are written to `__consumer_offsets`, so throughput per partition drops to roughly one message per commit round trip. The usual middle ground is committing every N messages or every few hundred milliseconds: duplicates bounded by one batch, a fraction of the requests. And as the 84-duplicate run shows, even per-message commits do not guarantee "at most one" duplicate in practice; idempotency is still needed.
+
+> **Common mistake:** committing every message to "get exactly-once". It only narrows the window; the side effect and the commit are still two separate writes.
+
+## Q5. Why one atomic write
+
+**Question:** why must the duplicate check and the side effect be one atomic write for the idempotent sink to work?
+
+If they are two steps, a crash can fall between them:
+
+| Order of steps | Crash between them | Result on redelivery |
+|---|---|---|
+| Mark id as processed, then do the effect | Id marked, effect not done | Redelivery sees "already done": **lost** |
+| Do the effect, then mark id | Effect done, id not marked | Redelivery does it again: **duplicate** |
+| One write: `SADD` (or `INSERT … ON CONFLICT DO NOTHING`) | No "between" | Redelivery is absorbed |
+
+In the lab the effect **was** `SADD effects:kafka <order_id>`; the log line was written after it, which is why one order showed up as absorbed without an earlier log line: its SADD ran just before the kill.
+
+> **Common mistake:** a Redis "seen" check in front of a database write. Two systems, two writes, and a crash window between them.
+
+## Q6. Kafka into PostgreSQL without transactions
+
+**Question:** a consumer writes each order to PostgreSQL. Give a design that makes Kafka's redeliveries harmless without Kafka transactions.
+
+Make the write an **upsert keyed by the business id**: `INSERT INTO orders (order_id, …) VALUES (…) ON CONFLICT (order_id) DO NOTHING` (or `DO UPDATE` when a newer version should win, comparing a version or event timestamp). For effects that are not naturally idempotent (incrementing a stock counter), record the processed `(topic, partition, offset)` or event id in a `processed_events` table **in the same database transaction** as the effect, with a unique constraint. A redelivered message then fails the constraint and the transaction does nothing. Optionally, store the offsets in that table and seek to them on startup, so the database, not `__consumer_offsets`, is the source of truth.
+
+> **Common mistake:** relying on Kafka exactly-once for this. Kafka transactions cover reading from and writing to Kafka; the PostgreSQL write is outside them.
