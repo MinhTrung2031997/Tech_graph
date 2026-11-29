@@ -1,0 +1,469 @@
+---
+title: "Concept 1: Orders, line items, payments and refunds"
+description: "An order is four kinds of rows with different lifetimes: a header, line items, payments and refunds. 100,000 marketplace orders took 16 + 31 + 5.4 MB in PostgreSQL and 540 bytes per embedded MongoDB document. The invariant that matters most, refunds never exceed what was captured, broke in all three engines when two clerks refunded 4,000,000 VND of a 5,333,088 VND payment at the same time: 8,000,000 refunded. FOR UPDATE on the payment row, a refunded counter with a CHECK, or a MongoDB update filter that repeats the check fixed it."
+type: "concept"
+tags: ["schema-design", "orders", "payments", "refunds", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/ddl-constraints.html"
+  - "https://www.postgresql.org/docs/17/explicit-locking.html#LOCKING-ROWS"
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/create-table-check-constraints.html"
+  - "https://www.mongodb.com/docs/manual/core/write-operations-atomicity/"
+---
+
+<Tldr>
+An order is not one row. The **header** (who, where, which marketplace, which currency) is written once; **line items** are written with it and should never change; **payments** arrive later, sometimes more than one; **refunds** arrive weeks later, one per return. Give each its own table (or array, in MongoDB) and store money as integers in the order's currency. The hard part is the rule that ties them together: **refunded ≤ captured**. Two clerks each refunded 4,000,000 VND of a 5,333,088 VND payment at the same time, with a check-then-insert in the application, and **all three engines accepted both**: 8,000,000 VND refunded. Three fixes worked: `SELECT … FOR UPDATE` on the payment row (the second clerk waited 1.0 s and was rejected), a `refunded` counter on `payments` with `CHECK (refunded BETWEEN 0 AND amount)`, and in MongoDB an `updateOne` whose filter repeats the check (`matchedCount: 0` for the loser).
+</Tldr>
+
+## Four lifetimes, four tables
+
+| Term | Meaning |
+|---|---|
+| Order header | One row per marketplace order: `marketplace`, `order_sn`, currency, tax rate, status, time |
+| Line item | One row per SKU in the order: quantity and the price charged (Concept 4 covers why the price is copied) |
+| Payment (capture) | Money actually taken: one row per capture; a voucher wallet plus a card is two rows |
+| Refund | Money given back against one payment; never an UPDATE of the payment's amount |
+| Minor unit | The smallest unit of a currency: VND has none (1 dong), USD has cents (1/100). Concept 2 |
+| Invariant | A rule that must hold after every transaction, here `sum(refunds) ≤ payment.amount` |
+
+The seed (printed on the [lab page](/blogs/databases/schema-design/session-5-orders-and-money/lab)) is 100,000 orders spread over `shopee`, `tiktok` and `lazada`, 80% in VND and 20% in USD, 250,000 line items over 300 SKUs, and 60,000 captured payments (orders that are paid, shipped or delivered).
+
+```sql
+CREATE TABLE orders (
+  id bigint PRIMARY KEY, marketplace text NOT NULL, order_sn text NOT NULL,
+  currency char(3) NOT NULL REFERENCES currencies,       -- VND or USD
+  tax_rate numeric(4,3) NOT NULL, status text NOT NULL, created_at timestamptz NOT NULL,
+  UNIQUE (marketplace, order_sn));
+CREATE TABLE order_items (
+  order_id bigint NOT NULL REFERENCES orders, line_no smallint NOT NULL,
+  sku_id int NOT NULL REFERENCES skus, sku_code text NOT NULL, product_name text NOT NULL,
+  unit_price bigint NOT NULL,                            -- minor units of orders.currency
+  qty int NOT NULL CHECK (qty > 0), PRIMARY KEY (order_id, line_no));
+CREATE TABLE payments (
+  id bigint PRIMARY KEY, order_id bigint NOT NULL REFERENCES orders,
+  amount bigint NOT NULL CHECK (amount > 0), currency char(3) NOT NULL, captured_at timestamptz NOT NULL);
+CREATE TABLE refunds (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, payment_id bigint NOT NULL REFERENCES payments,
+  amount bigint NOT NULL CHECK (amount > 0), reason text NOT NULL, created_at timestamptz NOT NULL DEFAULT now());
+```
+
+| Store | 100,000 orders |
+|---|---|
+| PostgreSQL `orders` / `order_items` / `payments` (with indexes) | 16 MB / 31 MB / 5.4 MB |
+| MongoDB `orders`, items, payments and refunds embedded | 51.5 MB, 540 bytes per document on average |
+
+<Flow
+  title="The order tables: which request writes what"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Order service', sub: 'request', x: 290, y: 20, w: 220 },
+    { id: 'ord', label: 'orders', sub: 'header, 1 row', x: 20, y: 130, w: 170 },
+    { id: 'itm', label: 'order_items', sub: 'lines', x: 220, y: 130, w: 170 },
+    { id: 'pay', label: 'payments', sub: 'captures', x: 420, y: 130, w: 170 },
+    { id: 'ref', label: 'refunds', sub: 'returns', x: 620, y: 130, w: 160 },
+    { id: 'res', label: 'Rows written', sub: 'result', x: 290, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'app-ord', from: 'app', to: 'ord', quiet: true },
+    { id: 'app-itm', from: 'app', to: 'itm', quiet: true },
+    { id: 'app-pay', from: 'app', to: 'pay', quiet: true },
+    { id: 'app-ref', from: 'app', to: 'ref', quiet: true },
+    { id: 'itm-res', from: 'itm', to: 'res', quiet: true },
+    { id: 'pay-res', from: 'pay', to: 'res', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Import a new marketplace order',
+      path: 'orders ✓ 1 row → order_items ✓ 3 rows → payments ✗ → refunds ✗',
+      summary: 'Header and lines are written together, in one transaction.',
+      steps: [
+        {
+          title: 'Insert the header',
+          note: 'Order 2 arrives from lazada as order_sn SN00000002, currency VND, tax rate 0.080. UNIQUE (marketplace, order_sn) rejects the same order imported twice.',
+          code: "INSERT INTO orders VALUES (2, 'lazada', 'SN00000002', 'VND', 0.080, 'pending', now());",
+          active: ['app', 'ord'],
+          edges: ['app-ord'],
+          subs: { ord: '✓ 1 row inserted' },
+        },
+        {
+          title: 'Insert the lines in the same transaction',
+          note: 'Three lines: 643,510 × 1, 778,133 × 2, 912,756 × 3 VND, with the SKU code and name copied in. payments and refunds are not touched: nothing has been captured yet.',
+          active: ['app', 'itm', 'pay', 'ref', 'res'],
+          edges: ['app-itm', 'itm-res'],
+          subs: { itm: '✓ 3 rows inserted', pay: '✗ not touched', ref: '✗ not touched', res: '1 + 3 rows' },
+        },
+      ],
+    },
+    {
+      title: 'Capture the payment',
+      path: 'orders ✗ (status only) → order_items ✗ → payments ✓ 1 row → refunds ✗',
+      summary: 'A capture is a new row, not a column on the order.',
+      steps: [
+        {
+          title: 'One capture row',
+          note: 'Captured 5,333,088 VND: the 4,938,044 subtotal plus 395,044 tax (rounded once per order, Concept 3). A second capture (a voucher wallet plus a card) is a second row, which a payment_amount column on orders could not hold.',
+          code: "INSERT INTO payments VALUES (2, 2, 5333088, 'VND', now());",
+          active: ['app', 'pay', 'res'],
+          edges: ['app-pay', 'pay-res'],
+          subs: { pay: '✓ 1 row, 5,333,088', res: '1 row' },
+        },
+      ],
+    },
+    {
+      title: 'Refund part of it',
+      path: 'payments ✓ read (and lock) → refunds ✓ 1 row → order_items ✗',
+      summary: 'A refund is appended; the payment row is read, never rewritten.',
+      steps: [
+        {
+          title: 'Check, then append',
+          note: 'Read the payment (5,333,088) and the refunds so far (0), then insert one refund of 4,000,000. The lines stay as they were: a return is a new fact, not an edit of the sale.',
+          active: ['app', 'pay', 'ref', 'itm'],
+          edges: ['app-pay', 'app-ref'],
+          subs: { pay: '✓ read 5,333,088', ref: '✓ 1 row, 4,000,000', itm: '✗ unchanged' },
+        },
+      ],
+    },
+  ]}
+/>
+
+Why not one wide row? A `payment_amount` and `refund_amount` on `orders` cannot hold two captures or three partial refunds, and every refund would rewrite the header, losing when and why each amount was returned. Append-only refund rows give an audit trail for free (Session 7 covers history tables in general).
+
+## The invariant: refunded never exceeds captured
+
+The usual code is "read what was paid and refunded, check, insert". To make the race visible, the lab wraps that in a function with a 1-second pause between the check and the insert (the time an application spends calling the marketplace's refund API), then starts two calls 0.3 s apart, each refunding 4,000,000 VND of payment 2 (5,333,088 VND).
+
+| Term | Meaning |
+|---|---|
+| Check-then-act | Read a value, decide in the application, then write; another writer can act between the read and the write |
+| ✓ / ✗ | The read sees the current state / the read is stale by the time the write happens |
+
+### PostgreSQL
+
+```sql
+-- The lab's refund(payment, amount, lock, pause): the lock flag only changes the first SELECT
+SELECT amount INTO paid FROM payments WHERE id = p_payment [FOR UPDATE];
+SELECT coalesce(sum(amount), 0) INTO done FROM refunds WHERE payment_id = p_payment;
+PERFORM pg_sleep(p_pause);
+IF done + p_amount > paid THEN RETURN 'rejected …'; END IF;
+INSERT INTO refunds (payment_id, amount, reason) VALUES (p_payment, p_amount, 'customer return');
+```
+
+<Flow
+  title="PostgreSQL: two clerks refund the same payment"
+  height={300}
+  nodes={[
+    { id: 'a', label: 'Clerk A', sub: 'refund 4,000,000', x: 20, y: 20, w: 220 },
+    { id: 'pay', label: 'payments id 2', sub: 'amount 5,333,088', x: 290, y: 20, w: 220 },
+    { id: 'b', label: 'Clerk B', sub: 'refund 4,000,000', x: 560, y: 20, w: 220 },
+    { id: 'chka', label: "A's check", sub: 'done + amount ≤ paid?', x: 20, y: 130, w: 220 },
+    { id: 'ref', label: 'refunds', sub: 'payment 2', x: 290, y: 130, w: 220 },
+    { id: 'chkb', label: "B's check", sub: 'done + amount ≤ paid?', x: 560, y: 130, w: 220 },
+    { id: 'resa', label: 'A result', sub: 'outcome', x: 20, y: 240, w: 220 },
+    { id: 'tot', label: 'Refunded total', sub: 'sum(refunds)', x: 290, y: 240, w: 220 },
+    { id: 'resb', label: 'B result', sub: 'outcome', x: 560, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-pay', from: 'a', to: 'pay' },
+    { id: 'b-pay', from: 'b', to: 'pay' },
+    { id: 'a-chk', from: 'a', to: 'chka' },
+    { id: 'b-chk', from: 'b', to: 'chkb' },
+    { id: 'chka-ref', from: 'chka', to: 'ref' },
+    { id: 'chkb-ref', from: 'chkb', to: 'ref' },
+    { id: 'ref-tot', from: 'ref', to: 'tot' },
+    { id: 'chka-res', from: 'chka', to: 'resa' },
+    { id: 'chkb-res', from: 'chkb', to: 'resb' },
+  ]}
+  cases={[
+    {
+      title: 'Plain SELECT (READ COMMITTED)',
+      path: 'A reads 0 ✓ → B reads 0 ✗ stale → both INSERT → 8,000,000 refunded of 5,333,088',
+      summary: 'Both checks pass because neither sees the other’s uncommitted refund.',
+      steps: [
+        {
+          title: 'A reads, then pauses',
+          note: 'A reads amount 5,333,088 and refunds so far 0. 0 + 4,000,000 ≤ 5,333,088: the check passes. A is now in its 1-second pause.',
+          active: ['a', 'pay', 'chka'],
+          edges: ['a-pay', 'a-chk'],
+          subs: { chka: '✓ 0 + 4.0M ≤ 5.33M' },
+        },
+        {
+          title: 'B reads 0.3 s later',
+          note: 'B reads the same payment and the same empty refunds: A has not inserted yet. B’s check passes too.',
+          active: ['b', 'pay', 'chkb'],
+          edges: ['b-pay', 'b-chk'],
+          subs: { chkb: '✗ 0 + 4.0M ≤ 5.33M (stale)' },
+        },
+        {
+          title: 'Both insert',
+          note: 'A: "refunded 4000000 (paid 5333088, before 0)". B: "refunded 4000000 (paid 5333088, before 0)". sum(refunds) for payment 2 = 8,000,000, which is 2,666,912 VND more than was ever captured.',
+          active: ['chka', 'chkb', 'ref', 'tot', 'resa', 'resb'],
+          edges: ['chka-ref', 'chkb-ref', 'ref-tot', 'chka-res', 'chkb-res'],
+          subs: { resa: '✓ refunded', resb: '✗ refunded', tot: '✗ 8,000,000' },
+        },
+      ],
+    },
+    {
+      title: 'SELECT … FOR UPDATE on the payment',
+      path: 'A locks payment 3 ✓ → B waits 1.0 s → B reads 1,500,000 ✓ → B rejected → 1,500,000 of 2,029,173',
+      summary: 'The row lock turns the two checks into a queue.',
+      steps: [
+        {
+          title: 'A locks the payment row',
+          note: 'Payment 3 (2,029,173 VND), two refunds of 1,500,000. A runs SELECT amount … FOR UPDATE, reads 0 refunded, passes its check and pauses holding the lock.',
+          code: 'SELECT amount INTO paid FROM payments WHERE id = 3 FOR UPDATE;',
+          active: ['a', 'pay', 'chka'],
+          edges: ['a-pay', 'a-chk'],
+          subs: { pay: '🔒 locked by A', chka: '✓ 0 + 1.5M ≤ 2.03M' },
+        },
+        {
+          title: 'B waits, then sees A’s refund',
+          note: 'B’s FOR UPDATE blocks until A commits. B finished at 01:05:22.755, A at 01:05:21.749: one second later. Its sum then reads 1,500,000, and 1,500,000 + 1,500,000 > 2,029,173.',
+          active: ['b', 'pay', 'chkb', 'ref'],
+          edges: ['b-pay', 'b-chk', 'chka-ref'],
+          subs: { chkb: '✓ 1.5M + 1.5M > 2.03M' },
+        },
+        {
+          title: 'One refund, one rejection',
+          note: 'B: "rejected: paid 2029173, already refunded 1500000". Total refunded 1,500,000.',
+          active: ['chkb', 'resb', 'resa', 'ref', 'tot'],
+          edges: ['chkb-res', 'chka-res', 'ref-tot'],
+          subs: { resa: '✓ refunded', resb: '✓ rejected', tot: '✓ 1,500,000' },
+        },
+      ],
+    },
+    {
+      title: 'A counter with a CHECK',
+      path: 'UPDATE payments SET refunded = refunded + x → row lock queues writers → CHECK ✗ rejects the one that overflows',
+      summary: 'The database enforces the invariant, whatever the application does.',
+      steps: [
+        {
+          title: 'Add the counter',
+          note: 'The refund transaction now also runs one UPDATE on the payment. The UPDATE takes the row lock (writers queue) and the CHECK is evaluated on the new row value.',
+          code: 'ALTER TABLE payments ADD COLUMN refunded bigint NOT NULL DEFAULT 0,\n  ADD CONSTRAINT refunded_le_amount CHECK (refunded BETWEEN 0 AND amount);',
+          active: ['a', 'pay'],
+          edges: ['a-pay'],
+          subs: { pay: 'refunded 0, CHECK' },
+        },
+        {
+          title: 'Second refund overflows',
+          note: 'Payment 7, amount 2,881,918. +2,000,000: UPDATE 1. +2,000,000 again: ERROR: new row for relation "payments" violates check constraint "refunded_le_amount". The refund INSERT in the same transaction rolls back with it.',
+          code: 'UPDATE payments SET refunded = refunded + 2000000 WHERE id = 7;',
+          active: ['b', 'pay', 'resb'],
+          edges: ['b-pay'],
+          subs: { pay: 'refunded 2,000,000', resb: '✓ CHECK violation' },
+        },
+      ],
+    },
+  ]}
+/>
+
+### MySQL InnoDB
+
+The same procedure in MySQL (`START TRANSACTION … COMMIT` inside it; without it each statement commits on its own and `FOR UPDATE` releases the lock immediately), at the default `REPEATABLE READ`.
+
+<Flow
+  title="MySQL: the same race at REPEATABLE READ"
+  height={300}
+  nodes={[
+    { id: 'a', label: 'Clerk A', sub: 'CALL refund(2, 4000000)', x: 20, y: 20, w: 220 },
+    { id: 'pay', label: 'payments id 2', sub: 'amount 5,333,088', x: 290, y: 20, w: 220 },
+    { id: 'b', label: 'Clerk B', sub: 'CALL refund(2, 4000000)', x: 560, y: 20, w: 220 },
+    { id: 'snapa', label: "A's snapshot", sub: 'consistent read', x: 20, y: 130, w: 220 },
+    { id: 'ref', label: 'refunds', sub: 'payment 2', x: 290, y: 130, w: 220 },
+    { id: 'snapb', label: "B's snapshot", sub: 'consistent read', x: 560, y: 130, w: 220 },
+    { id: 'tot', label: 'Refunded total', sub: 'SUM(amount)', x: 290, y: 240, w: 220 },
+    { id: 'chk', label: 'CHECK on counter', sub: 'refunded ≤ amount', x: 560, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-pay', from: 'a', to: 'pay' },
+    { id: 'b-pay', from: 'b', to: 'pay' },
+    { id: 'a-snap', from: 'a', to: 'snapa' },
+    { id: 'b-snap', from: 'b', to: 'snapb' },
+    { id: 'snapa-ref', from: 'snapa', to: 'ref' },
+    { id: 'snapb-ref', from: 'snapb', to: 'ref' },
+    { id: 'ref-tot', from: 'ref', to: 'tot' },
+    { id: 'snapb-chk', from: 'snapb', to: 'chk' },
+  ]}
+  cases={[
+    {
+      title: 'Plain SELECT',
+      path: 'A snapshot: 0 ✓ → B snapshot: 0 ✗ → both INSERT → 8,000,000',
+      summary: 'A consistent read never sees another transaction’s uncommitted row.',
+      steps: [
+        {
+          title: 'Two snapshots, both empty',
+          note: 'Each transaction’s first plain SELECT creates its snapshot. A’s refund is not committed when B reads, so B’s SUM is 0 as well.',
+          active: ['a', 'b', 'pay', 'snapa', 'snapb'],
+          edges: ['a-pay', 'b-pay', 'a-snap', 'b-snap'],
+          subs: { snapa: '✓ refunded 0', snapb: '✗ refunded 0' },
+        },
+        {
+          title: 'Both commit',
+          note: 'A: "refunded 4000000 (paid 5333088, before 0)". B: the same. SUM(amount) = 8,000,000.',
+          active: ['snapa', 'snapb', 'ref', 'tot'],
+          edges: ['snapa-ref', 'snapb-ref', 'ref-tot'],
+          subs: { tot: '✗ 8,000,000' },
+        },
+      ],
+    },
+    {
+      title: 'FOR UPDATE, then a plain SUM',
+      path: 'A locks ✓ → B waits → B’s snapshot starts after A commits ✓ → rejected',
+      summary: 'The lock delays B’s first consistent read until A has committed.',
+      steps: [
+        {
+          title: 'The lock comes first',
+          note: 'SELECT amount … FOR UPDATE is a locking read and does not create the snapshot. B blocks on it until A commits; B’s later plain SUM creates its snapshot then and sees 1,500,000.',
+          active: ['a', 'b', 'pay', 'snapb', 'ref'],
+          edges: ['a-pay', 'b-pay', 'b-snap', 'snapb-ref'],
+          subs: { pay: '🔒 A, then B', snapb: '✓ refunded 1,500,000' },
+        },
+        {
+          title: 'Rejected',
+          note: 'B: "rejected: paid 2029173, already refunded 1500000". If the SUM had run before the FOR UPDATE, B’s snapshot would have been the old one and the check would have passed again.',
+          active: ['snapb', 'ref', 'tot'],
+          edges: ['snapb-ref', 'ref-tot'],
+          subs: { tot: '✓ 1,500,000' },
+        },
+      ],
+    },
+    {
+      title: 'Counter with CHECK',
+      path: 'UPDATE refunded + 2,000,000 ✓ → again ✗ ERROR 3819',
+      summary: 'MySQL enforces CHECK constraints (since 8.0.16, from the documentation).',
+      steps: [
+        {
+          title: 'Second increment fails',
+          note: 'Payment 7 (2,881,918): the first +2,000,000 succeeds, the second fails with ERROR 3819 (HY000): Check constraint \'refunded_le_amount\' is violated.',
+          active: ['b', 'snapb', 'chk'],
+          edges: ['b-snap', 'snapb-chk'],
+          subs: { chk: '✓ ERROR 3819' },
+        },
+      ],
+    },
+  ]}
+/>
+
+### MongoDB
+
+Payments and refunds live inside the order document, so "one payment, its refunds" is one document, and a single-document update is atomic. The race still happens if the check runs in the application and the write is a blind `$push`.
+
+<Flow
+  title="MongoDB: refunds embedded in the order document"
+  height={300}
+  nodes={[
+    { id: 'a', label: 'Clerk A', sub: 'findOne, check, push', x: 20, y: 20, w: 220 },
+    { id: 'doc', label: 'orders _id 2', sub: 'payments, refunds arrays', x: 290, y: 20, w: 220 },
+    { id: 'b', label: 'Clerk B', sub: 'findOne, check, push', x: 560, y: 20, w: 220 },
+    { id: 'push', label: 'Blind $push', sub: 'filter: _id only', x: 20, y: 150, w: 220 },
+    { id: 'guard', label: 'Guarded update', sub: 'filter repeats the check', x: 560, y: 150, w: 220 },
+    { id: 'tot', label: 'Refunded total', sub: 'sum of refunds array', x: 290, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-doc', from: 'a', to: 'doc' },
+    { id: 'b-doc', from: 'b', to: 'doc' },
+    { id: 'a-push', from: 'a', to: 'push' },
+    { id: 'b-guard', from: 'b', to: 'guard' },
+    { id: 'push-tot', from: 'push', to: 'tot' },
+    { id: 'guard-tot', from: 'guard', to: 'tot' },
+  ]}
+  cases={[
+    {
+      title: 'Check in the app, blind $push',
+      path: 'A reads 0 ✓ → B reads 0 ✗ → both $push matched 1 → 8,000,000',
+      summary: 'Document atomicity protects the write, not the decision made before it.',
+      steps: [
+        {
+          title: 'Two reads of the same document',
+          note: 'Both clients read payments.amount 5,333,088 and an empty refunds array, and pass the check.',
+          active: ['a', 'b', 'doc'],
+          edges: ['a-doc', 'b-doc'],
+          subs: { doc: 'refunds: [] (both reads)' },
+        },
+        {
+          title: 'Both pushes succeed',
+          note: 'A: matched 1, modified 1. B: matched 1, modified 1. The refunds array now holds two entries of 4,000,000.',
+          code: "db.orders.updateOne({ _id: 2 }, { $push: { refunds: refund } })",
+          active: ['a', 'push', 'tot'],
+          edges: ['a-push', 'push-tot'],
+          subs: { tot: '✗ 8,000,000' },
+        },
+      ],
+    },
+    {
+      title: 'Check inside the update filter',
+      path: 'first writer matched 1 ✓ → second writer matched 0 ✓ → 1,500,000 of 2,029,173',
+      summary: 'The filter is evaluated on the current document, atomically with the write.',
+      steps: [
+        {
+          title: 'The guard',
+          note: 'The update only matches if the refunds already in the document plus this amount still fit under the payments. The client’s earlier read becomes a hint, not the decision.',
+          code: "db.orders.updateOne(\n  { _id: 3, $expr: { $lte: [ { $add: [ { $sum: '$refunds.amount' }, amt ] }, { $sum: '$payments.amount' } ] } },\n  { $push: { refunds: refund } })",
+          active: ['b', 'guard', 'doc'],
+          edges: ['b-guard', 'b-doc'],
+          subs: { guard: '✓ matched 1' },
+        },
+        {
+          title: 'The loser matches nothing',
+          note: 'Order 3, two refunds of 1,500,000: the first update matched 1; the second matched 0, modified 0. Total 1,500,000. The application must treat matchedCount 0 as "rejected".',
+          active: ['guard', 'tot'],
+          edges: ['guard-tot'],
+          subs: { tot: '✓ 1,500,000' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Natural shape | 4 tables, `order_items` keyed `(order_id, line_no)` | same | 1 document, arrays for items, payments, refunds |
+| Check-then-insert, no lock | ✗ 8,000,000 refunded of 5,333,088 | ✗ same | ✗ same (blind `$push`) |
+| Serialize per payment | `FOR UPDATE` on `payments` | `FOR UPDATE` **before** the first plain read | the update filter repeats the check |
+| Constraint as backstop | `CHECK (refunded BETWEEN 0 AND amount)` | same (enforced since 8.0.16, from the documentation) | `$expr` guard; validators cannot compare against other documents |
+
+<Pitfall>
+`CHECK (amount > 0)` on `refunds` looks like protection and catches nothing here: each refund is a valid positive number. Constraints see one row; the invariant spans many rows. Either keep a counter on the parent row that a CHECK can see, or serialize the writers on the parent row. The transactions course covers the general patterns in [Lost updates](/blogs/databases/transactions/session-2-anomalies/concept-4-lost-updates) and [Optimistic vs pessimistic](/blogs/databases/transactions/session-7-application-patterns/concept-2-optimistic-vs-pessimistic).
+</Pitfall>
+
+## Real-world scenario: double refunds after a marketplace webhook retry
+
+A seller's order system receives a "return approved" webhook from a marketplace and refunds through the payment gateway. The marketplace retries the webhook when the first delivery times out, so two workers process the same return at once. Each reads the payment, finds room, and refunds.
+
+| Fix | Effect |
+|---|---|
+| `refunded` counter + CHECK on `payments` | The second refund fails in the database, whichever code path wrote it |
+| `FOR UPDATE` on the payment in the refund transaction | Refunds for one payment run one at a time; unrelated payments are not blocked |
+| `UNIQUE (payment_id, marketplace_return_id)` on `refunds` | The retried webhook inserts nothing (idempotency, [Transactions Session 7](/blogs/databases/transactions/session-7-application-patterns/concept-5-idempotency-advisory-locks)) |
+| Call the gateway only after the refund row commits | A rejected refund never sends money |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | Why `amount` is `bigint` in minor units |
+| Concept 3 | Why the captured amount is the header-level tax, not the sum of line taxes |
+| Concept 4 | Why `order_items` copies the name and price |
+| [Transactions Session 7, Concept 1](/blogs/databases/transactions/session-7-application-patterns/concept-1-atomic-updates) | The atomic `UPDATE … SET x = x + n` behind the counter fix |
+
+## Key takeaways
+
+1. Header, lines, payments and refunds have different lifetimes; give each its own table or array and append refunds instead of updating payments.
+2. A refund check done in the application and followed by a separate insert let 8,000,000 VND be refunded against a 5,333,088 VND payment in all three engines.
+3. `FOR UPDATE` on the payment queued the second refund for 1.0 s and then rejected it; in MySQL the lock must come before the first plain read.
+4. A `refunded` counter with `CHECK (refunded BETWEEN 0 AND amount)` makes the database reject the overflow (PostgreSQL check violation, MySQL ERROR 3819).
+5. In MongoDB, repeat the check in the update filter; `matchedCount: 0` is the rejection.
+
+## Check questions
+
+1. Why does `CHECK (amount > 0)` on `refunds` not stop the double refund?
+2. Two clerks refund at the same time in PostgreSQL at READ COMMITTED. Why do both checks pass?
+3. In MySQL, why must `SELECT … FOR UPDATE` on the payment run before the `SUM` over refunds?
+4. Why is a refund a new row instead of an UPDATE that lowers `payments.amount`?
+5. Write the MongoDB update that refunds `amt` only if it still fits, and say how the application detects a rejection.
+6. An order is paid with a 50,000 VND voucher wallet and the rest by card. How does the model store it, and what changes in the refund check?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-5-orders-and-money/concept-1-order-tables/answers">Worked answers to Q1–Q6</DeepDive>

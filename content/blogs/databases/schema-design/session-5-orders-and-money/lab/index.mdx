@@ -1,0 +1,689 @@
+---
+title: "Lab and session quiz: Orders and money"
+description: "Seed 100,000 marketplace orders (250,000 lines, 60,000 payments, VND and USD in integer minor units) in PostgreSQL, MySQL and MongoDB; sum 0.1 in floats and decimals; time SUM over 1M amounts per type; count per-line vs per-order tax mismatches and fix voucher allocation with largest remainder; race two refunds against one payment and stop it three ways; break history with a catalog change and protect snapshots with triggers; and change the set of order statuses as an enum, a lookup table, a CHECK and a $jsonSchema validator."
+type: "how-to"
+tags: ["schema-design", "orders", "money", "rounding", "postgresql", "mysql", "mongodb", "lab"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/datatype-numeric.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/fixed-point-types.html"
+  - "https://www.mongodb.com/docs/manual/tutorial/model-monetary-data/"
+  - "https://www.postgresql.org/docs/17/datatype-enum.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html"
+---
+
+<Tldr>
+Everything runs in database `sd` on the shared lab containers: PostgreSQL 17 `idx-pg`, MySQL 8.4 `idx-mysql`, MongoDB 8.0 `idx-mongo`. The shared base schema from the [Session 1 lab](/blogs/databases/schema-design/session-1-normalization/lab) is not needed here: this session builds its **own** tables and seed (below); the scripts **drop and recreate** `currencies`, `skus`, `orders`, `order_items`, `payments` and `refunds` (MongoDB: `skus`, `orders`), so if an earlier session's lab created tables with the same names, run that lab's seed again afterwards. All seeds are deterministic (`generate_series`, recursive CTEs, JS loops): you get exactly the rows quoted on the concept pages. The quoted numbers come from the same scripts run on one laptop shared with other workloads; timings are medians of 5 or best of N, as stated, and yours will differ.
+</Tldr>
+
+## Setup
+
+Save each script to a file and pipe it in:
+
+```bash
+alias lpg='docker exec -i idx-pg psql -U postgres -d sd'
+alias lmy='docker exec -i idx-mysql mysql -uroot -plab sd'
+alias lmg='docker exec -i idx-mongo mongosh --quiet sd'
+# example: lpg < seed_pg.sql
+```
+
+## Exercise 1: money types (Concept 2)
+
+**a. Ten 0.1s.**
+
+```sql
+-- lpg
+SELECT sum(0.1::float8), sum(0.1::float4), sum(0.1::numeric) FROM generate_series(1, 10);
+SELECT 0.1::float8 + 0.2::float8 = 0.3::float8, 0.1::numeric + 0.2::numeric = 0.3;
+SELECT sum(0.1::float8), sum(0.1::float4), sum(0.1::numeric) FROM generate_series(1, 1000000);
+SELECT '1250000'::money, '19.999'::money;
+SELECT 1500000000::int + 1500000000::int;
+```
+
+Lab: 0.9999999999999999 | 1.0000001 | 1.0; false | true; 100000.00000133288 | 100958.34 | 100000.0; `$1,250,000.00` | `$20.00`; `ERROR: integer out of range`.
+
+```sql
+-- lmy
+SELECT 0.1 + 0.2 = 0.3, 0.1e0 + 0.2e0 = 0.3e0;
+CREATE TABLE t_float (id INT PRIMARY KEY, f FLOAT, d DOUBLE, n DECIMAL(14,2));
+INSERT INTO t_float WITH RECURSIVE s(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM s WHERE i < 10)
+SELECT i, 0.1, 0.1, 0.1 FROM s;
+SELECT SUM(f), SUM(d), SUM(n) FROM t_float;
+SELECT COUNT(*) FROM t_float WHERE f = 0.1;   -- and d, n
+CREATE TABLE t_dec (id INT PRIMARY KEY, usd DECIMAL(10,2), vnd DECIMAL(15,0));
+INSERT INTO t_dec VALUES (1, 1.005, 1250000.4); SHOW WARNINGS;
+INSERT INTO t_dec VALUES (2, 1.015, 1250000.5);
+INSERT INTO t_dec VALUES (3, 123456789.00, 0);
+```
+
+Lab: 1 | 0; 1.0000000149011612 | 0.9999999999999999 | 1.00; 0 rows for `f`, 10 for `d` and `n`; Note 1265 twice; stored 1.01 / 1250000 and 1.02 / 1250001; `ERROR 1264 (22003): Out of range value for column 'usd'`.
+
+```js
+// lmg
+db.wallet.insertOne({ _id: 1, dbl: 0, dec: NumberDecimal('0') });
+for (let i = 0; i < 10; i++) db.wallet.updateOne({ _id: 1 }, { $inc: { dbl: 0.1, dec: NumberDecimal('0.1') } });
+db.wallet.findOne();
+for (let i = 1; i <= 10; i++) db.ten.insertOne({ _id: i, dbl: 0.1, dec: NumberDecimal('0.1') });
+db.ten.aggregate([{ $group: { _id: null, dbl: { $sum: '$dbl' }, dec: { $sum: '$dec' } } }]);
+db.ten.countDocuments({ dec: 0.1 }); db.ten.countDocuments({ dec: NumberDecimal('0.1') });
+```
+
+Lab: `dbl: 0.9999999999999999, dec: Decimal128('1.0')`; `$sum` gives `1` and `Decimal128('1.0')`; 0 and 10 matches.
+
+**b. One million amounts, three types.** PostgreSQL:
+
+```sql
+DROP TABLE IF EXISTS amt_float, amt_numeric, amt_minor;
+-- Same 1,000,000 USD amounts stored three ways; amounts 0.01 .. 999.99 from a fixed formula
+CREATE TABLE amt_float   (id int PRIMARY KEY, amount float8 NOT NULL);
+CREATE TABLE amt_numeric (id int PRIMARY KEY, amount numeric(14,2) NOT NULL);
+CREATE TABLE amt_minor   (id int PRIMARY KEY, amount_cents bigint NOT NULL);
+INSERT INTO amt_minor   SELECT g, 1 + (g::bigint * 7919) % 99999 FROM generate_series(1,1000000) g;
+INSERT INTO amt_numeric SELECT id, amount_cents / 100.0 FROM amt_minor;
+INSERT INTO amt_float   SELECT id, amount_cents / 100.0 FROM amt_minor;
+VACUUM ANALYZE amt_float, amt_numeric, amt_minor;
+SELECT relname, pg_size_pretty(pg_relation_size(oid)) heap FROM pg_class WHERE relname IN ('amt_float','amt_numeric','amt_minor');
+SELECT (SELECT sum(amount) FROM amt_float) f, (SELECT sum(amount) FROM amt_numeric) n, (SELECT sum(amount_cents) FROM amt_minor) c;
+SELECT (SELECT count(*) FROM amt_float WHERE amount = 0.07) f_eq, (SELECT count(*) FROM amt_numeric WHERE amount = 0.07) n_eq;
+SELECT (SELECT avg(pg_column_size(amount)) FROM amt_numeric) avg_num_bytes;
+```
+
+Then time each `SUM` five times with `\timing on` and `SET max_parallel_workers_per_gather = 0;`. Lab: 42 MB per table; float8 499999355.5500011, numeric 499999355.55, bigint 49999935555; medians 25.2 / 33.5 / 25.0 ms.
+
+MySQL:
+
+```sql
+SET SESSION cte_max_recursion_depth = 1000000;
+DROP TABLE IF EXISTS amt_money;
+-- Same 1,000,000 USD amounts as the PostgreSQL lab, in three columns
+CREATE TABLE amt_money (id INT PRIMARY KEY, a_double DOUBLE NOT NULL, a_decimal DECIMAL(14,2) NOT NULL, a_cents BIGINT NOT NULL);
+INSERT INTO amt_money
+WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM s WHERE g < 1000000)
+SELECT g, (1 + (g * 7919) % 99999) / 100, (1 + (g * 7919) % 99999) / 100, 1 + (g * 7919) % 99999 FROM s;
+SELECT SUM(a_double), SUM(a_decimal), SUM(a_cents) FROM amt_money;
+```
+
+Time each sum with `SET @t = SYSDATE(6); SELECT SUM(a_double) INTO @x FROM amt_money; SELECT TIMESTAMPDIFF(MICROSECOND, @t, SYSDATE(6)) / 1000;`. Lab: medians 44.9 / 57.8 / 50.2 ms; `SUM(a_double)` = 499999355.550001.
+
+MongoDB:
+
+```js
+const d = db.getSiblingDB('sd');
+// Same 1,000,000 USD amounts as the SQL labs, three collections
+for (const c of ['amt_double', 'amt_decimal', 'amt_cents']) d[c].drop();
+for (let b = 0; b < 100; b++) {
+  const A = [], B = [], C = [];
+  for (let g = b * 10000 + 1; g <= (b + 1) * 10000; g++) {
+    const cents = 1 + (g * 7919) % 99999;
+    A.push({ _id: g, amount: cents / 100 });
+    B.push({ _id: g, amount: NumberDecimal((cents / 100).toFixed(2)) });
+    C.push({ _id: g, amount_cents: Long.fromNumber(cents) });
+  }
+  d.amt_double.insertMany(A, { ordered: false }); d.amt_decimal.insertMany(B, { ordered: false }); d.amt_cents.insertMany(C, { ordered: false });
+}
+for (const c of ['amt_double', 'amt_decimal', 'amt_cents']) { const s = d[c].stats(); print(c, 'count', s.count, 'avgObjSize', s.avgObjSize, 'size MB', (s.size / 1048576).toFixed(1)); }
+const f = { amt_double: '$amount', amt_decimal: '$amount', amt_cents: '$amount_cents' };
+for (const c of Object.keys(f)) printjson(d[c].aggregate([{ $group: { _id: null, s: { $sum: f[c] } } }]).toArray()[0]);
+for (let r = 0; r < 5; r++) {
+  const out = [];
+  for (const c of Object.keys(f)) { const t = Date.now(); d[c].aggregate([{ $group: { _id: null, s: { $sum: f[c] } } }]).toArray(); out.push(c + ' ' + (Date.now() - t) + ' ms'); }
+  print(out.join(' | '));
+}
+```
+
+Lab: avgObjSize 29 / 38 / 36 bytes; `$sum` medians 102 / 146 / 104 ms; the double sum returned 499999355.55.
+
+## Exercise 2: the order seed (Concepts 1, 3, 4)
+
+PostgreSQL:
+
+```sql
+-- Session 5 seed (PostgreSQL). Amounts are integers in the currency's minor unit:
+-- VND has no minor unit (exponent 0), USD has cents (exponent 2).
+DROP TABLE IF EXISTS order_items_ref, refunds, payments, order_items, orders, skus, currencies CASCADE;
+CREATE TABLE currencies (code char(3) PRIMARY KEY, minor_unit smallint NOT NULL);
+INSERT INTO currencies VALUES ('VND', 0), ('USD', 2);
+
+CREATE TABLE skus (
+  id           int PRIMARY KEY,
+  sku_code     text NOT NULL UNIQUE,
+  product_name text NOT NULL,
+  variant      text NOT NULL,
+  price_vnd    bigint NOT NULL,      -- VND, whole dong
+  price_usd    bigint NOT NULL       -- USD cents
+);
+INSERT INTO skus
+SELECT g, 'SKU-' || lpad(g::text, 5, '0'),
+       (ARRAY['Cushion foundation','Sunscreen SPF50','Lip tint','Shampoo 650ml','Baby wipes x80'])[1 + g % 5],
+       (ARRAY['Light','Medium','Dark','Pack of 2','Pack of 3'])[1 + (g / 5) % 5],
+       9990 + (g * 7919) % 990000,
+       99 + (g * 613) % 9900
+FROM generate_series(1, 300) g;
+
+CREATE TABLE orders (
+  id          bigint PRIMARY KEY,
+  marketplace text NOT NULL,
+  order_sn    text NOT NULL,
+  currency    char(3) NOT NULL REFERENCES currencies,
+  tax_rate    numeric(4,3) NOT NULL,   -- example rates: 0.080 for VND orders, 0.070 for USD orders
+  status      text NOT NULL,
+  created_at  timestamptz NOT NULL,
+  UNIQUE (marketplace, order_sn)
+);
+INSERT INTO orders
+SELECT g,
+       (ARRAY['shopee','tiktok','lazada'])[1 + g % 3],
+       'SN' || lpad(g::text, 8, '0'),
+       CASE WHEN g % 5 = 0 THEN 'USD' ELSE 'VND' END,
+       CASE WHEN g % 5 = 0 THEN 0.070 ELSE 0.080 END,
+       (ARRAY['pending','paid','shipped','delivered','cancelled'])[1 + g % 5],
+       timestamptz '2026-01-01 00:00+07' + g * interval '1 minute'
+FROM generate_series(1, 100000) g;
+
+CREATE TABLE order_items (
+  order_id     bigint NOT NULL REFERENCES orders,
+  line_no      smallint NOT NULL,
+  sku_id       int NOT NULL REFERENCES skus,
+  sku_code     text NOT NULL,     -- snapshot at order time
+  product_name text NOT NULL,     -- snapshot at order time
+  unit_price   bigint NOT NULL,   -- snapshot at order time, minor units of orders.currency
+  qty          int NOT NULL CHECK (qty > 0),
+  PRIMARY KEY (order_id, line_no)
+);
+INSERT INTO order_items
+SELECT o.id, l, s.id, s.sku_code, s.product_name || ' ' || s.variant,
+       CASE o.currency WHEN 'VND' THEN s.price_vnd ELSE s.price_usd END,
+       1 + (o.id + l) % 3
+FROM orders o
+CROSS JOIN LATERAL generate_series(1, 1 + (o.id * 7) % 4) l
+JOIN skus s ON s.id = 1 + (o.id * 31 + l * 17) % 300;
+
+CREATE TABLE payments (
+  id          bigint PRIMARY KEY,
+  order_id    bigint NOT NULL REFERENCES orders,
+  amount      bigint NOT NULL CHECK (amount > 0),
+  currency    char(3) NOT NULL REFERENCES currencies,
+  captured_at timestamptz NOT NULL
+);
+CREATE TABLE refunds (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  payment_id  bigint NOT NULL REFERENCES payments,
+  amount      bigint NOT NULL CHECK (amount > 0),
+  reason      text NOT NULL,
+  created_at  timestamptz NOT NULL DEFAULT now()
+);
+-- One captured payment per non-pending, non-cancelled order, equal to items + per-order tax
+INSERT INTO payments
+SELECT o.id, o.id, t.sub + round(t.sub * o.tax_rate), o.currency, o.created_at + interval '2 minutes'
+FROM orders o
+JOIN LATERAL (SELECT sum(unit_price * qty) AS sub FROM order_items i WHERE i.order_id = o.id) t ON true
+WHERE o.status IN ('paid','shipped','delivered');
+VACUUM ANALYZE;
+SELECT (SELECT count(*) FROM skus) skus, (SELECT count(*) FROM orders) orders, (SELECT count(*) FROM order_items) items, (SELECT count(*) FROM payments) payments;
+```
+
+Lab: 300 / 100000 / 250000 / 60000; `SELECT sum(amount) FROM payments` = 149016918541 (a checksum only: VND and cents mixed).
+
+MySQL, the same rows:
+
+```sql
+-- Session 5 seed (MySQL 8.4): the same rows as the PostgreSQL seed
+SET SESSION cte_max_recursion_depth = 100000;
+DROP TABLE IF EXISTS order_items_ref, refunds, payments, order_items, orders, skus, currencies;
+CREATE TABLE currencies (code CHAR(3) PRIMARY KEY, minor_unit TINYINT NOT NULL);
+INSERT INTO currencies VALUES ('VND', 0), ('USD', 2);
+CREATE TABLE skus (
+  id INT PRIMARY KEY, sku_code VARCHAR(20) NOT NULL UNIQUE, product_name VARCHAR(100) NOT NULL,
+  variant VARCHAR(30) NOT NULL, price_vnd BIGINT NOT NULL, price_usd BIGINT NOT NULL);
+INSERT INTO skus
+WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM s WHERE g < 300)
+SELECT g, CONCAT('SKU-', LPAD(g, 5, '0')),
+       ELT(1 + g % 5, 'Cushion foundation','Sunscreen SPF50','Lip tint','Shampoo 650ml','Baby wipes x80'),
+       ELT(1 + (g DIV 5) % 5, 'Light','Medium','Dark','Pack of 2','Pack of 3'),
+       9990 + (g * 7919) % 990000, 99 + (g * 613) % 9900
+FROM s;
+CREATE TABLE orders (
+  id BIGINT PRIMARY KEY, marketplace VARCHAR(10) NOT NULL, order_sn VARCHAR(20) NOT NULL,
+  currency CHAR(3) NOT NULL, tax_rate DECIMAL(4,3) NOT NULL, status VARCHAR(10) NOT NULL,
+  created_at DATETIME NOT NULL, UNIQUE KEY (marketplace, order_sn),
+  FOREIGN KEY (currency) REFERENCES currencies (code));
+INSERT INTO orders
+WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM s WHERE g < 100000)
+SELECT g, ELT(1 + g % 3, 'shopee','tiktok','lazada'), CONCAT('SN', LPAD(g, 8, '0')),
+       IF(g % 5 = 0, 'USD', 'VND'), IF(g % 5 = 0, 0.070, 0.080),
+       ELT(1 + g % 5, 'pending','paid','shipped','delivered','cancelled'),
+       '2026-01-01 00:00:00' + INTERVAL g MINUTE
+FROM s;
+CREATE TABLE order_items (
+  order_id BIGINT NOT NULL, line_no SMALLINT NOT NULL, sku_id INT NOT NULL,
+  sku_code VARCHAR(20) NOT NULL, product_name VARCHAR(140) NOT NULL,
+  unit_price BIGINT NOT NULL, qty INT NOT NULL CHECK (qty > 0),
+  PRIMARY KEY (order_id, line_no),
+  FOREIGN KEY (order_id) REFERENCES orders (id), FOREIGN KEY (sku_id) REFERENCES skus (id));
+INSERT INTO order_items
+WITH RECURSIVE l(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM l WHERE n < 4)
+SELECT o.id, l.n, s.id, s.sku_code, CONCAT(s.product_name, ' ', s.variant),
+       IF(o.currency = 'VND', s.price_vnd, s.price_usd), 1 + (o.id + l.n) % 3
+FROM orders o JOIN l ON l.n <= 1 + (o.id * 7) % 4
+JOIN skus s ON s.id = 1 + (o.id * 31 + l.n * 17) % 300;
+CREATE TABLE payments (
+  id BIGINT PRIMARY KEY, order_id BIGINT NOT NULL, amount BIGINT NOT NULL CHECK (amount > 0),
+  currency CHAR(3) NOT NULL, captured_at DATETIME NOT NULL,
+  FOREIGN KEY (order_id) REFERENCES orders (id));
+CREATE TABLE refunds (
+  id BIGINT AUTO_INCREMENT PRIMARY KEY, payment_id BIGINT NOT NULL, amount BIGINT NOT NULL CHECK (amount > 0),
+  reason VARCHAR(50) NOT NULL, created_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6),
+  FOREIGN KEY (payment_id) REFERENCES payments (id));
+INSERT INTO payments
+SELECT o.id, o.id, t.sub + ROUND(t.sub * o.tax_rate), o.currency, o.created_at + INTERVAL 2 MINUTE
+FROM orders o JOIN (SELECT order_id, SUM(unit_price * qty) sub FROM order_items GROUP BY order_id) t ON t.order_id = o.id
+WHERE o.status IN ('paid','shipped','delivered');
+ANALYZE TABLE skus, orders, order_items, payments;
+SELECT (SELECT COUNT(*) FROM skus) skus, (SELECT COUNT(*) FROM orders) orders, (SELECT COUNT(*) FROM order_items) items, (SELECT COUNT(*) FROM payments) payments,
+       (SELECT SUM(amount) FROM payments) pay_sum;
+-- Tax per line vs per order
+SELECT o.currency, COUNT(*) multi_line_orders, SUM(t.per_line <> t.per_order) mismatched, MAX(ABS(t.per_line - t.per_order)) max_diff
+FROM (SELECT i.order_id, SUM(ROUND(i.unit_price * i.qty * o.tax_rate)) per_line, ROUND(SUM(i.unit_price * i.qty) * o.tax_rate) per_order, COUNT(*) n
+      FROM order_items i JOIN orders o ON o.id = i.order_id GROUP BY i.order_id, o.tax_rate) t
+JOIN orders o ON o.id = t.order_id WHERE t.n > 1 GROUP BY o.currency;
+SELECT 3 * ROUND(33333 * 0.08) per_line, ROUND(3 * 33333 * 0.08) per_order, 3 * ROUND(33333 * 0.08e0) per_line_double;
+```
+
+MongoDB, one document per order with items embedded:
+
+```js
+// Session 5 seed (MongoDB): one document per order, line items embedded as snapshots.
+// Amounts are Int64 minor units (VND whole dong, USD cents); tax_rate is Decimal128.
+const d = db.getSiblingDB('sd');
+d.orders.drop(); d.skus.drop();
+const names = ['Cushion foundation','Sunscreen SPF50','Lip tint','Shampoo 650ml','Baby wipes x80'];
+const variants = ['Light','Medium','Dark','Pack of 2','Pack of 3'];
+const skus = [];
+for (let g = 1; g <= 300; g++) skus.push({ _id: g, sku_code: 'SKU-' + String(g).padStart(5, '0'),
+  product_name: names[g % 5], variant: variants[Math.floor(g / 5) % 5],
+  price_vnd: Long.fromNumber(9990 + (g * 7919) % 990000), price_usd: Long.fromNumber(99 + (g * 613) % 9900) });
+d.skus.insertMany(skus);
+const mps = ['shopee','tiktok','lazada'], sts = ['pending','paid','shipped','delivered','cancelled'];
+for (let b = 0; b < 10; b++) {
+  const docs = [];
+  for (let g = b * 10000 + 1; g <= (b + 1) * 10000; g++) {
+    const usd = g % 5 === 0, items = [];
+    let sub = 0;
+    for (let l = 1; l <= 1 + (g * 7) % 4; l++) {
+      const s = skus[(g * 31 + l * 17) % 300];   // sku id 1 + (...) % 300 -> index (...) % 300
+      const price = usd ? s.price_usd.toNumber() : s.price_vnd.toNumber(), qty = 1 + (g + l) % 3;
+      sub += price * qty;
+      items.push({ line_no: l, sku_id: s._id, sku_code: s.sku_code, product_name: s.product_name + ' ' + s.variant,
+                   unit_price: Long.fromNumber(price), qty });
+    }
+    const rate = usd ? 0.07 : 0.08, status = sts[g % 5];
+    const doc = { _id: g, marketplace: mps[g % 3], order_sn: 'SN' + String(g).padStart(8, '0'), currency: usd ? 'USD' : 'VND',
+                  tax_rate: NumberDecimal(usd ? '0.070' : '0.080'), status,
+                  created_at: new Date(Date.UTC(2025, 11, 31, 17, 0) + g * 60000), items, payments: [], refunds: [] };
+    // Half-up rounding done in JS on an exact integer product (sub * rate * 1000 is an integer)
+    if (['paid','shipped','delivered'].includes(status)) {
+      const taxMilli = sub * (usd ? 70 : 80);       // tax in thousandths of a minor unit
+      const tax = Math.floor((taxMilli + 500) / 1000);
+      doc.payments.push({ payment_id: g, amount: Long.fromNumber(sub + tax), captured_at: new Date(doc.created_at.getTime() + 120000) });
+    }
+    docs.push(doc);
+  }
+  d.orders.insertMany(docs);
+}
+printjson(d.orders.aggregate([{ $group: { _id: null, orders: { $sum: 1 }, items: { $sum: { $size: '$items' } },
+  payments: { $sum: { $size: '$payments' } }, pay_sum: { $sum: { $sum: '$payments.amount' } } } }]).toArray());
+```
+
+Lab: the same counts and `pay_sum: Long('149016918541')` in all three engines; MongoDB average order document 540 bytes.
+
+## Exercise 3: rounding (Concept 3)
+
+```sql
+-- Tax rounded per line vs once per order, in minor units
+WITH t AS (
+  SELECT o.id, o.currency,
+         sum(round(i.unit_price * i.qty * o.tax_rate))  AS tax_per_line,
+         round(sum(i.unit_price * i.qty) * o.tax_rate)  AS tax_per_order,
+         count(*) AS lines
+  FROM orders o JOIN order_items i ON i.order_id = o.id
+  GROUP BY o.id
+)
+SELECT currency, lines > 1 AS multi_line, count(*) orders,
+       count(*) FILTER (WHERE tax_per_line <> tax_per_order) AS mismatched,
+       round(100.0 * count(*) FILTER (WHERE tax_per_line <> tax_per_order) / count(*), 1) AS pct,
+       max(abs(tax_per_line - tax_per_order)) AS max_diff
+FROM t GROUP BY 1, 2 ORDER BY 1, 2;
+-- One concrete example per currency
+WITH t AS (
+  SELECT o.id, o.currency, o.tax_rate, string_agg(i.unit_price || 'x' || i.qty, ', ' ORDER BY line_no) lines_desc,
+         sum(i.unit_price * i.qty) sub,
+         sum(round(i.unit_price * i.qty * o.tax_rate)) tax_per_line,
+         round(sum(i.unit_price * i.qty) * o.tax_rate) tax_per_order
+  FROM orders o JOIN order_items i ON i.order_id = o.id WHERE o.id <= 40 GROUP BY o.id)
+SELECT * FROM t WHERE tax_per_line <> tax_per_order ORDER BY id LIMIT 6;
+```
+
+Lab: USD multi-line 2,667 of 15,000 (17.8%), VND multi-line 19,670 of 60,000 (32.8%), single-line 0, max difference 1. The same query in MySQL (with `ROUND` and `GROUP BY i.order_id, o.tax_rate`) returned the same counts.
+
+Voucher allocation:
+
+```sql
+-- The small reproduction
+SELECT 3 * round(33333 * 0.08) AS vnd_tax_per_line, round(3 * 33333 * 0.08) AS vnd_tax_per_order,
+       3 * round(35 * 0.07) AS usd_cents_per_line, round(3 * 35 * 0.07) AS usd_cents_per_order;
+-- A shop voucher (15,000 VND or 200 US cents) spread over the lines in proportion to the line subtotal
+WITH v AS (
+  SELECT o.id, CASE o.currency WHEN 'VND' THEN 15000 ELSE 200 END AS voucher FROM orders o
+), l AS (
+  SELECT i.order_id, i.line_no, i.unit_price * i.qty AS line_sub, v.voucher,
+         v.voucher * (i.unit_price * i.qty)::numeric / sum(i.unit_price * i.qty) OVER (PARTITION BY i.order_id) AS exact_share
+  FROM order_items i JOIN v ON v.id = i.order_id
+), naive AS (
+  SELECT order_id, voucher, sum(round(exact_share)) AS allocated FROM l GROUP BY order_id, voucher
+)
+SELECT count(*) FILTER (WHERE allocated <> voucher) AS mismatched_orders,
+       count(*) FILTER (WHERE allocated > voucher) AS over, count(*) FILTER (WHERE allocated < voucher) AS under,
+       max(abs(allocated - voucher)) AS max_diff
+FROM naive;
+-- Largest remainder: floor every share, then give the leftover units to the largest fractions
+WITH v AS (
+  SELECT o.id, CASE o.currency WHEN 'VND' THEN 15000 ELSE 200 END AS voucher FROM orders o
+), l AS (
+  SELECT i.order_id, i.line_no, v.voucher,
+         v.voucher * (i.unit_price * i.qty)::numeric / sum(i.unit_price * i.qty) OVER (PARTITION BY i.order_id) AS exact_share
+  FROM order_items i JOIN v ON v.id = i.order_id
+), f AS (
+  SELECT *, floor(exact_share) AS base,
+         voucher - sum(floor(exact_share)) OVER (PARTITION BY order_id) AS leftover,
+         row_number() OVER (PARTITION BY order_id ORDER BY exact_share - floor(exact_share) DESC, line_no) AS rnk
+  FROM l
+), alloc AS (
+  SELECT order_id, voucher, sum(base + CASE WHEN rnk <= leftover THEN 1 ELSE 0 END) AS allocated FROM f GROUP BY 1, 2
+)
+SELECT count(*) FILTER (WHERE allocated <> voucher) AS mismatched_orders FROM alloc;
+```
+
+Lab: 8001 | 8000 | 6 | 7; naive allocation 11,336 mismatched orders (5,001 over, 6,335 under, max 1); largest remainder 0.
+
+Rounding modes in each engine:
+
+```sql
+-- lpg
+SELECT round(2.5::numeric), round(2.5::float8), round(0.125::numeric, 2), round(150 * 0.070), round((150 * 0.070)::float8);
+-- lmy
+SELECT ROUND(2.5), ROUND(2.5e0), ROUND(0.125, 2), ROUND(0.125e0, 2), ROUND(1.005e0, 2), ROUND(150 * 0.070), ROUND(150 * 0.070e0);
+```
+
+```js
+// lmg
+db.skus.aggregate([{ $limit: 1 }, { $project: { _id: 0,
+  d25: { $round: [2.5, 0] }, dec25: { $round: [NumberDecimal('2.5'), 0] }, d0125: { $round: [0.125, 2] },
+  tie_dec: { $round: [{ $multiply: [NumberLong('150'), NumberDecimal('0.070')] }, 0] },
+  tie_dbl: { $round: [{ $multiply: [150, 0.07] }, 0] } } }])
+```
+
+Lab: PostgreSQL 3, 2, 0.13, 11, 10; MySQL 3, 2, 0.13, 0.12, 1, 11, 11; MongoDB 2, `Decimal128('2')`, 0.12, `Decimal128('10')`, 11.
+
+## Exercise 4: two refunds against one payment (Concept 1)
+
+PostgreSQL function (the pause stands for the application's work between check and insert):
+
+```sql
+-- Check-then-insert refund, as an application would write it (the pause stands for app work between the two steps)
+CREATE OR REPLACE FUNCTION refund(p_payment bigint, p_amount bigint, p_lock boolean, p_pause float8 DEFAULT 1)
+RETURNS text LANGUAGE plpgsql AS $$
+DECLARE paid bigint; done bigint;
+BEGIN
+  IF p_lock THEN
+    SELECT amount INTO paid FROM payments WHERE id = p_payment FOR UPDATE;   -- serialize refunds per payment
+  ELSE
+    SELECT amount INTO paid FROM payments WHERE id = p_payment;
+  END IF;
+  SELECT coalesce(sum(amount), 0) INTO done FROM refunds WHERE payment_id = p_payment;
+  PERFORM pg_sleep(p_pause);
+  IF done + p_amount > paid THEN
+    RETURN format('rejected: paid %s, already refunded %s', paid, done);
+  END IF;
+  INSERT INTO refunds (payment_id, amount, reason) VALUES (p_payment, p_amount, 'customer return');
+  RETURN format('refunded %s (paid %s, before %s)', p_amount, paid, done);
+END $$;
+```
+
+Run two calls 0.3 s apart from a shell:
+
+```bash
+P() { docker exec idx-pg psql -U postgres -d sd -Atc "$1"; }
+( P "SELECT 'A: ' || refund(2, 4000000, false)" & sleep 0.3; P "SELECT 'B: ' || refund(2, 4000000, false)"; wait )
+P "SELECT sum(amount) FROM refunds WHERE payment_id = 2"            -- 8000000 of 5333088
+( P "SELECT 'A: ' || refund(3, 1500000, true)" & sleep 0.3; P "SELECT 'B: ' || refund(3, 1500000, true)"; wait )
+P "SELECT sum(amount) FROM refunds WHERE payment_id = 3"            -- 1500000 of 2029173
+```
+
+Lab: both naive calls "refunded 4000000 (paid 5333088, before 0)"; with the lock, B "rejected: paid 2029173, already refunded 1500000" one second after A.
+
+The counter + CHECK fix, in both SQL engines:
+
+```sql
+ALTER TABLE payments ADD COLUMN refunded bigint NOT NULL DEFAULT 0,
+  ADD CONSTRAINT refunded_le_amount CHECK (refunded BETWEEN 0 AND amount);
+UPDATE payments SET refunded = refunded + 2000000 WHERE id = 7;   -- ok (amount 2881918)
+UPDATE payments SET refunded = refunded + 2000000 WHERE id = 7;   -- check violation / ERROR 3819
+UPDATE payments SET refunded = 0 WHERE id = 7;
+```
+
+MySQL procedure:
+
+```sql
+DROP PROCEDURE IF EXISTS refund;
+DELIMITER //
+-- Check-then-insert refund; p_lock = 1 takes FOR UPDATE on the payment row first
+CREATE PROCEDURE refund(IN p_payment BIGINT, IN p_amount BIGINT, IN p_lock TINYINT, IN p_pause DOUBLE)
+BEGIN
+  DECLARE paid BIGINT; DECLARE done BIGINT;
+  START TRANSACTION;
+  IF p_lock THEN
+    SELECT amount INTO paid FROM payments WHERE id = p_payment FOR UPDATE;
+  ELSE
+    SELECT amount INTO paid FROM payments WHERE id = p_payment;
+  END IF;
+  SELECT COALESCE(SUM(amount), 0) INTO done FROM refunds WHERE payment_id = p_payment;
+  DO SLEEP(p_pause);
+  IF done + p_amount > paid THEN
+    ROLLBACK;
+    SELECT CONCAT('rejected: paid ', paid, ', already refunded ', done) AS result;
+  ELSE
+    INSERT INTO refunds (payment_id, amount, reason) VALUES (p_payment, p_amount, 'customer return');
+    COMMIT;
+    SELECT CONCAT('refunded ', p_amount, ' (paid ', paid, ', before ', done, ')') AS result;
+  END IF;
+END //
+DELIMITER ;
+```
+
+```bash
+M() { docker exec idx-mysql mysql -uroot -plab -N sd -e "$1" 2>/dev/null; }
+( M "CALL refund(2, 4000000, 0, 1)" & sleep 0.3; M "CALL refund(2, 4000000, 0, 1)"; wait )
+( M "CALL refund(3, 1500000, 1, 1)" & sleep 0.3; M "CALL refund(3, 1500000, 1, 1)"; wait )
+```
+
+MongoDB script, run twice in parallel (`docker cp refund_mg.js idx-mongo:/tmp/`):
+
+```js
+// usage: mongosh sd --eval "var who='A', id=2, amt=4000000, guarded=false" refund_mg.js
+const o = db.orders.findOne({ _id: id }, { payments: 1, refunds: 1 });
+const paid = o.payments.reduce((s, p) => s + p.amount.toNumber(), 0);
+const done = o.refunds.reduce((s, r) => s + r.amount.toNumber(), 0);
+sleep(1000);   // application work between the check and the write
+if (done + amt > paid) { print(who + ': rejected by the app check'); quit(); }
+const refund = { amount: Long.fromNumber(amt), reason: 'customer return', at: new Date() };
+let res;
+if (!guarded) {
+  res = db.orders.updateOne({ _id: id }, { $push: { refunds: refund } });
+} else {
+  // The check is repeated inside the update filter, which is evaluated atomically with the write
+  res = db.orders.updateOne(
+    { _id: id, $expr: { $lte: [{ $add: [{ $sum: '$refunds.amount' }, amt] }, { $sum: '$payments.amount' }] } },
+    { $push: { refunds: refund } });
+}
+print(who + ': matched ' + res.matchedCount + ', modified ' + res.modifiedCount);
+```
+
+```bash
+G() { docker exec idx-mongo mongosh --quiet sd --eval "$1" /tmp/refund_mg.js; }
+( G "var who='A', id=2, amt=4000000, guarded=false" & sleep 0.3; G "var who='B', id=2, amt=4000000, guarded=false"; wait )
+( G "var who='A', id=3, amt=1500000, guarded=true" & sleep 0.3; G "var who='B', id=3, amt=1500000, guarded=true"; wait )
+```
+
+Lab: unguarded, both "matched 1, modified 1" (8,000,000 refunded); guarded, one "matched 1" and one "matched 0, modified 0" (1,500,000).
+
+## Exercise 5: snapshots (Concept 4)
+
+```sql
+-- The design without snapshots: a line only points at the SKU
+DROP TABLE IF EXISTS order_items_ref;
+CREATE TABLE order_items_ref (
+  order_id bigint NOT NULL REFERENCES orders, line_no smallint NOT NULL,
+  sku_id int NOT NULL REFERENCES skus, qty int NOT NULL CHECK (qty > 0),
+  PRIMARY KEY (order_id, line_no));
+INSERT INTO order_items_ref SELECT order_id, line_no, sku_id, qty FROM order_items;
+VACUUM ANALYZE order_items_ref, order_items;
+SELECT relname, pg_size_pretty(pg_relation_size(oid)) heap, pg_relation_size(oid) / 250000 AS bytes_per_row
+FROM pg_class WHERE relname IN ('order_items', 'order_items_ref');
+-- Order 1 as an invoice, both ways, before the catalog changes
+SELECT 'snapshot' src, line_no, product_name, unit_price, qty FROM order_items WHERE order_id = 1 AND line_no = 1
+UNION ALL
+SELECT 'join', r.line_no, s.product_name || ' ' || s.variant, s.price_vnd, r.qty FROM order_items_ref r JOIN skus s ON s.id = r.sku_id WHERE r.order_id = 1 AND r.line_no = 1;
+SELECT sku_id FROM order_items WHERE order_id = 1 AND line_no = 1;
+```
+
+Then, in a transaction you roll back, rename SKU 49 and raise its price 10%, and compare again:
+
+```sql
+BEGIN;
+UPDATE skus SET product_name = 'Baby wipes x80 (new pack)',
+  price_vnd = round(price_vnd * 1.10), price_usd = round(price_usd * 1.10) WHERE id = 49;
+SELECT count(*) FROM order_items_ref r JOIN orders o ON o.id = r.order_id JOIN skus s ON s.id = r.sku_id
+JOIN order_items i USING (order_id, line_no)
+WHERE i.unit_price <> CASE o.currency WHEN 'VND' THEN s.price_vnd ELSE s.price_usd END;
+ROLLBACK;
+```
+
+Lab: 12 MB (52 bytes per row) vs 23 MB (96); after the change 667 lines differ and 334 paid orders no longer match `payments.amount`.
+
+Immutability triggers:
+
+```sql
+-- Snapshot columns may never change once written
+CREATE OR REPLACE FUNCTION order_items_immutable() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF (NEW.sku_id, NEW.sku_code, NEW.product_name, NEW.unit_price, NEW.qty)
+     IS DISTINCT FROM (OLD.sku_id, OLD.sku_code, OLD.product_name, OLD.unit_price, OLD.qty) THEN
+    RAISE EXCEPTION 'order line %/% is immutable; record an adjustment instead', OLD.order_id, OLD.line_no
+      USING ERRCODE = 'restrict_violation';
+  END IF;
+  RETURN NEW;
+END $$;
+DROP TRIGGER IF EXISTS order_items_immutable ON order_items;
+CREATE TRIGGER order_items_immutable BEFORE UPDATE ON order_items
+  FOR EACH ROW EXECUTE FUNCTION order_items_immutable();
+UPDATE order_items SET unit_price = 1 WHERE order_id = 1 AND line_no = 1;
+```
+
+```sql
+DROP TRIGGER IF EXISTS order_items_immutable;
+DELIMITER //
+CREATE TRIGGER order_items_immutable BEFORE UPDATE ON order_items FOR EACH ROW
+BEGIN
+  IF NOT (NEW.sku_id <=> OLD.sku_id AND NEW.sku_code <=> OLD.sku_code AND NEW.product_name <=> OLD.product_name
+          AND NEW.unit_price <=> OLD.unit_price AND NEW.qty <=> OLD.qty) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'order line is immutable; record an adjustment instead';
+  END IF;
+END //
+DELIMITER ;
+UPDATE order_items SET unit_price = 1 WHERE order_id = 1 AND line_no = 1;
+```
+
+Lab: `ERROR: order line 1/1 is immutable; record an adjustment instead` and `ERROR 1644 (45000): order line is immutable; record an adjustment instead`. In MongoDB, `db.orders.updateOne({ _id: 1 }, { $set: { 'items.0.unit_price': NumberLong('1') } })` returns `modifiedCount: 1` (set it back to `NumberLong('398021')`).
+
+## Exercise 6: status designs (Concept 5)
+
+```sql
+DROP TABLE IF EXISTS st_enum, st_check, st_lookup, order_statuses;
+DROP TYPE IF EXISTS order_status;
+CREATE TYPE order_status AS ENUM ('pending', 'paid', 'shipped', 'delivered', 'cancelled');
+CREATE TABLE order_statuses (id smallint PRIMARY KEY, code text NOT NULL UNIQUE);
+INSERT INTO order_statuses VALUES (1,'pending'),(2,'paid'),(3,'shipped'),(4,'delivered'),(5,'cancelled');
+-- 1,000,000 orders, the same status sequence, three ways to constrain it
+CREATE TABLE st_enum   (id bigint PRIMARY KEY, created_at timestamptz NOT NULL, status order_status NOT NULL);
+CREATE TABLE st_check  (id bigint PRIMARY KEY, created_at timestamptz NOT NULL, status text NOT NULL
+                        CONSTRAINT st_check_status CHECK (status IN ('pending','paid','shipped','delivered','cancelled')));
+CREATE TABLE st_lookup (id bigint PRIMARY KEY, created_at timestamptz NOT NULL, status_id smallint NOT NULL REFERENCES order_statuses);
+\timing on
+INSERT INTO st_enum   SELECT g, timestamptz '2026-01-01' + g * interval '1 second', ((ARRAY['pending','paid','shipped','delivered','cancelled'])[1 + g % 5])::order_status FROM generate_series(1,1000000) g;
+INSERT INTO st_check  SELECT g, timestamptz '2026-01-01' + g * interval '1 second', (ARRAY['pending','paid','shipped','delivered','cancelled'])[1 + g % 5] FROM generate_series(1,1000000) g;
+INSERT INTO st_lookup SELECT g, timestamptz '2026-01-01' + g * interval '1 second', 1 + g % 5 FROM generate_series(1,1000000) g;
+\timing off
+VACUUM ANALYZE st_enum, st_check, st_lookup;
+SELECT relname, pg_size_pretty(pg_relation_size(oid)) heap FROM pg_class WHERE relname IN ('st_enum','st_check','st_lookup') ORDER BY 1;
+SELECT pg_column_size('delivered'::order_status) enum_bytes, pg_column_size('delivered'::text) text_bytes, pg_column_size(4::smallint) smallint_bytes;
+```
+
+Then: `ALTER TYPE order_status ADD VALUE 'returned' AFTER 'delivered';`, `INSERT INTO order_statuses VALUES (6, 'returned');`, the CHECK replacement with and without `NOT VALID` + `VALIDATE`, `ALTER TYPE … RENAME VALUE`, `ALTER TYPE … DROP VALUE`, and an `ADD VALUE` followed by its use in the same transaction. Lab: insert best of 8 1.29 / 1.02 / 7.80 s (enum / CHECK / lookup); heaps 50 / 53 / 50 MB; ADD VALUE 12.6 ms; lookup row 8.4 ms; CHECK 64 ms, or 1.9 ms + 71 ms; rename on text 200,000 rows in 1.96 s (median of 3).
+
+MySQL:
+
+```sql
+SET SESSION cte_max_recursion_depth = 1000000;
+DROP TABLE IF EXISTS st_enum, st_check, st_lookup, order_statuses;
+CREATE TABLE order_statuses (id TINYINT UNSIGNED PRIMARY KEY, code VARCHAR(20) NOT NULL UNIQUE);
+INSERT INTO order_statuses VALUES (1,'pending'),(2,'paid'),(3,'shipped'),(4,'delivered'),(5,'cancelled');
+CREATE TABLE st_enum (id BIGINT PRIMARY KEY, created_at DATETIME NOT NULL,
+  status ENUM('pending','paid','shipped','delivered','cancelled') NOT NULL);
+CREATE TABLE st_check (id BIGINT PRIMARY KEY, created_at DATETIME NOT NULL, status VARCHAR(20) NOT NULL,
+  CONSTRAINT st_check_status CHECK (status IN ('pending','paid','shipped','delivered','cancelled')));
+CREATE TABLE st_lookup (id BIGINT PRIMARY KEY, created_at DATETIME NOT NULL, status_id TINYINT UNSIGNED NOT NULL,
+  FOREIGN KEY (status_id) REFERENCES order_statuses (id));
+```
+
+Fill each table with the same 1M rows (`WITH RECURSIVE s(g) … ELT(1 + g % 5, …)`, `SET SESSION cte_max_recursion_depth = 1000000`), then:
+
+```sql
+ALTER TABLE st_enum MODIFY status ENUM('pending','paid','shipped','delivered','cancelled','returned') NOT NULL, ALGORITHM=INSTANT;
+ALTER TABLE st_enum MODIFY status ENUM('pending','paid','shipped','delivered','cancelled','returned') NOT NULL, ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE st_enum MODIFY status ENUM('pending','paid','shipped','delivered','refunded','cancelled','returned') NOT NULL, ALGORITHM=INPLACE;
+ALTER TABLE st_enum MODIFY status ENUM('pending','paid','shipped','delivered','refunded','cancelled','returned') NOT NULL, ALGORITHM=COPY;
+ALTER TABLE st_check DROP CHECK st_check_status,
+  ADD CONSTRAINT st_check_status CHECK (status IN ('pending','paid','shipped','delivered','returned','cancelled')), ALGORITHM=INPLACE;
+SELECT status + 0, status FROM st_enum WHERE id IN (1, 2, 3, 4, 5) ORDER BY status;
+SELECT COUNT(*) FROM st_enum WHERE status = 4;
+```
+
+Lab: ERROR 1846 (INSTANT); 14–62 ms (INPLACE append); ERROR 1846 (INPLACE middle); 3.14 s (COPY); ERROR 1845 (CHECK INPLACE), 2.1–3.0 s without the clause; `cancelled` now 6; 200,000 rows.
+
+MongoDB:
+
+```js
+db.runCommand({ collMod: 'orders', validator: { $jsonSchema: { bsonType: 'object', required: ['status'],
+  properties: { status: { enum: ['pending', 'paid', 'shipped', 'delivered', 'cancelled'] } } } },
+  validationLevel: 'strict', validationAction: 'error' });
+try { db.orders.insertOne({ _id: 0, status: 'lost' }) } catch (e) { printjson(e.errInfo.details) }
+db.runCommand({ update: 'orders', updates: [{ q: { _id: 5 }, u: { $set: { status: 'canceled' } } }], bypassDocumentValidation: true });
+try { db.orders.updateOne({ _id: 5 }, { $set: { note: 'x' } }) } catch (e) { print(e.message) }   // strict
+db.runCommand({ collMod: 'orders', validationLevel: 'moderate' });
+db.orders.updateOne({ _id: 5 }, { $set: { note: 'x' } });                                        // moderate
+```
+
+Lab: collMod 69 ms; "value was not found in enum"; strict "Document failed validation"; moderate `modifiedCount: 1`. Put order 5 back to `cancelled` (with `bypassDocumentValidation`) and the level back to `strict`.
+
+## Session quiz
+
+1. Why did ten 0.1s sum to 0.9999999999999999 in `float8`, and which three exact alternatives did the lab use?
+2. A MySQL `FLOAT` column displays `0.1`. What does `WHERE f = 0.1` return, and why?
+3. How do you store 1,250,000 VND and 19.99 USD in the same integer column, and what must be stored next to them?
+4. Explain the 1 VND difference between per-line and per-order tax for three lines of 33,333 VND at 8%. Which orders can never show it?
+5. Why does rounding each line's share of a voucher miss the voucher total, and how does the largest-remainder method fix it?
+6. Two refunds of 4,000,000 VND against one 5,333,088 VND payment both succeeded. Give one fix per engine and the cheapest constraint-based fix.
+7. Why must an order line copy the product name and unit price, and how did you make the copy immutable in each engine?
+8. Compare a PostgreSQL enum, a lookup table and a CHECK for order status: what does adding, removing and renaming a status cost in each?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-5-orders-and-money/lab/answers">Answers to the session quiz</DeepDive>

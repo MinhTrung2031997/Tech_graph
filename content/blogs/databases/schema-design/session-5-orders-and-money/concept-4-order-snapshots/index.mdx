@@ -1,0 +1,315 @@
+---
+title: "Concept 4: Immutable order snapshots"
+description: "An order line that only points at the SKU shows today's catalog, not what was sold. One rename and 10% price rise of one SKU changed 667 historical order lines in PostgreSQL and MySQL, and 334 paid orders no longer matched their captured payment. Copying sku_code, product_name and unit_price into the line cost 52 → 96 bytes per row in PostgreSQL (12 → 23 MB for 250,000 lines) and 330 → 540 bytes per MongoDB order. A BEFORE UPDATE trigger made the copy immutable in PostgreSQL and MySQL (ERROR 1644); MongoDB has no trigger or validator that can compare old and new values."
+type: "concept"
+tags: ["schema-design", "orders", "snapshot", "immutability", "triggers", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/plpgsql-trigger.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/signal.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/trigger-syntax.html"
+  - "https://www.mongodb.com/docs/manual/data-modeling/design-patterns/data-versioning/"
+  - "https://www.mongodb.com/docs/manual/core/schema-validation/"
+---
+
+<Tldr>
+An order is a record of what happened, so the line items must hold **the values at the time of sale**: SKU code, product name, unit price (and the rounded tax and discount from Concept 3). A line that only stores `sku_id` and joins to `skus` shows today's catalog. In the lab, renaming one SKU and raising its price 10% changed **667 historical order lines**, and **334 paid orders** no longer matched the payment that was captured. The copy cost **44 bytes per line** in PostgreSQL (52 → 96 bytes, 12 → 23 MB for 250,000 lines) and about **210 bytes per MongoDB order** (330 → 540). Normalization rules do not forbid it: the price at sale time is a different fact from the current list price. To keep the copy honest, block updates: a `BEFORE UPDATE` trigger raised an error in PostgreSQL and `SIGNAL SQLSTATE '45000'` (ERROR 1644) in MySQL; in MongoDB only the application and privileges can.
+</Tldr>
+
+## Current fact vs historical fact
+
+| Term | Meaning |
+|---|---|
+| Reference | The line stores `sku_id` only; name and price come from `skus` at read time |
+| Snapshot | The line stores the values as they were when the order was placed |
+| Current list price | `skus.price_vnd` today; changes with promotions |
+| Price charged | `order_items.unit_price`; never changes after the order |
+| Adjustment | A new row (refund, correction) that records a change instead of editing the snapshot |
+
+`skus.price_vnd` and `order_items.unit_price` look like the same value stored twice, which [Session 1](/blogs/databases/schema-design/session-1-normalization/concept-1-normal-forms) would call redundant. They are not: one is "what this SKU costs now", the other "what this buyer paid on 1 January". They agree on the day of the order and diverge afterwards, by design.
+
+## PostgreSQL
+
+The lab built `order_items_ref (order_id, line_no, sku_id, qty)` next to the snapshot table `order_items`, from the same 250,000 lines, then changed SKU 49 inside a transaction (rolled back afterwards).
+
+```sql
+UPDATE skus SET product_name = 'Baby wipes x80 (new pack)',
+                price_vnd = round(price_vnd * 1.10), price_usd = round(price_usd * 1.10)
+WHERE id = 49;
+```
+
+<Flow
+  title="PostgreSQL: the invoice for order 1 after a catalog change"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Invoice request', sub: 'order 1, line 1', x: 290, y: 20, w: 220 },
+    { id: 'ref', label: 'order_items_ref', sub: 'sku_id 49, qty 3', x: 20, y: 130, w: 220 },
+    { id: 'skus', label: 'skus id 49', sub: 'current catalog', x: 20, y: 240, w: 220 },
+    { id: 'snap', label: 'order_items', sub: 'snapshot columns', x: 560, y: 130, w: 220 },
+    { id: 'trg', label: 'BEFORE UPDATE trigger', sub: 'immutability check', x: 560, y: 240, w: 220 },
+    { id: 'out', label: 'Invoice shows', sub: 'name and price', x: 290, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'app-ref', from: 'app', to: 'ref' },
+    { id: 'ref-skus', from: 'ref', to: 'skus' },
+    { id: 'skus-out', from: 'skus', to: 'out' },
+    { id: 'app-snap', from: 'app', to: 'snap' },
+    { id: 'snap-out', from: 'snap', to: 'out' },
+    { id: 'snap-trg', from: 'snap', to: 'trg' },
+  ]}
+  cases={[
+    {
+      title: 'Reference design (join to skus)',
+      path: 'order_items_ref ✓ sku_id → skus ✗ today’s values → invoice ✗ 437,823 “(new pack)”',
+      summary: 'One catalog update rewrites history for every order that sold the SKU.',
+      steps: [
+        {
+          title: 'Before the change',
+          note: 'Line 1 of order 1: sku 49, qty 3. Join to skus: "Baby wipes x80 Pack of 3", 398,021 VND. Same as the snapshot.',
+          active: ['app', 'ref', 'skus', 'out'],
+          edges: ['app-ref', 'ref-skus', 'skus-out'],
+          subs: { skus: '398,021, old name', out: '398,021 ✓' },
+        },
+        {
+          title: 'After the change',
+          note: 'Same query: "Baby wipes x80 (new pack) Pack of 3", 437,823 VND. The buyer paid 398,021 per unit. 667 order lines across the seed now show a price that was never charged.',
+          active: ['app', 'ref', 'skus', 'out'],
+          edges: ['app-ref', 'ref-skus', 'skus-out'],
+          subs: { skus: '437,823, new name', out: '✗ 437,823' },
+        },
+        {
+          title: 'Paid orders that no longer reconcile',
+          note: 'Recomputing subtotal + tax from the join and comparing it with payments.amount: 334 paid orders differ. Refunding "the line price" for a return would now refund 10% too much.',
+          active: ['ref', 'skus', 'out'],
+          edges: ['ref-skus', 'skus-out'],
+          subs: { out: '✗ 334 paid orders off' },
+        },
+      ],
+    },
+    {
+      title: 'Snapshot design',
+      path: 'order_items ✓ copied values → skus ✗ not read → invoice ✓ 398,021',
+      summary: 'The catalog can change freely; orders keep what was sold.',
+      steps: [
+        {
+          title: 'Same request, no join',
+          note: 'The line holds sku_code SKU-00049, product_name "Baby wipes x80 Pack of 3", unit_price 398,021, before and after the catalog change. skus is only needed to show the current product page.',
+          active: ['app', 'snap', 'out'],
+          edges: ['app-snap', 'snap-out'],
+          subs: { snap: '398,021, old name', out: '✓ 398,021' },
+        },
+        {
+          title: 'What it costs',
+          note: 'order_items_ref: 12 MB, 52 bytes per row. order_items with sku_code, product_name and unit_price: 23 MB, 96 bytes per row. 44 bytes per line for 250,000 lines.',
+          active: ['snap', 'ref'],
+          edges: ['app-snap', 'app-ref'],
+          subs: { snap: '23 MB, 96 B/row', ref: '12 MB, 52 B/row' },
+        },
+      ],
+    },
+    {
+      title: 'Someone edits a snapshot',
+      path: 'UPDATE order_items ✓ reaches the row → trigger ✗ raises → row unchanged',
+      summary: 'A copy is only a snapshot if nothing can change it later.',
+      steps: [
+        {
+          title: 'The trigger',
+          note: 'BEFORE UPDATE FOR EACH ROW: if any snapshot column differs between OLD and NEW, raise. Other columns (none here) could still change.',
+          code: "IF (NEW.sku_id, NEW.sku_code, NEW.product_name, NEW.unit_price, NEW.qty)\n   IS DISTINCT FROM (OLD.sku_id, OLD.sku_code, OLD.product_name, OLD.unit_price, OLD.qty) THEN\n  RAISE EXCEPTION 'order line %/% is immutable; record an adjustment instead', OLD.order_id, OLD.line_no;\nEND IF;",
+          active: ['snap', 'trg'],
+          edges: ['snap-trg'],
+          subs: { trg: 'compares OLD / NEW' },
+        },
+        {
+          title: 'The error',
+          note: 'UPDATE order_items SET unit_price = 1 WHERE order_id = 1 AND line_no = 1 → ERROR: order line 1/1 is immutable; record an adjustment instead. A superuser can still disable the trigger; it protects against mistakes, not against an administrator.',
+          active: ['app', 'snap', 'trg'],
+          edges: ['app-snap', 'snap-trg'],
+          subs: { trg: '✓ ERROR raised' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MySQL InnoDB
+
+<Flow
+  title="MySQL: the same catalog change and a SIGNAL trigger"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Invoice / UPDATE', sub: 'order 1, line 1', x: 290, y: 20, w: 220 },
+    { id: 'ref', label: 'order_items_ref', sub: 'sku_id only', x: 20, y: 130, w: 220 },
+    { id: 'skus', label: 'skus id 49', sub: 'current catalog', x: 20, y: 240, w: 220 },
+    { id: 'snap', label: 'order_items', sub: 'snapshot columns', x: 560, y: 130, w: 220 },
+    { id: 'trg', label: 'BEFORE UPDATE trigger', sub: 'SIGNAL 45000', x: 560, y: 240, w: 220 },
+    { id: 'out', label: 'Result', sub: 'reading', x: 290, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'app-ref', from: 'app', to: 'ref' },
+    { id: 'ref-skus', from: 'ref', to: 'skus' },
+    { id: 'skus-out', from: 'skus', to: 'out' },
+    { id: 'app-snap', from: 'app', to: 'snap' },
+    { id: 'snap-trg', from: 'snap', to: 'trg' },
+    { id: 'trg-out', from: 'trg', to: 'out' },
+  ]}
+  cases={[
+    {
+      title: 'Reference design',
+      path: 'order_items_ref → skus ✗ 437,823 → 667 lines changed',
+      summary: 'Same seed, same result as PostgreSQL.',
+      steps: [
+        {
+          title: 'Join after the update',
+          note: 'Inside START TRANSACTION … ROLLBACK: the join shows "Baby wipes x80 (new pack) Pack of 3", 437,823; the snapshot row still shows 398,021. 667 lines differ from what was charged. Sizes: order_items 30.6 MB data + 8.5 MB indexes, order_items_ref 9.5 + 9.5 MB (InnoDB adds an index for each foreign key column).',
+          active: ['app', 'ref', 'skus', 'out'],
+          edges: ['app-ref', 'ref-skus', 'skus-out'],
+          subs: { out: '✗ 667 lines changed' },
+        },
+      ],
+    },
+    {
+      title: 'Immutability trigger',
+      path: 'UPDATE order_items ✓ → trigger ✗ SIGNAL → ERROR 1644 (45000)',
+      summary: 'NULL-safe comparison with <=> so a NULL never slips through.',
+      steps: [
+        {
+          title: 'The trigger',
+          note: 'MySQL has no row-value IS DISTINCT FROM; the NULL-safe operator <=> compares each column.',
+          code: "IF NOT (NEW.sku_id <=> OLD.sku_id AND NEW.sku_code <=> OLD.sku_code\n        AND NEW.product_name <=> OLD.product_name AND NEW.unit_price <=> OLD.unit_price\n        AND NEW.qty <=> OLD.qty) THEN\n  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'order line is immutable; record an adjustment instead';\nEND IF;",
+          active: ['app', 'snap', 'trg'],
+          edges: ['app-snap', 'snap-trg'],
+          subs: { trg: 'compares OLD / NEW' },
+        },
+        {
+          title: 'The error',
+          note: 'UPDATE order_items SET unit_price = 1 WHERE order_id = 1 AND line_no = 1 → ERROR 1644 (45000): order line is immutable; record an adjustment instead.',
+          active: ['trg', 'out'],
+          edges: ['trg-out'],
+          subs: { out: '✓ ERROR 1644' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB
+
+The order document embeds its items, so the snapshot is the natural shape: the SKU's name and price are copied in when the order is created (the extended reference pattern, with no intention of ever refreshing the copy).
+
+<Flow
+  title="MongoDB: an embedded snapshot and nothing to protect it"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'catalog edit / order edit', x: 290, y: 20, w: 220 },
+    { id: 'skus', label: 'skus _id 49', sub: 'current catalog', x: 20, y: 130, w: 220 },
+    { id: 'ord', label: 'orders _id 1', sub: 'items[0] snapshot', x: 560, y: 130, w: 220 },
+    { id: 'val', label: 'Validator', sub: '$jsonSchema, new doc only', x: 560, y: 240, w: 220 },
+    { id: 'out', label: 'Result', sub: 'reading', x: 290, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'app-skus', from: 'app', to: 'skus' },
+    { id: 'app-ord', from: 'app', to: 'ord' },
+    { id: 'ord-val', from: 'ord', to: 'val' },
+    { id: 'val-out', from: 'val', to: 'out' },
+    { id: 'skus-out', from: 'skus', to: 'out' },
+  ]}
+  cases={[
+    {
+      title: 'The catalog changes',
+      path: 'skus ✓ renamed → orders ✗ not touched → items[0] ✓ old name',
+      summary: 'A copy does not follow its source.',
+      steps: [
+        {
+          title: 'Rename SKU 49',
+          note: 'updateOne on skus: modified 1. orders._id 1 items[0].product_name is still "Baby wipes x80 Pack of 3".',
+          active: ['app', 'skus', 'out', 'ord'],
+          edges: ['app-skus', 'skus-out'],
+          subs: { ord: '✓ old name kept', out: 'order unchanged' },
+        },
+        {
+          title: 'What the copy costs',
+          note: 'Average order document 540 bytes with sku_code, product_name and unit_price in each item; 330 bytes with only line_no, sku_id and qty ($bsonSize over 100,000 orders).',
+          active: ['ord', 'out'],
+          edges: ['app-ord'],
+          subs: { ord: '540 vs 330 bytes' },
+        },
+      ],
+    },
+    {
+      title: 'Someone edits a snapshot',
+      path: 'updateOne $set items.0.unit_price ✓ → validator ✗ cannot see OLD → modified 1',
+      summary: 'No triggers in the server; validators check the new document only.',
+      steps: [
+        {
+          title: 'The edit succeeds',
+          note: 'updateOne({ _id: 1 }, { $set: { "items.0.unit_price": NumberLong("1") } }) → modifiedCount 1 (reverted right after). A $jsonSchema validator could require unit_price to be a positive long, but cannot compare it with the previous value.',
+          code: "db.orders.updateOne({ _id: 1 }, { $set: { 'items.0.unit_price': NumberLong('1') } })",
+          active: ['app', 'ord', 'val', 'out'],
+          edges: ['app-ord', 'ord-val', 'val-out'],
+          subs: { val: '✗ no OLD value', out: '✗ modified 1' },
+        },
+        {
+          title: 'What you can do instead',
+          note: 'Route order writes through one service that only $push-es adjustments; grant other services a role with find only on orders (privileges are per collection, not per field); and audit with change streams. All of these are outside the schema.',
+          active: ['app', 'ord'],
+          edges: ['app-ord'],
+          subs: { ord: 'adjustments: [ … ]' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What to snapshot
+
+| Copy into the line | Why | Keep as a reference too |
+|---|---|---|
+| `sku_code`, `product_name`, variant | Invoices, returns, customer service show what was bought | `sku_id`, for stock and reporting by SKU |
+| `unit_price`, `currency` | What was charged; refunds use it | — |
+| `line_discount`, `line_tax`, `line_total` (rounded) | Concept 3: totals must add up forever | — |
+| Marketplace listing id and title | The marketplace shows its own title on the buyer's order | `listing_id` |
+| Shipping address on the order header | The buyer's address book changes | `customer_id` |
+| Tax rate on the header | Rates change by law | — |
+
+<Pitfall>
+Do not snapshot by pointing at a price-history table and joining "the price valid at `created_at`" at read time. It works until a backdated price correction, a timezone bug or a promotion that applied per marketplace makes the history disagree with what the checkout charged. The charged price is the one the payment was computed from; store it on the line.
+</Pitfall>
+
+## Real-world scenario: the return that refunded more than was paid
+
+A seller raises the price of a best-selling sunscreen before a mega-sale (11.11). A buyer returns one bought in October; the returns service computes the refund as `skus.price_vnd × qty`, which is now 10% higher. Hundreds of refunds go out too large before finance notices that refunds exceed captures for those orders.
+
+| Fix | Effect |
+|---|---|
+| Copy `unit_price`, `line_tax`, `line_total` into `order_items` at checkout | Refunds use the charged amounts |
+| Block updates of those columns with a trigger (PostgreSQL, MySQL) | A bug cannot rewrite them |
+| The refund counter + CHECK from Concept 1 | Even a wrong computation cannot refund more than was captured |
+| Corrections as new adjustment rows | History stays explainable |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Refund amounts come from the snapshot |
+| Concept 3 | The rounded line amounts are part of the snapshot |
+| [Session 1, Concept 1](/blogs/databases/schema-design/session-1-normalization/concept-1-normal-forms) | Why a snapshot is not a normalization violation |
+
+## Key takeaways
+
+1. An order line must store what was sold: code, name, price and the rounded amounts, not only `sku_id`.
+2. One SKU update changed 667 historical lines through a join, and 334 paid orders stopped matching their payments.
+3. The copy cost 44 bytes per line in PostgreSQL and about 210 bytes per MongoDB order.
+4. A `BEFORE UPDATE` trigger makes the snapshot immutable in PostgreSQL and MySQL (ERROR 1644 via SIGNAL).
+5. MongoDB cannot enforce immutability in the schema; restrict writers and record adjustments.
+
+## Check questions
+
+1. Why is `order_items.unit_price` not a redundant copy of `skus.price_vnd`?
+2. In the reference design, how many order lines changed after one SKU update, and why did 334 paid orders stop reconciling?
+3. Which columns would you copy into a line item, and which would you keep only as references?
+4. Why does the MySQL trigger use `<=>` instead of `=`?
+5. Why can a MongoDB validator not make the items array immutable, and what would you do instead?
+6. A product name had a typo on the day of sale. Should the snapshot be corrected? How?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-5-orders-and-money/concept-4-order-snapshots/answers">Worked answers to Q1–Q6</DeepDive>

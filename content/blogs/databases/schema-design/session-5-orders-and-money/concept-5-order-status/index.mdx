@@ -1,0 +1,353 @@
+---
+title: "Concept 5: Order status: enum, lookup table or CHECK"
+description: "Three ways to restrict orders.status, on 1,000,000 orders. PostgreSQL: adding a value took 12.6 ms as an enum, 8.4 ms as a lookup row and 64 ms as a re-validated CHECK; an enum value cannot be dropped ('not implemented') or used in the transaction that added it; renaming 'cancelled' on text rows rewrote 200,000 rows in about 2 s. The lookup table's foreign key made the bulk insert 6–7× slower (7.8 s vs 1.0–1.3 s, best of 8). MySQL: appending to an ENUM ran in place in 14–62 ms, inserting in the middle needed ALGORITHM=COPY (3.1 s) and renumbered the stored indexes; replacing a CHECK copied the table (2.1–3.0 s). MongoDB: a $jsonSchema enum is changed with collMod in 25 ms and never re-checks existing documents."
+type: "concept"
+tags: ["schema-design", "enum", "check-constraint", "lookup-table", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/datatype-enum.html"
+  - "https://www.postgresql.org/docs/17/sql-altertype.html"
+  - "https://www.postgresql.org/docs/17/sql-altertable.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/enum.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html"
+  - "https://www.mongodb.com/docs/manual/core/schema-validation/specify-json-schema/"
+---
+
+<Tldr>
+`status` has a small, closed set of values, and three common ways to enforce it: an **enum type**, a **lookup table** with a foreign key, or a **CHECK** on a text column. They store about the same (50–53 MB per million rows in PostgreSQL) and reject bad values equally well. They differ in **what it costs to change the set**. PostgreSQL enum: add a value in **12.6 ms**, but never drop one (`dropping an enum value is not implemented`) or use a new one in the same transaction (`unsafe use of new value`). Lookup table: add or rename a status in one row (**8.4 ms**), and statuses can carry attributes (label, is_final, sort order); the price is a foreign-key check per insert, **7.8 s vs 1.0–1.3 s** for a million rows in PostgreSQL. CHECK on text: replacing the constraint scans the table (**64 ms** per million in PostgreSQL, a **2.1–3.0 s table copy** in MySQL), and renaming a status rewrites every row that has it. MySQL `ENUM` appends in place (14–62 ms), but a value inserted in the middle forces a 3.1 s table copy and **renumbers the stored indexes**. MongoDB changes a `$jsonSchema` enum in 25 ms with `collMod` and never re-checks old documents.
+</Tldr>
+
+## Three designs
+
+| Term | Meaning |
+|---|---|
+| Enum type | A type whose values are a fixed list: PostgreSQL `CREATE TYPE … AS ENUM`, MySQL column type `ENUM(…)` |
+| Lookup table | `order_statuses (id, code, …)` and `orders.status_id REFERENCES order_statuses` |
+| CHECK | `status text CHECK (status IN (…))` |
+| `NOT VALID` / `VALIDATE` | PostgreSQL: add a constraint without checking existing rows, check them later with a weaker lock |
+| `ALGORITHM=INSTANT / INPLACE / COPY` | MySQL DDL: metadata only / change in place / rebuild the table |
+
+Each table in the lab has 1,000,000 rows (`id`, `created_at`, status) with the same statuses: `pending`, `paid`, `shipped`, `delivered`, `cancelled`, 200,000 each. The seed is on the [lab page](/blogs/databases/schema-design/session-5-orders-and-money/lab).
+
+## PostgreSQL
+
+```sql
+CREATE TYPE order_status AS ENUM ('pending', 'paid', 'shipped', 'delivered', 'cancelled');
+CREATE TABLE st_enum   (id bigint PRIMARY KEY, created_at timestamptz NOT NULL, status order_status NOT NULL);
+CREATE TABLE st_check  (id bigint PRIMARY KEY, created_at timestamptz NOT NULL, status text NOT NULL
+  CONSTRAINT st_check_status CHECK (status IN ('pending','paid','shipped','delivered','cancelled')));
+CREATE TABLE st_lookup (id bigint PRIMARY KEY, created_at timestamptz NOT NULL,
+  status_id smallint NOT NULL REFERENCES order_statuses);
+```
+
+<Flow
+  title="PostgreSQL: changing the set of statuses on 1M orders"
+  height={300}
+  nodes={[
+    { id: 'mig', label: 'Migration / insert', sub: 'request', x: 290, y: 20, w: 220 },
+    { id: 'en', label: 'st_enum', sub: 'order_status enum', x: 20, y: 130, w: 220 },
+    { id: 'lk', label: 'st_lookup', sub: 'FK → order_statuses', x: 290, y: 130, w: 220 },
+    { id: 'ck', label: 'st_check', sub: 'text + CHECK', x: 560, y: 130, w: 220 },
+    { id: 'enr', label: 'Enum result', sub: 'reading', x: 20, y: 240, w: 220 },
+    { id: 'lkr', label: 'Lookup result', sub: 'reading', x: 290, y: 240, w: 220 },
+    { id: 'ckr', label: 'CHECK result', sub: 'reading', x: 560, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'm-en', from: 'mig', to: 'en' },
+    { id: 'm-lk', from: 'mig', to: 'lk' },
+    { id: 'm-ck', from: 'mig', to: 'ck' },
+    { id: 'en-r', from: 'en', to: 'enr' },
+    { id: 'lk-r', from: 'lk', to: 'lkr' },
+    { id: 'ck-r', from: 'ck', to: 'ckr' },
+  ]}
+  cases={[
+    {
+      title: 'Insert 1,000,000 orders',
+      path: 'enum 1.29 s ✓ → lookup 7.8 s ✗ FK check per row → CHECK 1.02 s ✓',
+      summary: 'The foreign key is checked row by row; the enum and CHECK are not lookups.',
+      steps: [
+        {
+          title: 'Bulk insert, best of 8',
+          note: 'INSERT … SELECT from generate_series. Best of 8 runs: enum 1.29 s, CHECK 1.02 s, lookup 7.80 s (medians of the last 5: 1.74, 1.46, 10.4 s; the server was shared and busy). The FK fires a check on order_statuses for each of the 1M rows.',
+          active: ['mig', 'en', 'lk', 'ck', 'enr', 'lkr', 'ckr'],
+          edges: ['m-en', 'm-lk', 'm-ck', 'en-r', 'lk-r', 'ck-r'],
+          subs: { enr: '1.29 s', lkr: '✗ 7.80 s', ckr: '1.02 s' },
+        },
+        {
+          title: 'Size',
+          note: 'Heap after VACUUM: st_enum 50 MB, st_lookup 50 MB, st_check 53 MB. An enum value is 4 bytes, smallint 2; a short text like "delivered" is 10 bytes on disk. Row headers and alignment make the difference small.',
+          active: ['en', 'lk', 'ck', 'enr', 'lkr', 'ckr'],
+          edges: ['en-r', 'lk-r', 'ck-r'],
+          subs: { enr: '50 MB', lkr: '50 MB', ckr: '53 MB' },
+        },
+      ],
+    },
+    {
+      title: 'Add the status "returned"',
+      path: 'enum ADD VALUE 12.6 ms ✓ → lookup INSERT 8.4 ms ✓ → CHECK replace 64 ms (scan under ACCESS EXCLUSIVE)',
+      summary: 'All are fast at 1M rows; only the CHECK grows with the table.',
+      steps: [
+        {
+          title: 'Enum and lookup',
+          note: 'ALTER TYPE order_status ADD VALUE \'returned\' AFTER \'delivered\': 12.6 ms; pg_enum gives it sort order 4.5. INSERT INTO order_statuses VALUES (6, \'returned\'): 8.4 ms. Neither touches st_enum or st_lookup.',
+          active: ['mig', 'en', 'enr', 'lk', 'lkr'],
+          edges: ['m-en', 'en-r', 'm-lk', 'lk-r'],
+          subs: { enr: '✓ 12.6 ms', lkr: '✓ 8.4 ms' },
+        },
+        {
+          title: 'CHECK',
+          note: 'DROP + ADD CONSTRAINT in one ALTER: median 64 ms (60–92 ms, 5 runs), a full scan while holding ACCESS EXCLUSIVE (from the documentation: reads and writes wait). ADD … NOT VALID: 1.9 ms, then VALIDATE CONSTRAINT: 71 ms with a lock that lets reads and writes continue (from the documentation: SHARE UPDATE EXCLUSIVE).',
+          code: "ALTER TABLE st_check DROP CONSTRAINT st_check_status,\n  ADD CONSTRAINT st_check_status CHECK (status IN (…, 'returned', …)) NOT VALID;\nALTER TABLE st_check VALIDATE CONSTRAINT st_check_status;",
+          active: ['mig', 'ck', 'ckr'],
+          edges: ['m-ck', 'ck-r'],
+          subs: { ckr: '64 ms, or 1.9 + 71 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Use, drop and rename',
+      path: 'enum ✗ unsafe use in same tx, ✗ drop not implemented, ✓ rename 0.6 ms → lookup ✓ 1 row → CHECK ✗ 200,000 rows rewritten',
+      summary: 'Enums are append-only; text values are copied into every row.',
+      steps: [
+        {
+          title: 'Enum restrictions',
+          note: 'BEGIN; ADD VALUE \'refunded\'; UPDATE … SET status = \'refunded\' → ERROR: unsafe use of new value "refunded" of enum type order_status. HINT: New enum values must be committed before they can be used. ALTER TYPE … DROP VALUE → ERROR: dropping an enum value is not implemented.',
+          active: ['mig', 'en', 'enr'],
+          edges: ['m-en', 'en-r'],
+          subs: { enr: '✗ 2 errors' },
+        },
+        {
+          title: 'Rename cancelled → canceled',
+          note: 'Three runs: ALTER TYPE … RENAME VALUE 0.2–0.6 ms. UPDATE order_statuses (1 row) 2.5–6.6 ms. Text column: UPDATE st_check SET status = \'canceled\' WHERE status = \'cancelled\' touched 200,000 rows in 1.0–3.0 s (median 1.96 s) and left 200,000 dead row versions for VACUUM.',
+          active: ['mig', 'en', 'lk', 'ck', 'enr', 'lkr', 'ckr'],
+          edges: ['m-en', 'm-lk', 'm-ck', 'en-r', 'lk-r', 'ck-r'],
+          subs: { enr: '✓ 0.6 ms', lkr: '✓ 1 row', ckr: '✗ 200,000 rows, 1.96 s' },
+        },
+        {
+          title: 'Bad values',
+          note: 'enum: invalid input value for enum order_status: "lost". CHECK: new row for relation "st_check" violates check constraint "st_check_status". Lookup: violates foreign key constraint "st_lookup_status_id_fkey" … Key (status_id)=(9) is not present in table "order_statuses".',
+          active: ['enr', 'lkr', 'ckr', 'en', 'lk', 'ck'],
+          edges: ['en-r', 'lk-r', 'ck-r'],
+          subs: { enr: '✓ rejected', lkr: '✓ rejected', ckr: '✓ rejected' },
+        },
+      ],
+    },
+  ]}
+/>
+
+Enum values sort in declaration order, not alphabetically: `'returned'::order_status > 'delivered'::order_status` is true. Handy for "at least shipped" queries, confusing for anyone who expects text ordering.
+
+## MySQL InnoDB
+
+```sql
+CREATE TABLE st_enum (id BIGINT PRIMARY KEY, created_at DATETIME NOT NULL,
+  status ENUM('pending','paid','shipped','delivered','cancelled') NOT NULL);
+-- st_check: VARCHAR(20) + CHECK; st_lookup: TINYINT UNSIGNED + FOREIGN KEY
+```
+
+<Flow
+  title="MySQL: ENUM, CHECK and lookup on 1M orders"
+  height={300}
+  nodes={[
+    { id: 'mig', label: 'ALTER / INSERT', sub: 'request', x: 290, y: 20, w: 220 },
+    { id: 'en', label: 'st_enum', sub: 'ENUM, stored as index', x: 20, y: 130, w: 220 },
+    { id: 'lk', label: 'st_lookup', sub: 'TINYINT + FK', x: 290, y: 130, w: 220 },
+    { id: 'ck', label: 'st_check', sub: 'VARCHAR + CHECK', x: 560, y: 130, w: 220 },
+    { id: 'enr', label: 'ENUM result', sub: 'reading', x: 20, y: 240, w: 220 },
+    { id: 'lkr', label: 'Lookup result', sub: 'reading', x: 290, y: 240, w: 220 },
+    { id: 'ckr', label: 'CHECK result', sub: 'reading', x: 560, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'm-en', from: 'mig', to: 'en' },
+    { id: 'm-lk', from: 'mig', to: 'lk' },
+    { id: 'm-ck', from: 'mig', to: 'ck' },
+    { id: 'en-r', from: 'en', to: 'enr' },
+    { id: 'lk-r', from: 'lk', to: 'lkr' },
+    { id: 'ck-r', from: 'ck', to: 'ckr' },
+  ]}
+  cases={[
+    {
+      title: 'Insert and size',
+      path: 'ENUM 5.4 s, 33.6 MB → lookup 7.3 s, 33.6 + 16.5 MB FK index → CHECK 4.8 s, 41.6 MB',
+      summary: 'InnoDB requires an index on the foreign key column, so the lookup design pays for one.',
+      steps: [
+        {
+          title: '1M rows, median of 3',
+          note: 'Insert: ENUM 5.44 s (5.0–5.8), CHECK 4.84 s (3.8–5.5), lookup 7.33 s (5.5–9.9). Data: ENUM 33.6 MB, VARCHAR 41.6 MB, TINYINT 33.6 MB plus a 16.5 MB secondary index that InnoDB created for the foreign key.',
+          active: ['mig', 'en', 'lk', 'ck', 'enr', 'lkr', 'ckr'],
+          edges: ['m-en', 'm-lk', 'm-ck', 'en-r', 'lk-r', 'ck-r'],
+          subs: { enr: '5.4 s, 33.6 MB', lkr: '7.3 s, 33.6+16.5 MB', ckr: '4.8 s, 41.6 MB' },
+        },
+      ],
+    },
+    {
+      title: 'Add a status',
+      path: 'ENUM append ✗ INSTANT, ✓ INPLACE 14–62 ms → middle ✗ INPLACE, COPY 3.1 s → lookup row 12 ms → CHECK ✗ INPLACE, COPY 2.1–3.0 s',
+      summary: 'Only appending to an ENUM avoids a table copy.',
+      steps: [
+        {
+          title: 'ENUM',
+          note: 'Append \'returned\' with ALGORITHM=INSTANT: ERROR 1846 … Reason: Need to rebuild the table to change column type. With ALGORITHM=INPLACE, LOCK=NONE: 62, 62 and 14 ms. Insert \'refunded\' before \'cancelled\': INPLACE refused (Cannot change column type INPLACE. Try ALGORITHM=COPY.), COPY took 3.14 s. Removing an unused value: COPY, 1.53–1.55 s.',
+          active: ['mig', 'en', 'enr'],
+          edges: ['m-en', 'en-r'],
+          subs: { enr: 'end 14–62 ms, middle 3.1 s' },
+        },
+        {
+          title: 'Lookup and CHECK',
+          note: 'INSERT INTO order_statuses: 11.8 ms. DROP CHECK + ADD CONSTRAINT with ALGORITHM=INPLACE: ERROR 1845 ALGORITHM=INPLACE is not supported for this operation. Try ALGORITHM=COPY. Default (COPY): 3.02, 2.88, 2.05 s, writes blocked meanwhile.',
+          active: ['mig', 'lk', 'lkr', 'ck', 'ckr'],
+          edges: ['m-lk', 'lk-r', 'm-ck', 'ck-r'],
+          subs: { lkr: '✓ 11.8 ms', ckr: '✗ COPY 2.1–3.0 s' },
+        },
+      ],
+    },
+    {
+      title: 'ENUM stores a number',
+      path: 'after inserting "refunded" in the middle: cancelled index 5 → 6 ✗ | WHERE status = 4 matches "delivered"',
+      summary: 'Code or exports that use the numeric index break when the list changes.',
+      steps: [
+        {
+          title: 'Indexes shift',
+          note: 'SELECT status + 0, status: pending 1, paid 2, shipped 3, delivered 4, cancelled 6 (it was 5 before \'refunded\' was inserted). ORDER BY status sorts by this index. WHERE status = 4 matched 200,000 "delivered" rows: a number is compared with the index, not the text.',
+          active: ['en', 'enr'],
+          edges: ['en-r'],
+          subs: { enr: '✗ cancelled: 5 → 6' },
+        },
+        {
+          title: 'Bad values',
+          note: 'ENUM: ERROR 1265 (01000): Data truncated for column \'status\' at row 1 (strict mode). CHECK: ERROR 3819 Check constraint \'st_check_status\' is violated. Lookup: ERROR 1452 Cannot add or update a child row: a foreign key constraint fails.',
+          active: ['mig', 'en', 'lk', 'ck', 'enr', 'lkr', 'ckr'],
+          edges: ['m-en', 'm-lk', 'm-ck', 'en-r', 'lk-r', 'ck-r'],
+          subs: { enr: '✓ ERROR 1265', lkr: '✓ ERROR 1452', ckr: '✓ ERROR 3819' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB
+
+MongoDB has no enum type; the closest is a `$jsonSchema` validator on the collection. The lab added it to the 100,000-order `orders` collection.
+
+```js
+db.runCommand({ collMod: 'orders', validator: { $jsonSchema: { bsonType: 'object', required: ['status'],
+  properties: { status: { enum: ['pending', 'paid', 'shipped', 'delivered', 'cancelled'] } } } },
+  validationLevel: 'strict', validationAction: 'error' })
+```
+
+<Flow
+  title="MongoDB: a $jsonSchema enum on orders.status"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Write / collMod', sub: 'request', x: 290, y: 20, w: 220 },
+    { id: 'val', label: 'Validator', sub: '$jsonSchema enum', x: 20, y: 130, w: 220 },
+    { id: 'old', label: 'Existing documents', sub: '100,000 orders', x: 560, y: 130, w: 220 },
+    { id: 'ok', label: 'Write accepted', sub: 'reading', x: 20, y: 240, w: 220 },
+    { id: 'no', label: 'Write rejected', sub: 'reading', x: 560, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-val', from: 'app', to: 'val' },
+    { id: 'a-old', from: 'app', to: 'old' },
+    { id: 'val-ok', from: 'val', to: 'ok' },
+    { id: 'old-no', from: 'old', to: 'no' },
+  ]}
+  cases={[
+    {
+      title: 'Add and change the validator',
+      path: 'collMod 69 ms ✓ existing documents ✗ not scanned → add "returned" 25 ms ✓',
+      summary: 'Changing the allowed set is metadata only.',
+      steps: [
+        {
+          title: 'collMod',
+          note: 'Adding the validator to 100,000 documents took 69 ms; adding \'returned\' to the enum later, 25 ms. Neither reads the existing documents.',
+          active: ['app', 'val', 'old'],
+          edges: ['a-val'],
+          subs: { val: '✓ 69 ms, then 25 ms', old: '✗ not checked' },
+        },
+        {
+          title: 'A bad insert',
+          note: 'insertOne({ _id: 0, status: "lost" }) → "Document failed validation"; errInfo.details shows operatorName "enum", reason "value was not found in enum", consideredValue "lost".',
+          active: ['app', 'val', 'no'],
+          edges: ['a-val'],
+          subs: { no: '✓ failed validation' },
+        },
+      ],
+    },
+    {
+      title: 'An old document with a value outside the list',
+      path: 'strict ✗ any update of it fails → moderate ✓ update allowed, value stays invalid',
+      summary: 'Validation applies to writes, and strict mode blocks fixing anything else on a bad document.',
+      steps: [
+        {
+          title: 'Plant one, then count',
+          note: 'An update with bypassDocumentValidation: true set order 5 to "canceled" (American spelling). countDocuments with $nor of the validator expression found 1 non-matching document.',
+          active: ['app', 'old'],
+          edges: ['a-old'],
+          subs: { old: '1 invalid document' },
+        },
+        {
+          title: 'strict vs moderate',
+          note: 'validationLevel strict: updateOne({ _id: 5 }, { $set: { note: "x" } }) → Document failed validation, even though the update does not touch status. validationLevel moderate: modified 1 (moderate skips validation for documents that were already invalid).',
+          active: ['old', 'no', 'val', 'ok'],
+          edges: ['old-no', 'a-val', 'val-ok'],
+          subs: { no: 'strict: rejected', ok: 'moderate: modified 1' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Comparison
+
+| | PostgreSQL enum | Lookup table (FK) | CHECK on text | MySQL `ENUM` | MongoDB `$jsonSchema` |
+|---|---|---|---|---|---|
+| Add a value | 12.6 ms | one row (8–12 ms) | PG 64 ms scan; MySQL 2.1–3.0 s copy | end: 14–62 ms in place; middle: 3.1 s copy | 25 ms, no scan |
+| Remove a value | ✗ not implemented | delete the row (FK blocks if used) | replace the CHECK | COPY 1.5 s | `collMod` |
+| Rename a value | 0.6 ms | one row | rewrite every row (200,000 in ~2 s) | COPY | rewrite every document |
+| Extra attributes (label, is_final, sort) | ✗ | ✓ columns | ✗ | ✗ | ✗ |
+| Insert cost for 1M rows | 1.29 s | PG 7.8 s, MySQL 7.3 s | PG 1.02 s, MySQL 4.8 s | 5.4 s | not measured |
+| Readable without a join | ✓ | ✗ (`status_id`) | ✓ | ✓ | ✓ |
+
+<Pitfall>
+None of the three enforces **transitions**: all of them happily accept `delivered → pending`. If the order lifecycle matters (and for refunds and marketplace sync it does), add an `order_status_transitions (from_status, to_status)` table and check `(OLD.status, NEW.status)` against it in a `BEFORE UPDATE` trigger, or make every status change go through one function that does. A lookup table is the natural place to hang that table's foreign keys.
+</Pitfall>
+
+## Real-world scenario: a marketplace adds a status
+
+The seller syncs orders from three marketplaces into one `orders` table. One marketplace introduces a new state for orders awaiting collection, and the importer starts failing on the new value at 9 p.m. during a live-stream sale.
+
+| Design | What the fix costs |
+|---|---|
+| PostgreSQL enum | `ALTER TYPE … ADD VALUE` (milliseconds), but it must commit before the importer's transaction can use it |
+| Lookup table | Insert a row; also store per-marketplace raw status in a separate column so unknown values never block the import |
+| CHECK on text | Replace the constraint: a scan in PostgreSQL (use `NOT VALID` + `VALIDATE`), a table copy in MySQL |
+| MySQL `ENUM` | Append at the end only (in place); never insert in the middle |
+| Any | Keep `marketplace_status` (raw text, unconstrained) next to the normalized `status`, and map in code |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Which statuses have a captured payment |
+| [Indexing Session 9, Concept 3](/blogs/databases/indexing/session-9-indexes-for-joins/concept-3-foreign-keys) | The foreign-key checks behind the lookup design's insert cost |
+| [Transactions Session 5, Concept 1](/blogs/databases/transactions/session-5-locks-and-indexes/concept-1-row-and-table-locks) | The locks taken by `ALTER TABLE` while a CHECK is validated |
+
+## Key takeaways
+
+1. Enum, lookup table and CHECK all reject bad values and store about the same; choose by how the set changes.
+2. PostgreSQL enums are append-only: adding is instant, dropping is not implemented, a new value cannot be used before commit.
+3. A lookup table makes changes one-row operations and can carry attributes, at the cost of a foreign-key check per insert (6–7× slower bulk insert in PostgreSQL here).
+4. A CHECK on text must be re-validated (PostgreSQL scan, MySQL table copy) and renaming rewrites every row.
+5. MySQL `ENUM` stores an index: append only at the end, never rely on the number.
+6. MongoDB validators change in milliseconds and never re-check existing documents; strict mode then blocks updates of the old invalid ones.
+
+## Check questions
+
+1. Why was the bulk insert into `st_lookup` so much slower than into `st_enum` and `st_check` in PostgreSQL?
+2. You need to remove the status `pending` from a PostgreSQL enum. What are your options?
+3. Why did adding a value to MySQL's `ENUM` run in place at the end of the list but need a table copy in the middle?
+4. What did `WHERE status = 4` return on the MySQL `ENUM` column, and why is that dangerous?
+5. How would you add a status to a CHECK constraint on a 50M-row PostgreSQL table without blocking writes for the whole scan?
+6. Which design would you choose for marketplace order statuses, and where would you keep the marketplace's raw status?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-5-orders-and-money/concept-5-order-status/answers">Worked answers to Q1–Q6</DeepDive>
