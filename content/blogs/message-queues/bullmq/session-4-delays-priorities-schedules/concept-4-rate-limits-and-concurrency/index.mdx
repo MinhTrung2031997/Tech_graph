@@ -1,0 +1,205 @@
+---
+title: "Concept 4: Rate limits and global concurrency live in Redis"
+description: "A BullMQ rate limit is one Redis counter, bull:<queue>:limiter, incremented by the fetch script and expiring after the window, so it holds across every worker. Measured on Redis 8.8.4: max 10 per 1,000 ms with 3 workers × concurrency 5 processed 100 jobs in 9,031 ms, exactly 10 per second. A job that hit an HTTP 429 and called worker.rateLimit(2000) went back to wait without using an attempt and ran again 2,003 ms later. Global concurrency 2 capped 15 worker slots at 2 active jobs."
+type: "concept"
+tags: ["bullmq", "redis", "rate-limit", "concurrency", "marketplace-api"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/rate-limiting"
+  - "https://docs.bullmq.io/guide/queues/global-concurrency"
+  - "https://docs.bullmq.io/guide/workers/concurrency"
+---
+
+<Tldr>
+`new Worker(name, fn, { limiter: { max: 10, duration: 1000 } })` does not count in the worker. The fetch script `INCR`s the key **`bull:<queue>:limiter`** for every job it hands out and sets `PEXPIRE 1000` on the first one; when the counter reaches `max`, every fetch from **any** worker gets the key's remaining TTL back instead of a job. Measured with 3 workers × concurrency 5 (15 slots): 100 jobs took **9,031 ms**, **exactly 10 per second**. For an API that answers **429**, the job calls `worker.rateLimit(ms)` and throws `Worker.RateLimitError()`: it goes back to `wait` **without using an attempt** (attemptsMade stayed 0) and ran again **2,003 ms** later. `queue.setGlobalConcurrency(2)` stores a cap in `bull:<queue>:meta`: **15 slots, at most 2 active jobs** (30 jobs of 100 ms took 1,543 ms instead of 210 ms).
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Worker `concurrency` | Jobs one worker process runs at the same time (its slots). Local to that process |
+| `limiter: { max, duration }` | At most `max` jobs started per `duration` ms on the whole queue, across all workers |
+| `bull:labels:limiter` | String counter: `INCR` per started job, `PEXPIRE duration` on the first one of a window |
+| `setGlobalRateLimit(max, duration)` | Same limit stored in `bull:<queue>:meta` (`max`, `duration`), so workers need no option |
+| `setGlobalConcurrency(n)` | Field `concurrency` in `bull:<queue>:meta`: at most n jobs in `active` on the whole queue |
+| `worker.rateLimit(ms)` + `Worker.RateLimitError()` | Manual limit: set the limiter TTL to `ms` and put the current job back in `wait` |
+| **✓ / ✗** | Fetch allowed (under the limit) / limit reached: the fetch returns the TTL to wait instead of a job |
+
+The counter, read while the first second's jobs were running:
+
+```text
+GET  bull:rate:limiter   ->  10        # max reached after 5 jobs had completed: 15 slots fetched 10 jobs at once
+PTTL bull:rate:limiter   ->  995       # ms until the window ends and the key disappears
+```
+
+## The path of a rate-limited fetch
+
+<Flow
+  title="BullMQ: rate limit, 429 back-off and global concurrency"
+  height={590}
+  nodes={[
+    { id: 'wait', label: 'labels:wait', sub: '100 jobs', x: 20, y: 20, w: 180 },
+    { id: 'script', label: 'moveToActive', sub: 'checks limits first', x: 300, y: 20, w: 200 },
+    { id: 'workers', label: '3 workers × 5', sub: '15 slots', x: 600, y: 20, w: 180 },
+    { id: 'meta', label: 'labels:meta', sub: 'max, concurrency', x: 20, y: 150, w: 180 },
+    { id: 'limiter', label: 'labels:limiter', sub: 'INCR + PEXPIRE', x: 600, y: 150, w: 180 },
+    { id: 'under', label: '✓ Under the limit', sub: 'INCR, take a job', x: 200, y: 270, w: 180 },
+    { id: 'over', label: '✗ Limit reached', sub: 'return TTL, no job', x: 420, y: 270, w: 190 },
+    { id: 'active', label: 'labels:active', sub: 'running jobs', x: 20, y: 400, w: 180 },
+    { id: 'api', label: 'Marketplace API', sub: 'push stock', x: 300, y: 400, w: 200 },
+    { id: 'ok', label: '✓ 200 OK', sub: 'job completed', x: 180, y: 520, w: 180 },
+    { id: 'r429', label: '✗ 429 Too Many', sub: 'Retry-After: 2', x: 560, y: 520, w: 190 },
+  ]}
+  edges={[
+    { id: 'wk-s', from: 'workers', to: 'script', label: 'fetch' },
+    { id: 's-w', from: 'script', to: 'wait', label: 'pop' },
+    { id: 's-m', from: 'script', to: 'meta' },
+    { id: 's-l', from: 'script', to: 'limiter' },
+    { id: 's-u', from: 'script', to: 'under' },
+    { id: 's-o', from: 'script', to: 'over' },
+    { id: 'u-a', from: 'under', to: 'active' },
+    { id: 'a-api', from: 'active', to: 'api', label: 'call' },
+    { id: 'api-ok', from: 'api', to: 'ok' },
+    { id: 'api-429', from: 'api', to: 'r429' },
+    { id: '429-l', from: 'r429', to: 'limiter', label: 'rateLimit' },
+  ]}
+  cases={[
+    {
+      title: 'Limiter: max 10 per second, 15 slots',
+      path: 'fetch → limiter < 10 ✓ INCR → active … 10th job → limiter = 10 ✗ → all 15 slots wait PTTL → key expires → next 10',
+      summary: 'One counter in Redis limits all workers together: 10 jobs per second, whatever the concurrency.',
+      subs: { limiter: 'absent' },
+      steps: [
+        {
+          title: 'First fetch of the window',
+          note: 'The script INCRs bull:rate:limiter to 1 and, because it is the first, sets PEXPIRE 1000. The job moves to active.',
+          code: "new Worker('rate', pushStock, { connection, concurrency: 5,\n  limiter: { max: 10, duration: 1000 } });   // × 3 processes",
+          active: ['workers', 'script', 'limiter', 'under', 'wait', 'active'],
+          edges: ['wk-s', 's-l', 's-u', 's-w', 'u-a'],
+          subs: { limiter: '1, PTTL 1000' },
+        },
+        {
+          title: '10 jobs out: ✗ limit reached',
+          note: 'After ten INCRs the counter is 10 (measured: 10, PTTL 995 when the fifth job finished). Every further fetch, from any of the 3 processes, gets the PTTL back instead of a job, and that worker waits that long before fetching again.',
+          active: ['workers', 'script', 'limiter', 'over'],
+          edges: ['wk-s', 's-l', 's-o'],
+          subs: { limiter: '10, PTTL 995', over: 'wait 995 ms' },
+        },
+        {
+          title: 'The key expires, the next 10 go',
+          note: 'Measured: 100 jobs in 9,031 ms, and jobs started per second were 10, 10, 10, 10, 10, 10, 10, 10, 10, 10. 15 slots do not raise the rate; they only matter if jobs are slow.',
+          active: ['script', 'limiter', 'under', 'active'],
+          edges: ['s-l', 's-u', 'u-a'],
+          subs: { active: '10 per second' },
+        },
+      ],
+    },
+    {
+      title: 'The API answers 429',
+      path: 'job → API ✗ 429 → worker.rateLimit(2000) → limiter PTTL 2000 → RateLimitError: job back to wait, attempt not used → 2 s later ✓ 200',
+      summary: 'Back off the whole queue for the time the API asked, without burning a retry.',
+      subs: { wait: '1 job, attempts 3' },
+      steps: [
+        {
+          title: '✗ 429 from the marketplace',
+          note: 'Call 1 at +5 ms: attemptsStarted 1, attemptsMade 0. The API answers 429 with Retry-After: 2.',
+          active: ['active', 'api', 'r429'],
+          edges: ['a-api', 'api-429'],
+        },
+        {
+          title: 'Rate-limit the queue, return the job',
+          note: 'The job calls await worker.rateLimit(2000), which sets the limiter key with PTTL 2000, then throws Worker.RateLimitError(). The job moves back to wait. Measured 500 ms later: wait = [1], active 0, limiter PTTL 1502.',
+          code: "if (res.status === 429) {\n  await worker.rateLimit(2000);\n  throw Worker.RateLimitError();\n}",
+          active: ['r429', 'limiter', 'wait'],
+          edges: ['429-l'],
+          subs: { limiter: 'PTTL 2000', wait: 'job 1 again' },
+        },
+        {
+          title: '✓ Two seconds later',
+          note: 'Call 2 at +2,008 ms: attemptsMade still 0, attemptsStarted 2. It succeeds; on completion attemptsMade = 1. The 429 did not count as a failed attempt, so all 3 retries remain for real errors.',
+          active: ['script', 'under', 'active', 'api', 'ok'],
+          edges: ['s-u', 'u-a', 'a-api', 'api-ok'],
+          subs: { ok: 'attemptsMade 1' },
+        },
+      ],
+    },
+    {
+      title: 'Global concurrency 2',
+      path: 'meta concurrency = 2 → fetch: active < 2 ✓ → 3rd fetch: active = 2 ✗ queue maxed → slots idle',
+      summary: 'A cap on running jobs for the whole queue, independent of how many workers you start.',
+      subs: { meta: 'concurrency 2', wait: '30 jobs of 100 ms' },
+      steps: [
+        {
+          title: 'setGlobalConcurrency(2)',
+          note: 'HSET bull:rate:meta concurrency 2. The fetch script compares LLEN active with it before taking a job.',
+          code: 'await queue.setGlobalConcurrency(2);',
+          active: ['script', 'meta'],
+          edges: ['s-m'],
+        },
+        {
+          title: '✓ Two run, ✗ the rest wait',
+          note: 'Measured with 3 workers × concurrency 5: at most 2 jobs active at any moment, 30 jobs of 100 ms in 1,543 ms. Without the cap: up to 15 active, 210 ms.',
+          active: ['workers', 'script', 'meta', 'under', 'over', 'active'],
+          edges: ['wk-s', 's-m', 's-u', 's-o', 'u-a'],
+          subs: { active: 'max 2 at a time' },
+        },
+        {
+          title: 'Global rate limit without worker options',
+          note: 'queue.setGlobalRateLimit(5, 1000) wrote max 5, duration 1000 into meta; a worker with concurrency 10 and no limiter option then processed 20 jobs in 3,022 ms: 5 per second.',
+          code: 'await queue.setGlobalRateLimit(5, 1000);',
+          active: ['script', 'meta', 'limiter'],
+          edges: ['s-m', 's-l'],
+          subs: { meta: 'max 5, duration 1000' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+| Property | Consequence |
+|---|---|
+| The limit is one key per queue | It holds across processes and machines; adding workers never exceeds it |
+| Counted when a job starts | `max` limits starts per window, not jobs in flight: slow jobs can overlap windows |
+| `RateLimitError` does not use an attempt | A 429 is not a failure; save `attempts` for real errors |
+| `rateLimit(ms)` stops the whole queue | Correct when the limit is per API key; wrong when only one shop is limited (see below) |
+| Global concurrency is a separate cap | Limits parallel calls (e.g. 2 concurrent PDF renders) where rate is not the issue |
+| Settings in `meta` | `setGlobalRateLimit` / `setGlobalConcurrency` change behaviour without redeploying workers |
+
+<Pitfall>
+The open-source limiter is per **queue**. If Shopee limits each shop separately and one shop gets a 429, `worker.rateLimit(…)` pauses the labels of all 40 shops on that queue. Either put shops with their own limits on their own queues (one queue per marketplace account), or keep a per-shop counter yourself and move only that shop's job back with a delay. Per-group rate limits exist in BullMQ Pro (from the documentation, not measured here).
+</Pitfall>
+
+## Real-world scenario: pushing stock to Lazada at 11.11
+
+Lazada's API allows a fixed number of calls per second per seller app. The stock-push queue runs 4 worker pods with concurrency 10 for throughput, and `setGlobalRateLimit` set just under the allowed rate, so the 40 slots never exceed it however many pods autoscaling adds. When Lazada still answered 429 during the midnight peak (their limit dropped under load), the job read `Retry-After`, called `worker.rateLimit(retryAfterMs)` and threw `Worker.RateLimitError()`: the whole queue paused for exactly that long, and no push used up one of its 5 attempts. The dashboard showed the queue's wait count growing and draining, but zero failed jobs.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Delayed jobs promoted during a rate-limited period still wait for the limiter |
+| [BullMQ Session 3 lab](/blogs/message-queues/bullmq/session-3-retries-and-failures/lab) | Retries with backoff for real errors, as opposed to a 429 |
+| [BullMQ Session 2 lab](/blogs/message-queues/bullmq/session-2-workers/lab) | Worker concurrency and locks |
+| [RabbitMQ Session 3 lab](/blogs/message-queues/rabbitmq/session-3-consuming/lab) | Prefetch limits in-flight messages per consumer, not a rate per queue |
+
+## Key takeaways
+
+1. The rate limit is a Redis counter `bull:<queue>:limiter` with a TTL; every worker's fetch checks it.
+2. Measured: max 10 per 1,000 ms gave exactly 10 starts per second with 15 slots (100 jobs in 9,031 ms).
+3. On a 429, `worker.rateLimit(ms)` plus `Worker.RateLimitError()` returns the job to wait without using an attempt.
+4. Global concurrency caps active jobs on the whole queue: 2 out of 15 slots here.
+5. The open-source limiter is per queue: per-shop limits need one queue per shop or your own counter.
+
+## Check questions
+
+1. Three worker processes each have `limiter: { max: 10, duration: 1000 }`. Why is the total 10 per second and not 30?
+2. Right after five jobs completed, `GET bull:rate:limiter` was already 10. Why so early?
+3. What did the 429 case show about `attemptsMade`, and why does it matter for a job with `attempts: 3`?
+4. Worker concurrency 5 vs global concurrency 2: what does each limit, and where is each stored?
+5. Only one of 40 shops gets 429 responses. What does `worker.rateLimit(…)` do to the other 39, and what would you do instead?
+6. A PDF-rendering service can handle 2 requests at a time but any number per second. Which BullMQ setting fits, and why not a rate limit?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-4-delays-priorities-schedules/concept-4-rate-limits-and-concurrency/answers">Worked answers to Q1–Q6</DeepDive>

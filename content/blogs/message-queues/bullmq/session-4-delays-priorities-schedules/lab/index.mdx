@@ -1,0 +1,265 @@
+---
+title: "Lab and session quiz: Delays, priorities, schedules and rate limits"
+description: "Run four Node.js scripts against the course Redis: read a delayed job's score and measure how late delayed jobs start, watch priority-0 jobs overtake prioritized ones, leave a job scheduler without workers for 31 seconds, and push 100 jobs through a 10-per-second limiter with three workers, a 429 back-off and a global concurrency cap."
+type: "how-to"
+tags: ["bullmq", "redis", "delayed-jobs", "priorities", "job-scheduler", "rate-limit", "lab"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/jobs/delayed"
+  - "https://docs.bullmq.io/guide/jobs/prioritized"
+  - "https://docs.bullmq.io/guide/job-schedulers"
+  - "https://docs.bullmq.io/guide/rate-limiting"
+---
+
+<Tldr>
+This lab uses the course Redis container `mq-redis` on `localhost:6379` and the Node.js project from the [BullMQ Session 1 lab](/blogs/message-queues/bullmq/session-1-jobs-in-redis/lab) (BullMQ 6.7.10, ioredis 5.8.2). Each exercise is one script: save it in the project folder and run it with `node <file>.mjs`. Every script starts with `obliterate`, so it can be re-run. The numbers below come from the same scripts on one laptop; counts and orders should match exactly, times will differ.
+</Tldr>
+
+## Setup
+
+Start the course Redis if it is not running (the full setup script and `package.json` are on the [Session 1 lab page](/blogs/message-queues/bullmq/session-1-jobs-in-redis/lab)):
+
+```bash
+docker start mq-redis
+docker exec mq-redis redis-cli ping                                   # PONG
+docker exec mq-redis redis-cli config get maxmemory-policy            # noeviction
+```
+
+Keep a second terminal open on `docker exec -it mq-redis redis-cli` to look at keys while the scripts run.
+
+## Exercise 1: delayed jobs (Concept 1)
+
+**Predict:** what is the score of a job added with `delay: 5000`, divided by 4096? With an idle worker, how late do delayed jobs start: under 5 ms, about 50 ms, or about 500 ms?
+
+```js
+// Exercise 1: delayed jobs. Keys and scores, then lateness with an idle worker.
+import { Queue, Worker } from 'bullmq';
+import IORedis from 'ioredis';
+const connection = { host: 'localhost', port: Number(process.env.REDIS_PORT || 6379) };
+const redis = new IORedis(connection);
+const queue = new Queue('delays', { connection });
+await queue.obliterate({ force: true });
+
+// 1. Where a delayed job lives.
+const job = await queue.add('label', { order: 'SP-1003' }, { delay: 5000 });
+const score = Number(await redis.zscore('bull:delays:delayed', job.id));
+console.log('score', score, '-> due ms', Math.floor(score / 4096), '= timestamp + delay', job.timestamp + 5000);
+console.log('marker', await redis.zrange('bull:delays:marker', 0, -1, 'WITHSCORES'));
+console.log('wait length', await redis.llen('bull:delays:wait'));
+await queue.obliterate({ force: true });
+
+// 2. Lateness: started - (timestamp + delay), 20 jobs due 2.0 s to 4.1 s from now.
+const late = [];
+const worker = new Worker('delays', async j => { late.push(Date.now() - (j.timestamp + j.opts.delay)); }, { connection });
+await worker.waitUntilReady();
+for (let i = 0; i < 20; i++) await queue.add('x', {}, { delay: 2000 + i * 113 });
+await new Promise(r => setTimeout(r, 6000));
+late.sort((a, b) => a - b);
+console.log(`lateness ms: min ${late[0]}  median ${late[10]}  max ${late[19]}`);
+await worker.close(); await queue.close(); redis.disconnect();
+```
+
+**Lab output:**
+
+```text
+score 7356069896261632 -> due ms 1795915502017 = timestamp + delay 1795915502017
+marker [ '1', '1795915502017' ]
+wait length 0
+lateness ms: min 4  median 48  max 162
+```
+
+Earlier runs of the same measurement gave a median of 51–56 ms and a maximum of 98–101 ms; the 162 ms run happened while other containers were busy. Now make Redis check its timers 100 times a second and run it again:
+
+```bash
+docker exec mq-redis redis-cli config set hz 100
+node delays.mjs          # lab: median 6-10 ms, max 11-19 ms
+docker exec mq-redis redis-cli config set hz 10
+```
+
+**Compare:** the score divided by 4096 is the due time in ms. The lateness is not BullMQ's: it is the interval at which Redis expires blocked `BZPOPMIN` calls (1000 / hz ms).
+
+## Exercise 2: priorities (Concept 2)
+
+**Predict:** in which order does one worker process A(0), B(10), C(1), D(5), E(0), F(1)? Where does an urgent priority-1 job finish behind 1,000 jobs without a priority?
+
+```js
+// Exercise 2: priorities. Where each job goes, processing order, and the urgent job behind 1,000 others.
+import { Queue, Worker } from 'bullmq';
+import IORedis from 'ioredis';
+const connection = { host: 'localhost', port: Number(process.env.REDIS_PORT || 6379) };
+const redis = new IORedis(connection);
+const queue = new Queue('prio', { connection });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+await queue.obliterate({ force: true });
+for (const [name, priority] of [['A', 0], ['B', 10], ['C', 1], ['D', 5], ['E', 0], ['F', 1]])
+  await queue.add(name, {}, priority ? { priority } : {});
+console.log('wait', await redis.lrange('bull:prio:wait', 0, -1));
+console.log('prioritized', await redis.zrange('bull:prio:prioritized', 0, -1, 'WITHSCORES'));
+const order = [];
+let worker = new Worker('prio', async j => { order.push(j.name); }, { connection });
+await sleep(1500); await worker.close();
+console.log('order', order.join(' '));
+
+// Urgent (priority 1) after 1,000 jobs: first with normal = no priority, then with normal = priority 10.
+for (const normalPriority of [0, 10]) {
+  await queue.obliterate({ force: true });
+  await queue.addBulk(Array.from({ length: 1000 }, (_, i) => ({ name: 'normal', data: { i }, opts: normalPriority ? { priority: normalPriority } : {} })));
+  await queue.add('urgent', {}, { priority: 1 });
+  let n = 0, position = 0;
+  worker = new Worker('prio', async j => { n++; if (j.name === 'urgent') position = n; }, { connection });
+  while (n < 1001) await sleep(50);
+  await worker.close();
+  console.log(`normal priority ${normalPriority}: urgent processed as number ${position} of 1001`);
+}
+await queue.obliterate({ force: true }); await queue.close(); redis.disconnect();
+```
+
+**Lab output:**
+
+```text
+wait [ '5', '1' ]
+prioritized [ '3', '4294967298', '6', '4294967300', '4', '21474836483', '2', '42949672961' ]
+order A E C F D B
+normal priority 0: urgent processed as number 1001 of 1001
+normal priority 10: urgent processed as number 1 of 1001
+```
+
+**Compare:** jobs without a priority sit in the wait list, which the fetch script always serves first.
+
+## Exercise 3: a job scheduler (Concept 3)
+
+**Predict:** an every-5-s scheduler runs with no worker for 31 s. How many jobs are waiting when a worker starts, and when do the next runs start?
+
+```js
+// Exercise 3: a job scheduler. Keys, missed runs while no worker runs, then runs on the grid.
+import { Queue, Worker } from 'bullmq';
+import IORedis from 'ioredis';
+const connection = { host: 'localhost', port: Number(process.env.REDIS_PORT || 6379) };
+const redis = new IORedis(connection);
+const queue = new Queue('sched', { connection });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+await queue.obliterate({ force: true });
+for (let i = 0; i < 2; i++)   // twice, like two deploys
+  await queue.upsertJobScheduler('stock-sync', { every: 5000 }, { name: 'sync-stock', data: { shop: 'tiktok-123' } });
+console.log('schedulers', await queue.getJobSchedulersCount());
+console.log('repeat', await redis.zrange('bull:sched:repeat', 0, -1, 'WITHSCORES'));
+console.log('hash', await redis.hgetall('bull:sched:repeat:stock-sync'));
+await sleep(31000);   // no worker: how many jobs now?
+console.log('after 31 s: wait', await redis.lrange('bull:sched:wait', 0, -1), 'delayed', await redis.zrange('bull:sched:delayed', 0, -1));
+const t0 = Date.now(); const starts = [];
+const worker = new Worker('sched', async j => { starts.push(`${j.id} at +${Date.now() - t0} ms`); }, { connection });
+await sleep(16000);
+console.log(starts.join('\n'));
+await worker.close(); await queue.obliterate({ force: true }); await queue.close(); redis.disconnect();
+```
+
+**Lab output** (it takes about 50 s):
+
+```text
+schedulers 1
+repeat [ 'stock-sync', '1795915530525' ]
+hash {
+  name: 'sync-stock',
+  every: '5000',
+  offset: '525',
+  data: '{"shop":"tiktok-123"}',
+  ic: '1'
+}
+after 31 s: wait [ 'repeat:stock-sync:1795915530525' ] delayed []
+repeat:stock-sync:1795915530525 at +15 ms
+repeat:stock-sync:1795915565525 at +3923 ms
+repeat:stock-sync:1795915570525 at +8900 ms
+repeat:stock-sync:1795915575525 at +13924 ms
+```
+
+**Compare:** one scheduler after two upserts, one pending job after 31 s, then runs on the 5 s grid. While the script sleeps, run `ZRANGE bull:sched:delayed 0 -1` in redis-cli: during the first 31 s it is empty, because the next iteration only appears when a worker fetches the current one.
+
+## Exercise 4: rate limits and global concurrency (Concept 4)
+
+**Predict:** how long do 100 jobs take with `limiter: { max: 10, duration: 1000 }` on 3 workers with concurrency 5? Does the job that hits a 429 use one of its 3 attempts?
+
+```js
+// Exercise 4: limiter across 3 workers, a 429 handled with rateLimit, and global concurrency.
+import { Queue, Worker } from 'bullmq';
+import IORedis from 'ioredis';
+const connection = { host: 'localhost', port: Number(process.env.REDIS_PORT || 6379) };
+const redis = new IORedis(connection);
+const queue = new Queue('rate', { connection });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const until = async cond => { while (!cond()) await sleep(20); };
+
+// 1. max 10 per second, 3 workers x concurrency 5.
+await queue.obliterate({ force: true });
+await queue.addBulk(Array.from({ length: 100 }, (_, i) => ({ name: 'push-stock', data: { i } })));
+const t0 = Date.now(); const perSecond = {}; let done = 0;
+const workers = [1, 2, 3].map(() => new Worker('rate', async () => {
+  const s = Math.floor((Date.now() - t0) / 1000); perSecond[s] = (perSecond[s] || 0) + 1; done++;
+}, { connection, concurrency: 5, limiter: { max: 10, duration: 1000 } }));
+await until(() => done >= 100);
+console.log(`100 jobs in ${Date.now() - t0} ms, per second:`, perSecond);
+await Promise.all(workers.map(w => w.close()));
+
+// 2. The API answers 429 once.
+await queue.obliterate({ force: true });
+await queue.add('push-stock', { sku: 'SKU-1' }, { attempts: 3 });
+let calls = 0; const t1 = Date.now();
+const w = new Worker('rate', async job => {
+  calls++;
+  console.log(`call ${calls} at +${Date.now() - t1} ms attemptsMade=${job.attemptsMade} attemptsStarted=${job.attemptsStarted}`);
+  if (calls === 1) { await w.rateLimit(2000); throw Worker.RateLimitError(); }   // 429, Retry-After: 2
+}, { connection });
+w.on('completed', job => console.log(`completed at +${Date.now() - t1} ms attemptsMade=${job.attemptsMade}`));
+await sleep(500);
+console.log('during the limit: wait', await redis.lrange('bull:rate:wait', 0, -1), 'limiter PTTL', await redis.pttl('bull:rate:limiter'));
+await sleep(3000); await w.close();
+
+// 3. Global concurrency 2 across 15 slots.
+await queue.obliterate({ force: true });
+await queue.setGlobalConcurrency(2);
+await queue.addBulk(Array.from({ length: 30 }, (_, i) => ({ name: 'render-pdf', data: { i } })));
+let active = 0, maxActive = 0, finished = 0; const t2 = Date.now();
+const ws = [1, 2, 3].map(() => new Worker('rate', async () => {
+  active++; maxActive = Math.max(maxActive, active); await sleep(100); active--; finished++;
+}, { connection, concurrency: 5 }));
+await until(() => finished >= 30);
+console.log(`global concurrency 2: max active ${maxActive}, 30 jobs in ${Date.now() - t2} ms`);
+await Promise.all(ws.map(x => x.close()));
+await queue.obliterate({ force: true }); await queue.close(); redis.disconnect();
+```
+
+**Lab output:**
+
+```text
+100 jobs in 9081 ms, per second: { '0': 10, '1': 10, '2': 10, '3': 10, '4': 10, '5': 10, '6': 10, '7': 10, '8': 10, '9': 10 }
+call 1 at +6 ms attemptsMade=0 attemptsStarted=1
+during the limit: wait [ '1' ] limiter PTTL 1504
+call 2 at +2012 ms attemptsMade=0 attemptsStarted=2
+completed at +2013 ms attemptsMade=1
+global concurrency 2: max active 2, 30 jobs in 1573 ms
+```
+
+While part 1 runs, `GET bull:rate:limiter` and `PTTL bull:rate:limiter` in redis-cli show the counter at 10 and its remaining window.
+
+**Compare:** the limit is one Redis key, so three processes share it. The 429 cost a 2 s pause and no attempt.
+
+## Reset
+
+```bash
+docker exec mq-redis redis-cli --scan --pattern 'bull:*' | wc -l    # what the scripts left (0 after a clean run)
+docker exec mq-redis redis-cli config set hz 10
+```
+
+Each script obliterates its own queue at the end; `FLUSHALL` is not needed.
+
+## Session quiz
+
+1. A delayed job's score is 7356069896261632. When is it due, and what decides how late an idle worker starts it?
+2. Why can a delayed job start late but never early, and what happens to delayed jobs that come due while no worker runs?
+3. Why did C (priority 1) run after E (priority 0) in Exercise 2?
+4. What exactly must change on a queue for a priority-1 job to overtake 1,000 waiting jobs?
+5. Why did the job scheduler not catch up on the six runs it missed in Exercise 3, and which kind of job does that suit?
+6. Three workers each set `limiter: { max: 10, duration: 1000 }`. Why is the throughput 10 jobs per second, not 30?
+7. Why should a 429 response be handled with `rateLimit` + `RateLimitError` instead of a normal error with retries?
+8. Global concurrency 2 vs worker concurrency 5: which limit did Exercise 4 hit, and where does each live?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-4-delays-priorities-schedules/lab/answers">Answers to the session quiz</DeepDive>

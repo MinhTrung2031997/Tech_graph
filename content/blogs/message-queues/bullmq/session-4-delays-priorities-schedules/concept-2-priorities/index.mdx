@@ -1,0 +1,198 @@
+---
+title: "Concept 2: Priorities, and why priority 0 always wins"
+description: "BullMQ keeps jobs without a priority in the wait list and prioritized jobs in a separate sorted set scored priority × 2^32 + a counter. A worker drains the wait list first, so measured on Redis 8.8.4 an 'urgent' priority-1 job added behind 1,000 jobs without a priority ran last (1,001st), and first when the 1,000 others had priority 10. Adding 20,000 prioritized jobs took 308 ms against 288 ms for plain ones; processing speed was the same (569 vs 568 ms)."
+type: "concept"
+tags: ["bullmq", "redis", "priorities", "sorted-set", "fifo"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/jobs/prioritized"
+  - "https://docs.bullmq.io/guide/jobs/lifo"
+---
+
+<Tldr>
+A job's `priority` decides which **structure** it goes into. Priority 0 (the default) goes into the list `bull:<queue>:wait`; priority 1 to 2,097,151 goes into the sorted set `bull:<queue>:prioritized` with the score **priority × 2^32 + counter**, where the counter `bull:<queue>:pc` keeps FIFO order within one priority. 1 is the highest priority. The fetch script tries the wait list **first** and only looks at `prioritized` when the list is empty. So jobs without a priority beat every prioritized job: measured, an "urgent" priority-1 job added after 1,000 normal jobs ran **1,001st**. Give the normal jobs priority 10 and the same urgent job ran **1st**. Prioritized jobs cost little: adding 20,000 took **308 ms** against **288 ms** without priority, and both processed in about **569 ms**.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `bull:labels:wait` | List of jobs with priority 0. `LPUSH` on add, `RPOPLPUSH` on fetch: FIFO (`lifo: true` uses `RPUSH`: last in, first out) |
+| `bull:labels:prioritized` | Sorted set of jobs with priority ≥ 1. Score = priority × 4294967296 + counter |
+| `bull:labels:pc` | Priority counter, `INCR`ed for each prioritized add; deleted when the set becomes empty |
+| Priority range | 0 (none) or 1 (highest) to 2,097,151 (lowest); 2,097,152 is rejected: `Priority should be between 0 and 2097151` |
+| `ZPOPMIN` | Takes the lowest score: the highest priority, oldest first |
+| **✓ / ✗** | The wait list has a job / the wait list is empty, so the script tries `prioritized` |
+
+Six jobs added in the order A, B, C, D, E, F with priorities 0, 10, 1, 5, 0, 1, while no worker ran:
+
+```text
+LRANGE bull:prio:wait 0 -1               ->  5 1            (E, A: A is taken first, from the right)
+ZRANGE bull:prio:prioritized 0 -1 WITHSCORES
+3   4294967298      # C: 1 × 2^32 + 2
+6   4294967300      # F: 1 × 2^32 + 4
+4   21474836483     # D: 5 × 2^32 + 3
+2   42949672961     # B: 10 × 2^32 + 1
+GET bull:prio:pc    ->  4
+```
+
+A worker with concurrency 1 then processed them as **A E C F D B**.
+
+## The path of a fetch
+
+<Flow
+  title="BullMQ: which job does the worker take next?"
+  height={500}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'add(…, { priority })', x: 20, y: 20, w: 180 },
+    { id: 'pc', label: 'labels:pc', sub: 'counter', x: 20, y: 160, w: 180 },
+    { id: 'wait', label: 'labels:wait', sub: 'list, priority 0', x: 290, y: 20, w: 210 },
+    { id: 'prio', label: 'labels:prioritized', sub: 'zset, p × 2^32 + n', x: 290, y: 160, w: 210 },
+    { id: 'worker', label: 'Worker', sub: 'concurrency 1', x: 600, y: 20, w: 180 },
+    { id: 'script', label: 'moveToActive', sub: 'Lua fetch script', x: 600, y: 160, w: 180 },
+    { id: 'haswait', label: '✓ Wait has a job', sub: 'RPOPLPUSH wait', x: 400, y: 300, w: 180 },
+    { id: 'nowait', label: '✗ Wait is empty', sub: 'ZPOPMIN prioritized', x: 610, y: 300, w: 180 },
+    { id: 'active', label: 'labels:active', sub: 'job + lock', x: 500, y: 430, w: 190 },
+  ]}
+  edges={[
+    { id: 'p-w', from: 'producer', to: 'wait', label: 'LPUSH' },
+    { id: 'p-pc', from: 'producer', to: 'pc', label: 'INCR' },
+    { id: 'pc-pr', from: 'pc', to: 'prio', label: 'ZADD' },
+    { id: 'w-s', from: 'worker', to: 'script' },
+    { id: 's-w', from: 'script', to: 'wait', label: '1st' },
+    { id: 's-pr', from: 'script', to: 'prio', label: '2nd' },
+    { id: 's-h', from: 'script', to: 'haswait' },
+    { id: 's-n', from: 'script', to: 'nowait' },
+    { id: 'h-a', from: 'haswait', to: 'active' },
+    { id: 'n-a', from: 'nowait', to: 'active' },
+  ]}
+  cases={[
+    {
+      title: 'Mixed priorities: A B C D E F',
+      path: 'A, E → wait ✓ taken first (FIFO) → wait ✗ empty → prioritized: C (1), F (1), D (5), B (10)',
+      summary: 'Both priority-0 jobs run before any prioritized job; inside prioritized, lower number first, then age.',
+      steps: [
+        {
+          title: 'A and E go to the wait list',
+          note: 'Priority 0 means "no priority": addStandardJob LPUSHes the id to bull:prio:wait. LRANGE shows 5 1 (E, A); the fetch pops from the right, so A comes out first.',
+          code: "await queue.add('A', {});   // priority 0\nawait queue.add('E', {});",
+          active: ['producer', 'wait'],
+          edges: ['p-w'],
+          subs: { wait: 'E, A' },
+        },
+        {
+          title: 'B, C, D, F go to the sorted set',
+          note: 'addPrioritizedJob INCRs bull:prio:pc and ZADDs score priority × 4294967296 + counter: B 42949672961 (10, n=1), C 4294967298 (1, n=2), D 21474836483 (5, n=3), F 4294967300 (1, n=4). pc ends at 4.',
+          code: "await queue.add('B', {}, { priority: 10 });\nawait queue.add('C', {}, { priority: 1 });",
+          active: ['producer', 'pc', 'prio'],
+          edges: ['p-pc', 'pc-pr'],
+          subs: { pc: '4', prio: 'C F D B' },
+        },
+        {
+          title: 'Fetches 1–2: ✓ the wait list has jobs',
+          note: 'moveToActive runs RPOPLPUSH wait active before it looks at prioritized at all. A, then E, although C and F have priority 1.',
+          active: ['worker', 'script', 'wait', 'haswait', 'active'],
+          edges: ['w-s', 's-w', 's-h', 'h-a'],
+          subs: { wait: 'empty', active: 'A, then E' },
+        },
+        {
+          title: 'Fetches 3–6: ✗ wait is empty, ZPOPMIN',
+          note: 'RPOPLPUSH returns nothing, so the script ZPOPMINs the lowest score: C (1, n=2), F (1, n=4), D (5), B (10). When the set is empty the script DELetes bull:prio:pc. Processing order: A E C F D B.',
+          active: ['script', 'prio', 'nowait', 'active'],
+          edges: ['s-pr', 's-n', 'n-a'],
+          subs: { prio: 'empty', active: 'C F D B', pc: 'deleted' },
+        },
+      ],
+    },
+    {
+      title: 'Urgent job behind 1,000 normal jobs',
+      path: '1,000 × priority 0 in wait + urgent priority 1 in prioritized → wait ✓ wins 1,000 times → urgent runs 1,001st',
+      summary: 'A priority does not overtake jobs that have no priority.',
+      subs: { wait: '1,000 jobs', prio: 'urgent (p 1)' },
+      steps: [
+        {
+          title: 'The urgent job is added last',
+          note: 'addBulk of 1,000 normal jobs (priority 0) to the wait list, then one job with priority 1 to the sorted set.',
+          code: "await queue.addBulk(normalJobs);                    // 1,000, no priority\nawait queue.add('urgent', {}, { priority: 1 });",
+          active: ['producer', 'wait', 'pc', 'prio'],
+          edges: ['p-w', 'p-pc', 'pc-pr'],
+        },
+        {
+          title: '✓ The wait list is never empty',
+          note: 'Each fetch finds a job in the wait list first. Measured with concurrency 1: the urgent job was processed as job number 1,001 of 1,001.',
+          active: ['worker', 'script', 'wait', 'haswait', 'active'],
+          edges: ['w-s', 's-w', 's-h', 'h-a'],
+          subs: { active: 'urgent = 1,001st' },
+        },
+      ],
+    },
+    {
+      title: 'Everything prioritized',
+      path: '1,000 × priority 10 + urgent priority 1, all in prioritized → wait ✗ empty → ZPOPMIN: urgent first',
+      summary: 'Give normal work a priority too, and the urgent job overtakes it.',
+      subs: { wait: 'empty', prio: '1,000 × p10 + urgent' },
+      steps: [
+        {
+          title: 'Normal jobs get priority 10',
+          note: 'Same 1,000 jobs, added with priority: 10. They all land in the sorted set, with scores 10 × 2^32 + 1 … 10 × 2^32 + 1000; the urgent job gets 1 × 2^32 + 1001.',
+          active: ['producer', 'pc', 'prio'],
+          edges: ['p-pc', 'pc-pr'],
+        },
+        {
+          title: '✗ Wait is empty: the lowest score wins',
+          note: 'The urgent job has the lowest score and was processed 1st of 1,001. Cost of the sorted set: adding 20,000 jobs took a median 308 ms against 288 ms for plain jobs (3 runs each); processing 20,000 took 569 ms against 568 ms.',
+          active: ['worker', 'script', 'prio', 'nowait', 'active'],
+          edges: ['w-s', 's-pr', 's-n', 'n-a'],
+          subs: { active: 'urgent = 1st' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+| Property | Consequence |
+|---|---|
+| Priority 0 lives in a different structure | Jobs without a priority always go before prioritized ones; mixing them inverts your intent |
+| Lower number = higher priority | `priority: 1` is the most urgent; `priority: 10` waits for 1–9 |
+| Counter in the score | FIFO within the same priority |
+| Sorted-set add is O(log n) | 7% slower adds measured (308 vs 288 ms per 20,000); processing speed unchanged |
+| A priority is not preemption | A long job of priority 10 already running keeps its slot; priority only decides the next fetch |
+| `changePriority(…)`, `getCountsPerPriority()` | Re-score a waiting job, or see the backlog per priority |
+
+<Pitfall>
+"Make support-ticket refunds priority 1" on a queue where order labels are added without a priority does nothing: the refunds wait until the wait list is empty, which on 11.11 means hours. Either give **every** job on the queue a priority (normal = 10, urgent = 1), or use a separate queue with its own workers for urgent work: separate queues also stop a backlog of normal jobs from consuming the urgent jobs' worker slots.
+</Pitfall>
+
+## Real-world scenario: VIP shops on a shared label queue
+
+An enabler prints shipping labels for 40 brands from one queue. Two brands pay for a 30-minute SLA. Labels are added with `priority: 5` for normal brands and `priority: 1` for the SLA brands; nothing is added with priority 0 (a code review rule, because one forgotten default breaks the ordering for everyone). During the 11.11 peak, 60,000 labels were waiting and the SLA brands' labels still started within seconds of being added, while normal labels waited their turn. The team watches `getCountsPerPriority([1, 5])` to see whether the SLA backlog ever grows, which would mean the workers, not the priorities, are the problem.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Promoted delayed jobs with a priority go to `prioritized`, not `wait` |
+| Concept 4 | Rate limits and global concurrency apply before priority decides anything |
+| [RabbitMQ Session 5 lab](/blogs/message-queues/rabbitmq/session-5-failures-and-scheduling/lab) | RabbitMQ priority queues: a fixed number of levels per queue |
+| [BullMQ Session 1 lab](/blogs/message-queues/bullmq/session-1-jobs-in-redis/lab) | The wait list and job hash seen from `redis-cli` |
+
+## Key takeaways
+
+1. Priority 0 jobs go into the `wait` list; priority 1–2,097,151 jobs into the `prioritized` sorted set.
+2. The fetch script empties the wait list first, so priority-0 jobs beat all prioritized jobs: the urgent job ran 1,001st of 1,001.
+3. Score = priority × 2^32 + counter: lower number first, FIFO within one priority.
+4. Prioritized adds cost 7% more here (308 vs 288 ms per 20,000); processing costs the same.
+5. Prioritize everything on a queue, or put urgent work on its own queue.
+
+## Check questions
+
+1. Six jobs were added as A(0), B(10), C(1), D(5), E(0), F(1). Why was the processing order A E C F D B?
+2. Decode the score 21474836483. Which priority and which counter value does it hold?
+3. An urgent job with priority 1 waited behind 1,000 jobs. What exactly did the 1,000 jobs have, and what change fixed it?
+4. Why does BullMQ need the `pc` counter at all, and why can it delete it when the sorted set is empty?
+5. A priority-1 job arrives while all 20 worker slots are busy with 10-minute jobs of priority 10. When does it start?
+6. Would you give urgent refunds priority 1 on the shared queue or a separate queue? Name one argument for each.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-4-delays-priorities-schedules/concept-2-priorities/answers">Worked answers to Q1–Q6</DeepDive>
