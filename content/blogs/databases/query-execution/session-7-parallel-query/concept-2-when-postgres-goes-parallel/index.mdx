@@ -1,0 +1,228 @@
+---
+title: "Concept 2: When PostgreSQL chooses a parallel plan"
+description: "PostgreSQL considers a parallel plan only if the table is big enough (8 MB by default; 79 MB orders got 3 workers, 6.8 MB customers none), every function in the query is PARALLEL SAFE, and the statement only reads; then the parallel plan must also be cheaper. A default plpgsql function made the query serial: 213.5 ms against 76.5 ms once marked PARALLEL SAFE. INSERT … SELECT ran serial (81 ms) while CREATE TABLE AS ran parallel (31.5 ms). For a query returning 990k rows the planner chose serial, though forced parallel was faster on this machine (82 vs 107 ms)."
+type: "concept"
+tags: ["query-execution", "parallel-query", "postgresql", "planner", "functions"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/when-can-parallel-query-be-used.html"
+  - "https://www.postgresql.org/docs/17/parallel-safety.html"
+  - "https://www.postgresql.org/docs/17/runtime-config-query.html#RUNTIME-CONFIG-QUERY-CONSTANTS"
+  - "https://www.postgresql.org/docs/17/sql-createtable.html#RELOPTION-PARALLEL-WORKERS"
+---
+
+<Tldr>
+The planner builds a parallel plan only after four gates: the table is at least `min_parallel_table_scan_size` (8 MB; `orders` at 79 MB got **3 workers**, `customers` at 6.8 MB got **none**), every function in the query is **PARALLEL SAFE** (a plain plpgsql function is UNSAFE by default: **213.5 ms** serial against **76.5 ms** once marked safe), the statement **only reads** (`INSERT … SELECT` stayed serial at **81 ms** while `CREATE TABLE AS` of the same query ran parallel at **31.5 ms**; `FOR UPDATE` and `UPDATE` are serial too), and the parallel plan's cost, including `parallel_setup_cost` 1,000 and `parallel_tuple_cost` 0.1 per row through Gather, is lower. The last gate is an estimate: for a query returning 990k rows the planner chose serial, yet forced parallel was **82 ms** against **107 ms** client time on this machine. For the 6.8 MB table, forcing parallel made it slower (3.6 vs 1.8 ms).
+</Tldr>
+
+## The four gates
+
+| Term | Meaning |
+|---|---|
+| `min_parallel_table_scan_size` | Smallest table (default 8 MB) for which a parallel scan is considered |
+| Worker count rule | 1 worker at 8 MB, +1 each time the table is 3× larger: 3 workers from 72 MB, 4 from 216 MB, capped by `max_parallel_workers_per_gather` |
+| `parallel_workers` | Table storage parameter that overrides the rule (`ALTER TABLE … SET (parallel_workers = N)`) |
+| PARALLEL SAFE / RESTRICTED / UNSAFE | Function marking: may run in workers / only in the leader / forbids any parallel plan |
+| `parallel_setup_cost` | Fixed cost added for starting workers (1,000) |
+| `parallel_tuple_cost` | Cost per row passed from a worker to the leader (0.1, ten times `cpu_tuple_cost`) |
+| **✓ / ✗** | The gate passes / the planner stops here and plans serially |
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: the gates before a parallel plan"
+  height={540}
+  nodes={[
+    { id: 'size', label: 'Table ≥ 8 MB?', sub: 'min_parallel_table_scan_size', x: 20, y: 20, w: 300 },
+    { id: 'fn', label: 'All functions SAFE?', sub: 'proparallel = s', x: 20, y: 130, w: 300 },
+    { id: 'ro', label: 'Read-only statement?', sub: 'no INSERT/UPDATE/FOR UPDATE', x: 20, y: 240, w: 300 },
+    { id: 'cost', label: 'Parallel cost lower?', sub: 'setup 1000 + 0.1 per row', x: 20, y: 350, w: 300 },
+    { id: 'par', label: 'Parallel plan', sub: 'Gather + workers', x: 20, y: 460, w: 300 },
+    { id: 'xsize', label: 'Serial: table too small', sub: 'no parallel path built', x: 480, y: 20, w: 300 },
+    { id: 'xfn', label: 'Serial: unsafe function', sub: 'whole query serial', x: 480, y: 130, w: 300 },
+    { id: 'xro', label: 'Serial: writes or locks', sub: 'INSERT, UPDATE, FOR UPDATE', x: 480, y: 240, w: 300 },
+    { id: 'xcost', label: 'Serial: cheaper estimate', sub: 'too many rows to gather', x: 480, y: 350, w: 300 },
+  ]}
+  edges={[
+    { id: 'size-fn', from: 'size', to: 'fn' },
+    { id: 'fn-ro', from: 'fn', to: 'ro' },
+    { id: 'ro-cost', from: 'ro', to: 'cost' },
+    { id: 'cost-par', from: 'cost', to: 'par' },
+    { id: 'size-x', from: 'size', to: 'xsize', label: '✗' },
+    { id: 'fn-x', from: 'fn', to: 'xfn', label: '✗' },
+    { id: 'ro-x', from: 'ro', to: 'xro', label: '✗' },
+    { id: 'cost-x', from: 'cost', to: 'xcost', label: '✗' },
+  ]}
+  cases={[
+    {
+      title: 'GROUP BY status on orders (79 MB)',
+      path: 'size ✓ 3 workers → functions ✓ → read-only ✓ → cost ✓ 18,395 vs 27,602 → parallel, 35.9 ms',
+      summary: 'Every gate passes; this is the plan from Concept 1.',
+      steps: [
+        {
+          title: 'Size gives the worker count',
+          note: '10,102 blocks ÷ 1,024 blocks (8 MB) = 9.9, which is past 9 (3²): 1 + 2 = 3 workers. count, sum and the = operators are all PARALLEL SAFE, and it is a SELECT.',
+          active: ['size', 'fn', 'ro'],
+          edges: ['size-fn', 'fn-ro'],
+          subs: { size: '✓ 79 MB → 3 workers', fn: '✓ count, sum safe', ro: '✓ SELECT' },
+        },
+        {
+          title: 'Cost comparison',
+          note: 'With 2 workers per gather the parallel plan cost 18,395 against 27,602 serial; with the default of 2 it plans 2 workers, with 3 allowed it plans 3. Medians: 41.3 ms (2), 35.9 ms (3), 98.4 ms serial.',
+          active: ['ro', 'cost', 'par'],
+          edges: ['ro-cost', 'cost-par'],
+          subs: { cost: '✓ 18,395 < 27,602', par: '✓ 35.9 ms with 3' },
+        },
+      ],
+    },
+    {
+      title: 'count(*) on customers (6.8 MB)',
+      path: 'size ✗ 854 blocks under 1,024 → serial, 1.8 ms (forced parallel 3.6 ms)',
+      summary: 'Small tables never get a parallel scan, and that is right.',
+      steps: [
+        {
+          title: 'Below the threshold',
+          note: 'customers has 854 blocks, under the 1,024-block threshold: no parallel path is even built. Plan: Aggregate over Seq Scan. Median 1.8 ms.',
+          active: ['size', 'xsize'],
+          edges: ['size-x'],
+          subs: { size: '✗ 6.8 MB', xsize: '✓ serial 1.8 ms' },
+        },
+        {
+          title: 'Forcing it',
+          note: 'With min_parallel_table_scan_size = 0 the plan stayed serial on cost. Adding parallel_setup_cost = 0 got 2 workers, and the query took 3.6 ms: starting two processes cost more than scanning 100,000 rows.',
+          code: 'SET min_parallel_table_scan_size = 0;\nSET parallel_setup_cost = 0;   -- diagnosis only',
+          active: ['size', 'fn', 'ro', 'cost', 'par'],
+          edges: ['size-fn', 'fn-ro', 'ro-cost', 'cost-par'],
+          subs: { par: '✗ 3.6 ms, slower' },
+        },
+      ],
+    },
+    {
+      title: 'A plpgsql function in WHERE',
+      path: 'size ✓ → functions ✗ net_amount UNSAFE → serial 213.5 ms (SAFE: parallel 76.5 ms)',
+      summary: 'One unsafe function anywhere in the query turns off parallelism for all of it.',
+      steps: [
+        {
+          title: 'Default marking is UNSAFE',
+          note: 'CREATE FUNCTION without a PARALLEL clause gives proparallel = u. The query WHERE net_amount(amount) > 400 was planned serial: 213.5 ms median.',
+          code: "CREATE FUNCTION net_amount(a numeric) RETURNS numeric\n  LANGUAGE plpgsql AS $$ BEGIN RETURN a * 0.9; END $$;",
+          active: ['size', 'fn', 'xfn'],
+          edges: ['size-fn', 'fn-x'],
+          subs: { size: '✓ 79 MB', fn: '✗ net_amount: u', xfn: '213.5 ms' },
+        },
+        {
+          title: 'Marked PARALLEL SAFE',
+          note: 'The same body with PARALLEL SAFE: 2 workers, 76.5 ms. The plain expression amount * 0.9 > 400 (no function call) took 31.5 ms: the plpgsql call itself costs more than the parallelism saves.',
+          active: ['fn', 'ro', 'cost', 'par'],
+          edges: ['fn-ro', 'ro-cost', 'cost-par'],
+          subs: { fn: '✓ PARALLEL SAFE', par: '✓ 76.5 ms' },
+        },
+      ],
+    },
+    {
+      title: 'INSERT … SELECT vs CREATE TABLE AS',
+      path: 'INSERT: read-only ✗ → serial 81 ms; CREATE TABLE AS: all ✓ → parallel 31.5 ms',
+      summary: 'PostgreSQL 17 runs the SELECT part of CREATE TABLE AS in parallel, but not of INSERT … SELECT.',
+      steps: [
+        {
+          title: 'INSERT … SELECT',
+          note: 'INSERT INTO seller_report SELECT status, count(*), sum(amount) FROM orders WHERE created_at >= 2025-03-01 GROUP BY status: plan Insert → HashAggregate → Seq Scan, no Gather. Median 81 ms (6 runs, each rolled back). UPDATE and SELECT … FOR UPDATE (LockRows) were serial too.',
+          active: ['size', 'fn', 'ro', 'xro'],
+          edges: ['size-fn', 'fn-ro', 'ro-x'],
+          subs: { ro: '✗ INSERT', xro: '81 ms' },
+        },
+        {
+          title: 'CREATE TABLE AS',
+          note: 'The same SELECT as CREATE TABLE ctas_report AS …: Gather Merge with 2 workers, 31.5 ms median. If you need the speed, build the result with CREATE TABLE AS (or a parallel SELECT into the application) and swap tables.',
+          active: ['ro', 'cost', 'par'],
+          edges: ['ro-cost', 'cost-par'],
+          subs: { ro: '✓ CREATE TABLE AS', par: '✓ 31.5 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Returning 990k rows',
+      path: 'size ✓ → functions ✓ → read-only ✓ → cost ✗ 98,968 rows × 0.1 through Gather → serial 107 ms (forced parallel 82 ms)',
+      summary: 'Every row a worker returns costs 0.1; the estimate can be more pessimistic than the machine.',
+      steps: [
+        {
+          title: 'The tuple cost decides',
+          note: 'SELECT id, amount FROM orders WHERE amount > 5 returns 989,842 rows. 989,681 estimated × parallel_tuple_cost 0.1 = 98,968, which alone is more than the whole serial plan (22,602): serial chosen. Client time, rows fetched and discarded: 107 ms median.',
+          active: ['size', 'fn', 'ro', 'cost', 'xcost'],
+          edges: ['size-fn', 'fn-ro', 'ro-cost', 'cost-x'],
+          subs: { cost: '✗ estimate too high', xcost: '107 ms client' },
+        },
+        {
+          title: 'Forced parallel',
+          note: 'With parallel_tuple_cost = 0 and parallel_setup_cost = 0: 2 workers, 82 ms client time. The cost model is conservative here. A selective version (amount > 495, 9,669 rows) is planned parallel by default: 16.4 ms against 38.4 ms serial.',
+          active: ['cost', 'par'],
+          edges: ['cost-par'],
+          subs: { par: '✓ 82 ms when forced' },
+        },
+      ],
+    },
+  ]}
+/>
+
+### What each statement type got
+
+| Statement | Plan | Median |
+|---|---|---|
+| `SELECT … GROUP BY status` | parallel, 2 workers | 41.3 ms |
+| `INSERT INTO … SELECT … GROUP BY status` (WHERE created_at ≥ 2025-03-01) | serial | 81 ms |
+| `CREATE TABLE … AS SELECT …` (same SELECT) | parallel, 2 workers | 31.5 ms |
+| `SELECT … FOR UPDATE` | serial (`LockRows`) | — |
+| `UPDATE orders … WHERE amount > 499.9` | serial | — |
+| `SELECT … WHERE random() < 2` | serial (`random()` is PARALLEL RESTRICTED and sits in the scan) | — |
+| `SELECT count(*) … WHERE amount > 400` inside `SERIALIZABLE` | parallel, 2 launched | 17.1 ms (single run) |
+
+### Function markings checked in `pg_proc`
+
+| Function | `proparallel` | Meaning |
+|---|---|---|
+| `now()`, `pg_sleep()` | s | safe |
+| `random()`, `setseed()`, `pg_advisory_lock()` | r | restricted: only in the leader |
+| `nextval()`, `txid_current()` | u | unsafe: no parallel plan at all |
+| your own `CREATE FUNCTION` without `PARALLEL` | u | unsafe until you say otherwise |
+
+<Pitfall>
+Marking a function `PARALLEL SAFE` is a promise, not a check. PostgreSQL does not verify it. A function that writes to a table, uses a sequence, changes a setting or depends on session state can fail with an error or give wrong results in a worker. In the lab, a function returning `nextval()` falsely marked safe got a parallel plan and failed with `ERROR: cannot execute nextval() during a parallel operation`. Mark only functions that read their arguments and return a value (or read tables without changing anything). Wrong markings are discussed in the documentation's "Parallel Labeling for Functions and Aggregates".
+</Pitfall>
+
+## Real-world scenario: the currency function
+
+A data team converts every order amount to USD with `to_usd(amount, currency)`, a plpgsql function that looks up a rate table. Their GMV dashboard over tens of millions of rows never runs in parallel (an illustrative case). The function was created without a `PARALLEL` clause, so it is UNSAFE, and one call in the SELECT list makes the whole query serial.
+
+| Fix | Effect |
+|---|---|
+| `ALTER FUNCTION to_usd(numeric, text) PARALLEL SAFE` | It only reads the rate table: safe. The query gets workers (in the lab, 213.5 → 76.5 ms for a similar function) |
+| Replace the function with a join to the rate table | No per-row function call at all (in the lab, plain expression: 31.5 ms) |
+| Mark it `STABLE` too | Lets the planner treat it correctly across rows in one query; unrelated to parallel safety |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Concept 1](/blogs/databases/query-execution/session-7-parallel-query/concept-1-gather-and-workers) | The plan these gates lead to |
+| [Concept 3](/blogs/databases/query-execution/session-7-parallel-query/concept-3-parallel-joins-and-sorts) | Joins add a gate per input: each side must be scannable in parallel or be built once and shared |
+| [Session 1, cost units](/blogs/databases/query-execution/session-1-how-a-query-runs/concept-3-cost-units) | Where 22,602 and 27,602 come from |
+| [Session 7 lab](/blogs/databases/query-execution/session-7-parallel-query/lab) | Run every gate yourself, including the `nextval()` error |
+
+## Key takeaways
+
+1. A table under 8 MB never gets a parallel scan; above that, 1 + one worker per 3× growth (79 MB → 3 workers).
+2. One PARALLEL UNSAFE function anywhere makes the whole query serial; `CREATE FUNCTION` defaults to UNSAFE.
+3. Only read-only statements run in parallel, with `CREATE TABLE AS` (and a few DDL commands) as the exceptions: INSERT … SELECT 81 ms serial vs CTAS 31.5 ms parallel.
+4. `parallel_tuple_cost` 0.1 per row makes the planner avoid parallel plans that return many rows; on this machine that was too cautious (82 vs 107 ms).
+5. Forcing parallel on a small table made it slower (3.6 vs 1.8 ms): the gates exist for a reason.
+
+## Check questions
+
+1. How many workers does the default rule give a 79 MB table, a 6.8 MB table and a 250 MB table?
+2. Why does a single plpgsql function in the WHERE clause make the whole query serial?
+3. Which is faster for building a summary table in PostgreSQL 17, `INSERT INTO t SELECT …` or `CREATE TABLE t AS SELECT …`, and why?
+4. The planner chose a serial plan for a query returning 990k rows, but forced parallel was faster. Which cost parameter caused the choice, and would you change it globally?
+5. What can go wrong if you mark a function `PARALLEL SAFE` that calls `nextval()`?
+6. Why was forced parallel slower on `customers`?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-7-parallel-query/concept-2-when-postgres-goes-parallel/answers">Worked answers to Q1–Q6</DeepDive>

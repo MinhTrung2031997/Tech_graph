@@ -1,0 +1,224 @@
+---
+title: "Concept 1: Gather, workers and partial aggregates"
+description: "A parallel plan in PostgreSQL is a normal plan with a Gather node on top of a part that several processes run at once. On 1M orders, GROUP BY status took 98.4 ms serial, 53.1 ms with 1 worker, 41.3 ms with 2, 35.9 ms with 3 and 27.3 ms with 6: the curve flattens fast. Each worker aggregates its own share (Partial HashAggregate), the leader combines them (Finalize). Workers Launched can be lower than Workers Planned when the server-wide pool is busy: with 1 of 3 launched the query took 54.1 ms."
+type: "concept"
+tags: ["query-execution", "parallel-query", "postgresql", "gather", "explain"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/how-parallel-query-works.html"
+  - "https://www.postgresql.org/docs/17/parallel-plans.html"
+  - "https://www.postgresql.org/docs/17/runtime-config-resource.html#RUNTIME-CONFIG-RESOURCE-ASYNC-BEHAVIOR"
+---
+
+<Tldr>
+PostgreSQL runs part of a plan in several processes at once: the **leader** (your backend) starts **workers**, each worker scans a share of the table (`Parallel Seq Scan` hands out blocks one chunk at a time), aggregates its share (`Partial HashAggregate`), and sends the partial results to a **Gather** or **Gather Merge** node in the leader, which combines them (`Finalize`). On the 1M-row `orders` table, `GROUP BY status` took **98.4 ms** serial, **53.1 ms** with 1 worker, **41.3 ms** with 2, **35.9 ms** with 3 and **27.3 ms** with 6 (medians, interleaved runs on a shared 8-core server). The leader also scans unless `parallel_leader_participation = off` (2 workers then took 56.5 ms instead of 41.3 ms). **Workers Launched** can be lower than **Workers Planned**: the workers come from a server-wide pool (`max_parallel_workers` = 8); with 3 planned and 1 launched the query took 54.1 ms, and with 8 requested only 7 were free.
+</Tldr>
+
+## The pieces of a parallel plan
+
+| Term | Meaning |
+|---|---|
+| Leader | Your backend process. It plans the query, starts workers, runs the part above Gather, and (by default) also does a share of the scan |
+| Worker | A background process started for this query only. It runs the part of the plan below Gather on its share of the data |
+| Gather | Collects rows from the workers and the leader in whatever order they arrive |
+| Gather Merge | Same, but each process sends sorted rows and Gather Merge merges them, keeping the order |
+| Partial / Finalize aggregate | Each process aggregates its own rows (partial); the leader combines the partial results (finalize) |
+| Parallel Seq Scan | A seq scan whose blocks are handed out to whichever process asks next, so each block is read exactly once |
+| Workers Planned / Launched | How many workers the plan asked for / how many the server could give it at run time |
+| **✓ / ✗** | A process takes part and does work / the step does not run or is not available |
+
+All timings in this session were taken with `jit = off` on the shared lab server (8 CPUs inside the container, other builders running): each configuration was run in interleaved rounds, so background load hits all alike, and the median of 5–7 runs is quoted.
+
+## PostgreSQL
+
+The query (database `qe`, 1,000,000 orders, 79 MB, no index on `status`):
+
+```sql
+SET max_parallel_workers_per_gather = 2;
+EXPLAIN (ANALYZE, VERBOSE, BUFFERS)
+SELECT status, count(*), sum(amount) FROM orders GROUP BY status;
+```
+
+```text
+Finalize GroupAggregate  (actual rows=5 loops=1)
+  ->  Gather Merge  (actual rows=15 loops=1)
+        Workers Planned: 2
+        Workers Launched: 2
+        ->  Sort  (actual rows=5 loops=3)
+              ->  Partial HashAggregate  (actual rows=5 loops=3)
+                    ->  Parallel Seq Scan on public.orders  (rows=416667) (actual rows=333333 loops=3)
+                          Worker 0:  actual rows=319374
+                          Worker 1:  actual rows=332542
+```
+
+`loops=3` means three processes ran that node: two workers and the leader. Worker 0 scanned 319,374 rows, worker 1 332,542, so the leader scanned the other 348,084. Each produced 5 partial groups, 15 rows reached Gather Merge, and Finalize turned them into 5.
+
+<Flow
+  title="PostgreSQL: GROUP BY status on 1M orders, serial and parallel"
+  height={450}
+  nodes={[
+    { id: 'fin', label: 'Finalize aggregate', sub: 'combines partial groups', x: 290, y: 20, w: 220 },
+    { id: 'gm', label: 'Gather Merge', sub: 'in the leader', x: 290, y: 130, w: 220 },
+    { id: 'w0', label: 'Worker 0', sub: 'scan + partial agg', x: 20, y: 250, w: 220 },
+    { id: 'ldr', label: 'Leader', sub: 'scan + partial agg', x: 290, y: 250, w: 220 },
+    { id: 'w1', label: 'Worker 1', sub: 'scan + partial agg', x: 560, y: 250, w: 220 },
+    { id: 'heap', label: 'orders heap', sub: '10,102 blocks, 79 MB', x: 290, y: 380, w: 220 },
+  ]}
+  edges={[
+    { id: 'gm-fin', from: 'gm', to: 'fin' },
+    { id: 'w0-gm', from: 'w0', to: 'gm', quiet: true },
+    { id: 'ldr-gm', from: 'ldr', to: 'gm' },
+    { id: 'w1-gm', from: 'w1', to: 'gm', quiet: true },
+    { id: 'heap-w0', from: 'heap', to: 'w0', quiet: true },
+    { id: 'heap-ldr', from: 'heap', to: 'ldr' },
+    { id: 'heap-w1', from: 'heap', to: 'w1', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Serial (max_parallel_workers_per_gather = 0)',
+      path: 'Worker 0 ✗ → Worker 1 ✗ → Leader ✓ scans all 1M rows → 98.4 ms',
+      summary: 'One process reads every block and aggregates every row.',
+      subs: { w0: '✗ not started', w1: '✗ not started' },
+      steps: [
+        {
+          title: 'One process does everything',
+          note: 'The plan is HashAggregate over Seq Scan: no Gather. The leader reads all 10,102 blocks and hashes 1,000,000 rows into 5 groups. Median 98.4 ms.',
+          code: 'HashAggregate\n  ->  Seq Scan on orders  (rows=1000000)',
+          active: ['heap', 'ldr', 'w0', 'w1'],
+          edges: ['heap-ldr'],
+          subs: { ldr: '✓ 1,000,000 rows' },
+        },
+        {
+          title: 'Result',
+          note: 'No Finalize and no Gather Merge: the HashAggregate result is final. 98.4 ms median (96.8–100.0).',
+          active: ['ldr', 'fin'],
+          edges: [],
+          subs: { fin: '5 groups, 98.4 ms', ldr: '✓ final groups' },
+        },
+      ],
+    },
+    {
+      title: '2 workers + leader',
+      path: 'Worker 0 ✓ 319,374 rows → Worker 1 ✓ 332,542 → Leader ✓ 348,084 → Gather Merge 15 rows → 41.3 ms',
+      summary: 'Three processes share the blocks; each aggregates its share; the leader combines.',
+      steps: [
+        {
+          title: 'Blocks are handed out on request',
+          note: 'Parallel Seq Scan keeps a shared "next block" counter. Whoever asks next gets the next chunk of blocks, so the split is never exactly even: 319,374 / 332,542 / 348,084 rows. Each block is read once.',
+          active: ['heap', 'w0', 'ldr', 'w1'],
+          edges: ['heap-w0', 'heap-ldr', 'heap-w1'],
+          subs: { w0: '✓ 319,374 rows', ldr: '✓ 348,084 rows', w1: '✓ 332,542 rows' },
+        },
+        {
+          title: 'Partial aggregates',
+          note: 'Each process hashes its own rows into 5 groups (Partial HashAggregate, 24 kB each) and sorts them by status so Gather Merge can merge them in order.',
+          active: ['w0', 'ldr', 'w1', 'gm'],
+          edges: ['w0-gm', 'ldr-gm', 'w1-gm'],
+          subs: { w0: '5 partial groups', ldr: '5 partial groups', w1: '5 partial groups', gm: '15 rows in' },
+        },
+        {
+          title: 'Finalize',
+          note: 'Finalize GroupAggregate adds the counts and sums of the three partial rows per status. Median 41.3 ms, 2.4× faster with 3 processes doing the scanning.',
+          active: ['gm', 'fin'],
+          edges: ['gm-fin'],
+          subs: { fin: '5 groups, 41.3 ms' },
+        },
+      ],
+    },
+    {
+      title: '3 planned, 1 launched',
+      path: 'Worker 0 ✓ → Worker 1 ✗ no free worker → Leader ✓ → 54.1 ms',
+      summary: 'The plan is fixed before the workers are requested; missing workers just mean less help.',
+      steps: [
+        {
+          title: 'The pool is short',
+          note: 'max_parallel_workers caps how many workers can run at once across the whole server. With it at 1 for this session, the plan still said Workers Planned: 3, but only 1 was launched. The query still ran correctly.',
+          code: 'SET max_parallel_workers_per_gather = 3;\nSET max_parallel_workers = 1;   -- simulates a busy pool',
+          active: ['w0', 'w1', 'ldr'],
+          edges: [],
+          subs: { w0: '✓ launched', w1: '✗ not launched', ldr: '✓ scans its share' },
+        },
+        {
+          title: 'Two processes do the work',
+          note: 'Leader + 1 worker scanned all blocks. Median 54.1 ms, the same as a plan with 1 worker (53.1 ms). With max_parallel_workers_per_gather = 8 on the busy lab server, only 7 of 8 were launched: other sessions held the eighth.',
+          active: ['heap', 'w0', 'ldr', 'gm', 'fin'],
+          edges: ['heap-w0', 'heap-ldr', 'w0-gm', 'ldr-gm', 'gm-fin'],
+          subs: { fin: '5 groups, 54.1 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+### The speed-up curve
+
+| Workers per Gather | Workers launched | Median | vs serial |
+|---|---|---|---|
+| 0 (serial) | 0 | 98.4 ms | 1.0× |
+| 1 | 1 | 53.1 ms | 1.9× |
+| 2 | 2 | 41.3 ms | 2.4× |
+| 2, `parallel_leader_participation = off` | 2 | 56.5 ms | 1.7× |
+| 3 (the planner's own choice for this table) | 3 | 35.9 ms | 2.7× |
+| 4 | 4 | 33.3 ms | 3.0× |
+| 6 | 6 | 27.3 ms | 3.6× |
+| 8 | 7 | 28.4 ms | 3.5× |
+| 3 planned, pool limited to 1 | 1 | 54.1 ms | 1.8× |
+
+Above 3 workers the table needed `ALTER TABLE orders SET (parallel_workers = 8)`: the planner's own rule gave this 79 MB table 3 workers (Concept 2). The curve flattens because the parts that do not split (starting workers, Gather, Finalize, sorting the partial groups) stay the same while the split part shrinks, and because 8 CPUs were shared with other work.
+
+### Where the cost numbers come from
+
+The planner estimates a parallel plan with the same cost units as a serial one (Session 1), with two changes:
+
+| Item | Serial plan | Parallel plan, 2 workers |
+|---|---|---|
+| Disk cost of the scan | 10,102 blocks × `seq_page_cost` 1 = 10,102 | same 10,102: every block is still read once |
+| CPU cost per row | 1,000,000 × `cpu_tuple_cost` 0.01 = 10,000 | 10,000 ÷ 2.4 = 4,166.67 |
+| Scan total | 20,102 | 14,268.67 (shown in EXPLAIN) |
+| Rows per process | 1,000,000 | 1,000,000 ÷ 2.4 = 416,667 (shown as `rows=416667`) |
+| Extra | — | `parallel_setup_cost` 1,000 + `parallel_tuple_cost` 0.1 per row passed through Gather |
+
+The divisor 2.4 is 2 workers plus the leader's share, counted as 1 − 0.3 × 2 = 0.4 because the leader also has to read the workers' rows. With 4 workers the leader counts 0 (the divisor is 4).
+
+<Pitfall>
+`EXPLAIN` without `ANALYZE` shows only **Workers Planned**. On a busy server the query may get fewer workers or none at all and run as slowly as a serial plan, while the plan you looked at in development looked parallel. Check `Workers Launched` with `EXPLAIN ANALYZE` under realistic load, and watch the pool: `SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'parallel worker'`.
+</Pitfall>
+
+## Real-world scenario: the monthly report that got slower at 9 a.m.
+
+A brand's finance team runs a GMV-by-status report over a year of marketplace orders (an illustrative case). Early in the morning it is quick; at 9 a.m., when dozens of dashboards refresh, it takes more than twice as long. `EXPLAIN ANALYZE` at 9 a.m. shows `Workers Planned: 4, Workers Launched: 0`: the dashboards' queries had taken every worker in the pool.
+
+| Option | Effect |
+|---|---|
+| Raise `max_parallel_workers` and `max_worker_processes` | More concurrent workers, if there are spare CPUs; `max_worker_processes` needs a restart |
+| Lower `max_parallel_workers_per_gather` for the dashboard role (`ALTER ROLE … SET`) | Leaves workers for the report |
+| Run the report on a replica with its own pool | No contention with the dashboards |
+| Pre-aggregate daily totals | The report reads 365 rows per status instead of millions |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) | Builds the `qe` database used here |
+| [Concept 2](/blogs/databases/query-execution/session-7-parallel-query/concept-2-when-postgres-goes-parallel) | Why the planner picked 3 workers here, and when it picks none |
+| [Concept 3](/blogs/databases/query-execution/session-7-parallel-query/concept-3-parallel-joins-and-sorts) | Joins, sorts and index scans in parallel |
+| [Session 7 lab](/blogs/databases/query-execution/session-7-parallel-query/lab) | Measure the curve on your own machine |
+
+## Key takeaways
+
+1. A parallel plan is a normal plan with Gather (or Gather Merge) on top of a part that the leader and the workers run together.
+2. Aggregates split into Partial (per process) and Finalize (in the leader); each block is read once.
+3. On 1M orders: 98.4 ms serial, 41.3 ms with 2 workers, 27.3 ms with 6. The gain per extra worker shrinks quickly.
+4. `Workers Launched` can be below `Workers Planned`: the pool is server-wide. 1 of 3 launched gave 54.1 ms.
+5. The leader does part of the scan by default; turning that off made 2 workers slower (56.5 ms).
+
+## Check questions
+
+1. In the 2-worker plan, why does Gather Merge receive 15 rows when the result has 5?
+2. What does `loops=3` mean on the Parallel Seq Scan, and how many rows did the leader scan?
+3. The plan shows `rows=416667` for the Parallel Seq Scan. Where does that number come from?
+4. Why was 2 workers with `parallel_leader_participation = off` slower than 2 workers with it on?
+5. A query shows `Workers Planned: 4, Workers Launched: 1`. Is the result still correct? What do you check next?
+6. Why does going from 3 to 6 workers save much less time than going from 0 to 3?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-7-parallel-query/concept-1-gather-and-workers/answers">Worked answers to Q1–Q6</DeepDive>

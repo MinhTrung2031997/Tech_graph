@@ -1,0 +1,234 @@
+---
+title: "Lab and session quiz: Parallel query"
+description: "Measure parallel query on the course dataset: PostgreSQL's speed-up curve from 0 to 3 workers, Workers Planned vs Launched, the gates that keep a plan serial (small table, PARALLEL UNSAFE function, INSERT … SELECT, too many rows to gather), Parallel Hash against private hash tables, Gather Merge for top-N, MySQL's parallel reader for COUNT(*) and CHECK TABLE, and a MongoDB aggregation split by hand over four connections."
+type: "how-to"
+tags: ["query-execution", "parallel-query", "postgresql", "mysql", "mongodb", "lab"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/parallel-query.html"
+  - "https://www.postgresql.org/docs/17/parallel-safety.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-parameters.html#sysvar_innodb_parallel_read_threads"
+  - "https://www.mongodb.com/docs/manual/core/aggregation-pipeline/"
+---
+
+<Tldr>
+Uses the containers and the database `qe` from the [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) (`orders` 1,000,000 rows, `customers` 100,000, `order_items` 2,000,000 in each engine). Nothing is added permanently: two small functions and one report table, removed at the end. Every exercise changes settings with `SET` for your session only. Quoted results come from database `qe78` on one laptop (8 CPUs in the PostgreSQL container) while other databases were busy on the same servers; the concept pages were measured in an earlier, quieter build, so the lab numbers here are often 5–20% higher. Compare ratios, not absolute times. Timings are medians of interleaved rounds (every configuration once per round, 5–7 rounds), so background load hits all configurations alike.
+</Tldr>
+
+## Setup
+
+```bash
+alias qpg='docker exec -it idx-pg psql -U postgres -d qe'
+alias qmy='docker exec -it idx-mysql mysql -uroot -plab qe'
+alias qmg='docker exec -it idx-mongo mongosh --quiet qe'
+```
+
+In every PostgreSQL session of this lab, turn JIT compilation off first. Plans whose estimated cost is above `jit_above_cost` (100,000) are compiled before they run, and that compile time lands on some configurations and not others (in the lab, both function plans in Exercise 2 cost more than 100,000 and showed a `JIT:` section; the GROUP BY plans of Exercise 1 did not), which blurs the comparison:
+
+```sql
+SET jit = off;
+\timing on
+```
+
+To time a query without printing its rows, use `EXPLAIN (ANALYZE, TIMING OFF) <query>;` and read `Execution Time`. Run each configuration five times and keep the median.
+
+## Exercise 1: the speed-up curve (Concept 1)
+
+```sql
+-- qpg
+SET max_parallel_workers_per_gather = 0;   -- then 1, 2, 3
+EXPLAIN (ANALYZE, VERBOSE, TIMING OFF)
+SELECT status, count(*), sum(amount) FROM orders GROUP BY status;
+```
+
+For each setting write down the median `Execution Time`, `Workers Planned`, `Workers Launched`, and the per-worker `actual rows` under the Parallel Seq Scan. Then:
+
+```sql
+SET max_parallel_workers_per_gather = 2;
+SET parallel_leader_participation = off;   -- only the workers scan
+EXPLAIN (ANALYZE, TIMING OFF) SELECT status, count(*), sum(amount) FROM orders GROUP BY status;
+RESET parallel_leader_participation;
+
+SET max_parallel_workers_per_gather = 3;
+SET max_parallel_workers = 1;              -- simulates a busy worker pool
+EXPLAIN (ANALYZE, TIMING OFF) SELECT status, count(*), sum(amount) FROM orders GROUP BY status;
+RESET ALL; SET jit = off;
+```
+
+Lab (medians of 7 interleaved rounds):
+
+| Setting | Launched | Median |
+|---|---|---|
+| 0 workers | 0 | 109.3 ms |
+| 1 | 1 | 59.3 ms |
+| 2 | 2 | 46.5 ms |
+| 3 | 3 | 36.4 ms |
+| 2, leader participation off | 2 | 56.6 ms |
+| 3 planned, pool limited to 1 | 1 | 51.9 ms |
+
+Asking for 4 gave a plan with 3 workers: the planner's size rule caps this 79 MB table at 3 (Exercise 2). To go higher you would need `ALTER TABLE orders SET (parallel_workers = 6)`, which changes the table for everyone; reset it with `ALTER TABLE orders RESET (parallel_workers)` if you try it.
+
+**Question to answer from your numbers:** what fraction of the serial time did each extra worker remove?
+
+## Exercise 2: the gates (Concept 2)
+
+**a. Table size.**
+
+```sql
+EXPLAIN SELECT count(*) FROM customers;                    -- 854 blocks, under 1,024
+SET min_parallel_table_scan_size = 0;
+SET parallel_setup_cost = 0;                               -- diagnosis only
+EXPLAIN (ANALYZE, TIMING OFF) SELECT count(*) FROM customers;
+RESET min_parallel_table_scan_size; RESET parallel_setup_cost;
+```
+
+Lab: serial `Aggregate → Seq Scan` 2.1 ms; forced `Gather` with 2 workers 2.6 ms.
+
+**b. An unsafe function.**
+
+```sql
+CREATE FUNCTION net_amount(a numeric) RETURNS numeric
+  LANGUAGE plpgsql AS $$ BEGIN RETURN a * 0.9; END $$;
+CREATE FUNCTION net_amount_safe(a numeric) RETURNS numeric
+  LANGUAGE plpgsql PARALLEL SAFE AS $$ BEGIN RETURN a * 0.9; END $$;
+SELECT proname, proparallel FROM pg_proc WHERE proname LIKE 'net_amount%';
+EXPLAIN (ANALYZE, TIMING OFF) SELECT count(*) FROM orders WHERE net_amount(amount) > 400;
+EXPLAIN (ANALYZE, TIMING OFF) SELECT count(*) FROM orders WHERE net_amount_safe(amount) > 400;
+EXPLAIN (ANALYZE, TIMING OFF) SELECT count(*) FROM orders WHERE amount * 0.9 > 400;
+```
+
+Lab: `u` and `s`; unsafe serial 195.2 ms, safe with 2 workers 81.6 ms, plain expression 30.9 ms.
+
+**c. A false promise.** Run it inside a transaction so nothing stays behind:
+
+```sql
+BEGIN;
+CREATE SEQUENCE s7_seq;
+CREATE FUNCTION s7_next() RETURNS bigint LANGUAGE sql PARALLEL SAFE AS $$ SELECT nextval('s7_seq') $$;
+SELECT count(*) FROM orders WHERE s7_next() > 0 AND amount > 400;
+ROLLBACK;
+```
+
+Lab: `ERROR:  cannot execute nextval() during a parallel operation`.
+
+**d. Writes.**
+
+```sql
+CREATE TABLE seller_report (status text, n bigint, total numeric);
+BEGIN;
+EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF)
+INSERT INTO seller_report
+SELECT status, count(*), sum(amount) FROM orders WHERE created_at >= '2025-03-01' GROUP BY status;
+ROLLBACK;
+BEGIN;
+EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF)
+CREATE TABLE ctas_report AS
+SELECT status, count(*), sum(amount) FROM orders WHERE created_at >= '2025-03-01' GROUP BY status;
+ROLLBACK;
+```
+
+Lab: `Insert → HashAggregate → Seq Scan` (838,357 rows), 81.2 ms; `CREATE TABLE AS` got `Gather Merge` with 2 workers launched, 36.9 ms (single runs).
+
+**e. Too many rows to gather.**
+
+```sql
+EXPLAIN SELECT id, amount FROM orders WHERE amount > 5;     -- rows=989681, plain Seq Scan, cost 22,602
+EXPLAIN SELECT id, amount FROM orders WHERE amount > 495;   -- rows=9669: Gather, 2 workers
+```
+
+Lab: the first stays serial (`Seq Scan … rows=989681`). Compute 989,681 × `parallel_tuple_cost` 0.1 and compare it with 22,602.
+
+## Exercise 3: parallel joins and sorted output (Concept 3)
+
+```sql
+-- the 3-table join
+EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF)
+SELECT c.country, sum(oi.price * oi.qty)
+FROM order_items oi JOIN orders o ON o.id = oi.order_id JOIN customers c ON c.id = o.customer_id
+GROUP BY c.country;
+```
+
+Run it three ways: `SET max_parallel_workers_per_gather = 0` (serial), the default (2), and the default with `SET enable_parallel_hash = off`. In each plan, find the node that hashes `orders` and note its `rows` and `loops`.
+
+Lab (medians of 5 interleaved rounds): serial 789.7 ms, Parallel Hash 357.7 ms (`Parallel Hash … rows=333333 loops=3`, `Buckets: 262144 Batches: 8`), private hash per process 417.4 ms (`Hash … rows=1000000 loops=3`). `customers` was hashed by every process in both parallel plans (`Hash … rows=100000 loops=3`).
+
+```sql
+EXPLAIN (ANALYZE, TIMING OFF) SELECT id, amount FROM orders ORDER BY amount DESC LIMIT 100;
+EXPLAIN (ANALYZE, TIMING OFF) SELECT sum(amount) FROM orders WHERE id BETWEEN 100000 AND 400000;
+```
+
+Run both with 0 and 2 workers. Lab: top 100 65.0 ms serial vs 26.5 ms (`Gather Merge` over `top-N heapsort` in each process); the primary-key range 20.1 ms serial vs 12.7 ms (`Parallel Index Scan using orders_pkey`).
+
+## Exercise 4: MySQL's parallel reader (Concept 4)
+
+`EXPLAIN ANALYZE` does not show the read threads, so time the statements from `performance_schema` (server time, no network):
+
+```sql
+-- qmy
+SET SESSION innodb_parallel_read_threads = 1;     -- then 2, 4, 8
+SELECT COUNT(*) FROM order_items;
+SELECT ROUND(TIMER_WAIT / 1e9, 1) AS ms, LEFT(SQL_TEXT, 50)
+FROM performance_schema.events_statements_history
+WHERE THREAD_ID = PS_CURRENT_THREAD_ID() ORDER BY EVENT_ID DESC LIMIT 1;
+```
+
+Repeat with `SELECT SUM(price) FROM order_items`, `SELECT COUNT(*) FROM order_items WHERE qty > 0` and `CHECK TABLE order_items`, each with 1 and 8 threads. Compare `EXPLAIN FORMAT=TREE` of the two counts.
+
+Lab (medians of 5 interleaved rounds):
+
+| Statement | 1 thread | 2 | 4 | 8 |
+|---|---|---|---|---|
+| `COUNT(*)` | 93.2 ms | 39.4 ms | 32.1 ms | 30.3 ms |
+| `SUM(price)` | 142.7 ms | — | — | 146.0 ms |
+| `COUNT(*) … WHERE qty > 0` | — | — | — | 128.8 ms |
+| `CHECK TABLE` | 433.9 ms | — | — | 235.9 ms |
+
+## Exercise 5: MongoDB, one thread per operation (Concept 4)
+
+```js
+// qmg
+const g = { $group: { _id: '$status', n: { $sum: 1 }, total: { $sum: '$amount' } } };
+for (let i = 0; i < 6; i++) { const t = Date.now(); db.orders.aggregate([g]).toArray(); print(Date.now() - t, 'ms'); }
+for (let i = 0; i < 5; i++) { const t = Date.now();
+  db.orders.aggregate([{ $match: { _id: { $gte: 250001, $lte: 500000 } } }, g]).toArray(); print(Date.now() - t, 'ms'); }
+```
+
+Now run the four quarters at the same time from a shell on your machine. Each `mongosh` waits for a common start time, so the startup of the shells is not measured:
+
+```bash
+START=$(( $(python3 -c 'import time; print(int(time.time() * 1000))') + 5000 ))
+for k in 0 1 2 3; do
+  lo=$((k * 250000 + 1)); hi=$(((k + 1) * 250000))
+  docker exec idx-mongo mongosh qe --quiet --eval "
+    while (Date.now() < $START) {}
+    const r = db.orders.aggregate([{ \$match: { _id: { \$gte: $lo, \$lte: $hi } } },
+      { \$group: { _id: '\$status', n: { \$sum: 1 }, total: { \$sum: '\$amount' } } }]).toArray();
+    print('range $k done at', Date.now() - $START, 'ms,', r.length, 'groups');" &
+done; wait
+```
+
+Lab: the full aggregation took 162–167 ms after a cold first run of 1,085 ms (`GROUP` over `COLLSCAN`, 1,000,000 documents examined); one quarter alone 74–77 ms. The four concurrent quarters finished 150–162 ms after the start in three rounds, barely faster than one query, because the server's CPUs were busy with other databases at the time. The concept page's quieter run gave 100 ms against 148 ms. Parallelism you build yourself only helps when there are idle cores.
+
+## Clean up
+
+```sql
+-- qpg
+DROP FUNCTION net_amount(numeric), net_amount_safe(numeric);
+DROP TABLE seller_report;
+RESET ALL;
+```
+
+MySQL and MongoDB need no clean-up: only session variables were changed.
+
+## Session quiz
+
+1. A plan shows `Workers Planned: 3, Workers Launched: 3` and `Parallel Seq Scan … (actual rows=250000 loops=4)`. How many processes scanned, and who were they?
+2. Why does a parallel aggregate need two aggregate nodes, and what flows between them?
+3. Your query got 2.4× faster with 2 workers but only 3× with 4. Give two reasons the curve flattens.
+4. A colleague's query is serial in production but parallel on their laptop. List four things you would check, in order.
+5. Why is the default `CREATE FUNCTION` marking UNSAFE, and when is it correct to change it to SAFE?
+6. In the join of Exercise 3, why is the Parallel Hash plan faster than the plan with a private hash per process, although both split `order_items`?
+7. Which MySQL statements get faster when you raise `innodb_parallel_read_threads`, and why does a nightly `SUM()` report not?
+8. A MongoDB aggregation over 50M documents takes 40 s. What can you do to use more than one core, and when will it not help?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-7-parallel-query/lab/answers">Answers to the session quiz</DeepDive>

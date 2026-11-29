@@ -1,0 +1,261 @@
+---
+title: "Concept 4: Parallelism in MySQL and MongoDB"
+description: "MySQL runs ordinary SELECTs in one thread; only a few operations read InnoDB in parallel. COUNT(*) without a WHERE on 2M order items took 95.2 ms with innodb_parallel_read_threads = 1 and 22.9 ms with 8, CHECK TABLE 396.6 → 219.5 ms, and ADD INDEX 1.6–1.8 s → 1.3–1.4 s with 4 DDL threads; SUM(price) was 136.7 vs 147.7 ms, unaffected. MongoDB runs each query in one thread: a $group over 1M orders took 148 ms; splitting it into four _id ranges on four connections finished in 100 ms."
+type: "concept"
+tags: ["query-execution", "parallel-query", "mysql", "mongodb", "innodb"]
+status: "draft"
+sources:
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-parameters.html#sysvar_innodb_parallel_read_threads"
+  - "https://dev.mysql.com/doc/refman/8.4/en/online-ddl-parallel-thread-configuration.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/explain.html#explain-analyze"
+  - "https://www.mongodb.com/docs/manual/core/aggregation-pipeline/"
+---
+
+<Tldr>
+**MySQL** has no parallel plans for ordinary queries: a SELECT runs in one thread whatever its size. InnoDB's **parallel reader** is used for a few whole-index scans only: `SELECT COUNT(*)` with no WHERE (`EXPLAIN` shows `Count rows in order_items`) took **95.2 ms** with `innodb_parallel_read_threads = 1`, **26.7 ms** with the default 4 and **22.9 ms** with 8; `CHECK TABLE` **396.6 → 219.5 ms**; and index builds use `innodb_ddl_threads` (**1.6–1.8 s** with 1, **1.3–1.4 s** with 4). `SUM(price)` (**136.7 ms** with 1, **147.7 ms** with 8) and `COUNT(*) … WHERE qty > 0` (**124.3 ms** with 8) ignore the setting. **MongoDB** runs each operation in one thread too: a `$group` over 1M orders took **148 ms**; four connections each grouping a quarter of the `_id` range finished together in **100 ms**, with the client merging 4 × 5 partial groups. Across machines, sharding is MongoDB's parallelism.
+</Tldr>
+
+## What runs in parallel where
+
+| Term | Meaning |
+|---|---|
+| Parallel reader (InnoDB) | Splits a clustered-index scan into subtrees read by several threads; used by `COUNT(*)` without a filter and `CHECK TABLE` |
+| `innodb_parallel_read_threads` | Threads for the parallel reader (default 4, session-settable, max 256) |
+| `innodb_ddl_threads` | Threads for sorting and building index trees in `ALTER TABLE … ADD INDEX` (default 4, session-settable) |
+| Connection thread | MySQL and MongoDB run each statement in the thread of the connection that sent it |
+| Client-side split | The application cuts a query into ranges, runs them on several connections and merges the results |
+| **✓ / ✗** | The setting is used / the operation runs in one thread anyway |
+
+Timings: interleaved rounds on the shared lab servers, medians of 3–5 (MySQL from `performance_schema.events_statements_history`, server time).
+
+## MySQL InnoDB
+
+```sql
+SET SESSION innodb_parallel_read_threads = 8;
+EXPLAIN FORMAT=TREE SELECT COUNT(*) FROM order_items;
+-- -> Count rows in order_items
+EXPLAIN FORMAT=TREE SELECT COUNT(*) FROM order_items WHERE qty > 0;
+-- -> Aggregate: count(0)
+--     -> Filter: (order_items.qty > 0)
+--         -> Table scan on order_items
+```
+
+<Flow
+  title="MySQL: which statements use the parallel reader"
+  height={360}
+  nodes={[
+    { id: 'cnt', label: 'COUNT(*), no WHERE', sub: 'or CHECK TABLE', x: 20, y: 20, w: 220 },
+    { id: 'sum', label: 'SUM(price), WHERE …', sub: 'any other SELECT', x: 560, y: 20, w: 220 },
+    { id: 'pr', label: 'InnoDB parallel reader', sub: 'splits the clustered index', x: 290, y: 150, w: 220 },
+    { id: 'scan', label: 'Table scan iterator', sub: 'connection thread only', x: 560, y: 150, w: 220 },
+    { id: 't1', label: 'Thread 1', sub: 'subtree', x: 20, y: 280, w: 170 },
+    { id: 't2', label: 'Thread 2', sub: 'subtree', x: 215, y: 280, w: 170 },
+    { id: 't3', label: 'Thread 3', sub: 'subtree', x: 410, y: 280, w: 170 },
+    { id: 't4', label: 'Thread 4', sub: 'subtree', x: 605, y: 280, w: 170 },
+  ]}
+  edges={[
+    { id: 'cnt-pr', from: 'cnt', to: 'pr' },
+    { id: 'sum-scan', from: 'sum', to: 'scan' },
+    { id: 'pr-t1', from: 'pr', to: 't1', quiet: true },
+    { id: 'pr-t2', from: 'pr', to: 't2', quiet: true },
+    { id: 'pr-t3', from: 'pr', to: 't3', quiet: true },
+    { id: 'pr-t4', from: 'pr', to: 't4', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'COUNT(*) with 1 vs 4 vs 8 threads',
+      path: 'parallel reader ✓ → 1 thread 95.2 ms → 4 threads 26.7 ms → 8 threads 22.9 ms',
+      summary: 'The only common query MySQL splits between threads.',
+      steps: [
+        {
+          title: 'One read thread',
+          note: 'innodb_parallel_read_threads = 1: the reader walks the 2M-row clustered index alone. 95.2 ms median.',
+          code: 'SET SESSION innodb_parallel_read_threads = 1;\nSELECT COUNT(*) FROM order_items;',
+          active: ['cnt', 'pr', 't1', 't2', 't3', 't4'],
+          edges: ['cnt-pr', 'pr-t1'],
+          subs: { t1: '✓ whole index', t2: '✗ idle', t3: '✗ idle', t4: '✗ idle' },
+        },
+        {
+          title: 'Four threads (the default)',
+          note: 'The index is split into subtrees; four threads count them and the results are added. 26.7 ms. With 8 threads: 22.9 ms. With 2: 37.1 ms.',
+          active: ['cnt', 'pr', 't1', 't2', 't3', 't4'],
+          edges: ['cnt-pr', 'pr-t1', 'pr-t2', 'pr-t3', 'pr-t4'],
+          subs: { t1: '✓ ¼ of index', t2: '✓ ¼ of index', t3: '✓ ¼ of index', t4: '✓ ¼ of index', pr: '✓ 26.7 ms' },
+        },
+      ],
+    },
+    {
+      title: 'SUM(price) and COUNT(*) with a WHERE',
+      path: 'parallel reader ✗ → table scan in one thread → 136.7 ms (1) vs 147.7 ms (8)',
+      summary: 'The setting is ignored by ordinary queries.',
+      steps: [
+        {
+          title: 'One thread whatever the setting',
+          note: 'SUM(price) FROM order_items: 136.7 ms with 1 read thread, 147.7 ms with 8 (noise). COUNT(*) WHERE qty > 0 with 8 threads: 124.3 ms; the plan is Aggregate → Filter → Table scan, not Count rows.',
+          code: 'SET SESSION innodb_parallel_read_threads = 8;\nSELECT SUM(price) FROM order_items;',
+          active: ['sum', 'scan'],
+          edges: ['sum-scan'],
+          subs: { scan: '✗ 1 thread, 147.7 ms' },
+        },
+      ],
+    },
+    {
+      title: 'CHECK TABLE and ADD INDEX',
+      path: 'CHECK TABLE: parallel reader ✓ 396.6 → 219.5 ms; ADD INDEX: DDL threads ✓ 1.6–1.8 s → 1.3–1.4 s',
+      summary: 'Maintenance operations are where MySQL uses several threads.',
+      steps: [
+        {
+          title: 'CHECK TABLE',
+          note: 'CHECK TABLE order_items also reads the clustered index through the parallel reader: 396.6 ms with 1 thread, 219.5 ms with 8 (medians of 3).',
+          active: ['cnt', 'pr', 't1', 't2', 't3', 't4'],
+          edges: ['cnt-pr', 'pr-t1', 'pr-t2', 'pr-t3', 'pr-t4'],
+          subs: { cnt: 'CHECK TABLE order_items', pr: '✓ 219.5 ms with 8' },
+        },
+        {
+          title: 'ADD INDEX',
+          note: 'ALTER TABLE order_items ADD INDEX (order_id): with innodb_ddl_threads = 1, 1,805 and 1,627 ms; with 4, 1,319 and 1,399 ms (two runs each, index dropped between). Only the sort and build phases split; innodb_ddl_buffer_size was the default 1 MB.',
+          code: 'SET SESSION innodb_ddl_threads = 4;\nALTER TABLE order_items ADD INDEX oi_order (order_id);',
+          active: ['cnt', 'pr', 't1', 't2', 't3', 't4'],
+          edges: ['cnt-pr', 'pr-t1', 'pr-t2', 'pr-t3', 'pr-t4'],
+          subs: { cnt: 'ALTER TABLE … ADD INDEX', pr: '✓ 4 DDL threads, 1.3–1.4 s' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Statement on `order_items` (2M rows) | 1 thread | 2 | 4 (default) | 8 |
+|---|---|---|---|---|
+| `SELECT COUNT(*)` | 95.2 ms | 37.1 ms | 26.7 ms | 22.9 ms |
+| `SELECT SUM(price)` | 136.7 ms | — | — | 147.7 ms |
+| `SELECT COUNT(*) … WHERE qty > 0` | — | — | — | 124.3 ms |
+| `CHECK TABLE` | 396.6 ms | — | — | 219.5 ms |
+| `ADD INDEX (order_id)`, `innodb_ddl_threads` | 1.6–1.8 s | — | 1.3–1.4 s | — |
+
+## MongoDB
+
+```js
+db.orders.aggregate([{ $group: { _id: '$status', n: { $sum: 1 }, total: { $sum: '$amount' } } }])
+// explain: GROUP over COLLSCAN, 1,000,000 docs examined, one thread
+```
+
+<Flow
+  title="MongoDB: one aggregation vs four range aggregations"
+  height={360}
+  nodes={[
+    { id: 'one', label: 'One aggregate()', sub: 'one connection', x: 20, y: 20, w: 220 },
+    { id: 'split', label: 'Four aggregate() calls', sub: 'one per _id range', x: 440, y: 20, w: 220 },
+    { id: 'th', label: 'One server thread', sub: 'GROUP stage', x: 20, y: 150, w: 220 },
+    { id: 'r1', label: 'Range 1', sub: '_id 1–250k', x: 260, y: 150, w: 120 },
+    { id: 'r2', label: 'Range 2', sub: '250k–500k', x: 390, y: 150, w: 120 },
+    { id: 'r3', label: 'Range 3', sub: '500k–750k', x: 520, y: 150, w: 120 },
+    { id: 'r4', label: 'Range 4', sub: '750k–1M', x: 650, y: 150, w: 120 },
+    { id: 'coll', label: 'COLLSCAN', sub: '1,000,000 docs', x: 20, y: 280, w: 220 },
+    { id: 'ix', label: 'IXSCAN + FETCH', sub: '250,000 docs each', x: 430, y: 280, w: 220 },
+  ]}
+  edges={[
+    { id: 'one-th', from: 'one', to: 'th' },
+    { id: 'th-coll', from: 'th', to: 'coll' },
+    { id: 'split-r1', from: 'split', to: 'r1', quiet: true },
+    { id: 'split-r2', from: 'split', to: 'r2', quiet: true },
+    { id: 'split-r3', from: 'split', to: 'r3', quiet: true },
+    { id: 'split-r4', from: 'split', to: 'r4', quiet: true },
+    { id: 'r1-ix', from: 'r1', to: 'ix', quiet: true },
+    { id: 'r2-ix', from: 'r2', to: 'ix', quiet: true },
+    { id: 'r3-ix', from: 'r3', to: 'ix', quiet: true },
+    { id: 'r4-ix', from: 'r4', to: 'ix', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'One $group',
+      path: 'one thread ✓ → COLLSCAN 1M docs → 148 ms',
+      summary: 'mongod has no intra-query parallelism on one server.',
+      subs: { r1: '✗ unused', r2: '✗ unused', r3: '✗ unused', r4: '✗ unused' },
+      steps: [
+        {
+          title: 'GROUP over COLLSCAN',
+          note: 'explain (version 2, the slot-based engine): GROUP over COLLSCAN, totalDocsExamined 1,000,000. Six runs: 189, 149, 148, 152, 148, 148 ms. One thread does all of it.',
+          active: ['one', 'th', 'coll', 'r1', 'r2', 'r3', 'r4'],
+          edges: ['one-th', 'th-coll'],
+          subs: { th: '✓ 148 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Four ranges on four connections',
+      path: 'four threads ✓ → IXSCAN + FETCH 250k each (82 ms alone) → all done in 100 ms → client merges 20 rows',
+      summary: 'Parallelism you build yourself: split, run concurrently, merge.',
+      subs: { th: '✗ not used' },
+      steps: [
+        {
+          title: 'Split by _id',
+          note: 'Four mongosh processes each wait for the same start time, then run $match on an _id quarter + $group. Each range uses the _id index (IXSCAN + FETCH): one quarter alone took 82 ms, more than a quarter of 148 ms, because index-then-fetch costs more per document than a collection scan.',
+          code: "db.orders.aggregate([\n  { $match: { _id: { $gte: 250001, $lte: 500000 } } },\n  { $group: { _id: '$status', n: { $sum: 1 }, total: { $sum: '$amount' } } }])",
+          active: ['split', 'r1', 'r2', 'r3', 'r4', 'ix'],
+          edges: ['split-r1', 'split-r2', 'split-r3', 'split-r4', 'r1-ix', 'r2-ix', 'r3-ix', 'r4-ix'],
+          subs: { ix: '✓ 86–116 ms each' },
+        },
+        {
+          title: 'Finish and merge',
+          note: 'Three rounds: all four finished 116, 96 and 100 ms after the start, against 148 ms for one query. The client adds the four sets of 5 partial groups, like Finalize in PostgreSQL. 1.5× for four connections.',
+          active: ['split', 'r1', 'r2', 'r3', 'r4'],
+          edges: [],
+          subs: { split: '✓ 100 ms, merge 20 rows' },
+        },
+      ],
+    },
+  ]}
+/>
+
+On a sharded cluster, mongos does this split for you: each shard runs its part of the pipeline at the same time and mongos (or one shard) merges, as in [Partitioning and sharding Session 5](/blogs/databases/partitioning-sharding/session-5-choosing-a-shard-key/concept-3-targeted-vs-scatter-gather).
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Parallel plans for SELECT | Yes: scans, joins, aggregates, sorts | No | No |
+| Parallel whole-table read | Parallel Seq Scan | `COUNT(*)` without WHERE, `CHECK TABLE` (parallel reader) | — |
+| Parallel index build | Yes (B-tree, `max_parallel_maintenance_workers`) | Yes (`innodb_ddl_threads`) | — |
+| Session setting | `max_parallel_workers_per_gather` | `innodb_parallel_read_threads`, `innodb_ddl_threads` | — |
+| Scale-out alternative | Citus, read replicas | Read replicas, application splitting | Sharding |
+
+<Pitfall>
+"Our MySQL server has 32 cores, so the big report should be fast" is the wrong model: one SELECT uses one core. If a single report is too slow, you need a better plan, an index, pre-aggregated tables, or a split you run yourself (as in the MongoDB case). Raising `innodb_parallel_read_threads` speeds up only `COUNT(*)` without a filter and `CHECK TABLE`.
+</Pitfall>
+
+## Real-world scenario: the end-of-day stock reconciliation
+
+An operations team reconciles marketplace stock against the warehouse system every evening with one large MySQL query over 50M stock movements (illustrative case). It uses one core of a large server and takes most of an hour; the CPU graph shows 3% usage. Options, all common in practice:
+
+| Option | Effect |
+|---|---|
+| Split by warehouse or SKU range into N queries on N connections, merge in the job | Uses N cores; each part can use the same index |
+| Maintain running totals per SKU (updated per movement) | The evening query reads one row per SKU |
+| Move the reconciliation to an analytical copy (e.g. a columnar store) | Built for whole-table aggregates |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Concept 1](/blogs/databases/query-execution/session-7-parallel-query/concept-1-gather-and-workers) | What PostgreSQL does automatically that MySQL and MongoDB do not |
+| [Session 7 lab](/blogs/databases/query-execution/session-7-parallel-query/lab) | The MySQL thread counts and the four-connection MongoDB split, step by step |
+| [Partitioning and sharding Session 5](/blogs/databases/partitioning-sharding/session-5-choosing-a-shard-key/concept-3-targeted-vs-scatter-gather) | Scatter-gather on a sharded cluster is MongoDB's parallel query |
+
+## Key takeaways
+
+1. MySQL runs every ordinary SELECT in one thread; only `COUNT(*)` without a filter and `CHECK TABLE` use the parallel reader (95.2 → 22.9 ms with 8 threads).
+2. `innodb_ddl_threads` speeds up index builds (1.6–1.8 s → 1.3–1.4 s with 4).
+3. `SUM()` and filtered counts ignore `innodb_parallel_read_threads`.
+4. MongoDB runs each aggregation in one thread (148 ms for 1M orders); four range queries on four connections took 100 ms.
+5. For MySQL and MongoDB, parallelism for one big query means splitting it yourself, or sharding.
+
+## Check questions
+
+1. Which two kinds of statement used InnoDB's parallel reader, and how does `EXPLAIN` show the difference for `COUNT(*)`?
+2. Why did `SELECT SUM(price) FROM order_items` not get faster with 8 read threads?
+3. A colleague sets `innodb_parallel_read_threads = 32` to speed up reports. What will change?
+4. Why did one `_id` quarter take 82 ms in MongoDB, more than a quarter of the full 148 ms?
+5. What does the client have to do after running four range aggregations, and what is the PostgreSQL equivalent?
+6. When is client-side splitting a bad idea?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-7-parallel-query/concept-4-mysql-and-mongodb/answers">Worked answers to Q1–Q6</DeepDive>
