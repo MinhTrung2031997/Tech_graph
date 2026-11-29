@@ -1,0 +1,95 @@
+---
+title: "Answers: Bad estimates session quiz"
+description: "Worked answers to the Session 3 quiz, with the lab's measured values."
+companion: "answers"
+tags: ["query-execution", "statistics", "estimates", "lab", "answers"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/planner-stats.html#PLANNER-STATS-EXTENDED"
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-statistics.html"
+  - "https://www.mongodb.com/docs/manual/core/query-plans/"
+---
+
+<Tldr>
+Every bad plan in this session started with one wrong number: a product of fractions, a fixed guess, an old snapshot, or a trial that saw an unrepresentative start. Find that number in the plan, then fix what produced it.
+</Tldr>
+
+## Q1. Three filters that say the same thing
+
+**Question:** a query filters on three columns that each keep 10% of the rows and all describe the same customers. What does PostgreSQL estimate without extended statistics, and why?
+
+It multiplies the three selectivities as if the columns were independent: 0.1033 × 0.1012 × 0.1033 × 100,000 ≈ **94** rows, for 10,050 real ones. Each single-column number was right; the product is wrong because knowing the city already tells you the country and the currency. The 94 turned two joins into nested loops: 535,198 buffers, median 466 ms, against 28,877 buffers and 239 ms with hash joins after `CREATE STATISTICS (dependencies)` (estimate 10,123).
+
+> **Common mistake:** blaming stale statistics or a too-small sample. More sampling makes each factor more precise, and the product is still wrong.
+
+## Q2. Which extended statistics for which problem
+
+**Question:** which kind of extended statistics fixes a redundant filter, which fixes a contradiction, and which fixes a multi-column `GROUP BY`? What went wrong when two objects overlapped?
+
+| Problem | Kind | Lab |
+|---|---|---|
+| Redundant filters (city implies country) | `dependencies` (or `mcv`) | 94 → 10,123 |
+| Contradiction (TH + Hanoi, 0 rows) | `mcv` | 3,528 → 11,757 with dependencies → 1 with mcv |
+| `GROUP BY country, city` | `ndistinct` | 50 → 10 groups |
+
+With `dependencies` on all three columns **and** `mcv` on `(country, city)`, the three-filter query fell to **963**. The MCV object estimated the two columns it covers; `currency` was left alone and multiplied in again, because a dependency needs at least two remaining clauses. One `(mcv)` object on all three columns gave 9,997 and 1.
+
+> **Common mistake:** adding a statistics object for a new query without re-running EXPLAIN for the queries an older object fixed.
+
+## Q3. 5,000 for a day and for a month
+
+**Question:** why did PostgreSQL estimate 5,000 rows both for one day and for one month, and what are three ways to fix it?
+
+`date_trunc('day' | 'month', created_at) = constant` is an equality on an expression with no statistics, so the planner uses its default equality selectivity, 0.5% (`DEFAULT_EQ_SEL`): 0.005 × 1,000,000 = 5,000, whatever the unit. Real: 2,740 and 84,932. Fixes, in order of preference:
+
+| Fix | Month estimate |
+|---|---|
+| Rewrite as `created_at >= '2025-03-01' AND created_at < '2025-04-01'` | 86,459 (and the index on `created_at` applies) |
+| `CREATE STATISTICS … ON (date_trunc('month', created_at))` | 83,633 (84,800 on a re-check) |
+| Expression index on the same expression | statistics plus an access path |
+
+> **Common mistake:** expecting the column's statistics to apply to a function of the column. They describe the stored values, not the computed ones.
+
+## Q4. filtered = 100
+
+**Question:** MySQL's EXPLAIN shows `filtered: 100.00` for `DATE(created_at) = '2025-06-01'`. What does that mean, and what did a functional index change?
+
+`filtered` is the percentage of rows expected to survive the conditions not used for access. 100 means MySQL gives the function condition no selectivity at all and assumes every row passes. In the join with `customers` that made `orders` look unfiltered, so customers drove the join: 4,912 gold customers × 10 index lookups, 196 ms. The functional index `((CAST(created_at AS DATE)))` gave MySQL an index dive (2,740 rows) and an access path; orders drove the join and the query took 3.6–3.8 ms.
+
+> **Common mistake:** reading `filtered` as a measured value. Without an index or histogram on the expression, it is a convention, not a statistic.
+
+## Q5. Exactly 1 row after the load
+
+**Question:** right after loading 300,000 rows with a new status, PostgreSQL estimated 1 row. Why exactly 1, and what did the wrong estimate cost?
+
+Before the load the MCV list held all five statuses with frequencies adding up to 1.0. A value outside a complete MCV list gets the leftover frequency, which is zero, and a scan is never estimated below 1 row. The plan was built for one row: index scan, nested loop into `customers` (300,000 loops) and a sort for `GroupAggregate` that spilled (`external merge  Disk: 5304kB`): 1,203,332 buffers, median 310 ms. After `ANALYZE` (69 ms): 298,480 estimated, hash join and `HashAggregate`, 5,440 buffers, median 89 ms. With autovacuum on, the analyze came 33 s after the load.
+
+> **Common mistake:** trusting autovacuum to cover a load-then-query job. The query runs inside the gap, every time; put `ANALYZE` in the job.
+
+## Q6. MySQL statistics after the load
+
+**Question:** which MySQL statistics refreshed by themselves after the load, which did not, and which estimate source was always current?
+
+| Source | After the load |
+|---|---|
+| Table row count (persistent statistics) | refreshed in the background after more than 10% of rows changed: 300,022 → 1,294,601 within about 20 s |
+| Histogram on `status` | never refreshed: `refunded` stayed at 0.10% (real 23%) |
+| Index dive on `status` | read at plan time: 628,368 at once (about 2× high, but current) |
+
+> **Common mistake:** assuming `innodb_stats_auto_recalc` covers histograms. It covers InnoDB table and index statistics only.
+
+## Q7. The histogram that flips a join
+
+**Question:** a MySQL join drove from the wrong table because of a 10% guess. Which histogram fixed it, and why did a histogram on the other filter column not settle the plan?
+
+`c.tier = 'basic'` keeps 75% of customers; with no index and no histogram MySQL guessed 10% (9,942), so customers-first looked cheap (cost 64,096) and made 75,253 index lookups: 662–889 ms. A histogram on `tier` gave 74,846, which made customers-first cost 296,151 against 241,873 for orders-first. The order flipped and the query took a median 97 ms. A histogram on `amount` alone corrected the orders-first side (996 orders) but left customers-first wrongly cheap: 103,330 against 104,616, a near-tie that went both ways across runs.
+
+> **Common mistake:** declaring a plan fixed after one EXPLAIN. Check that the right plan wins by a clear margin, because MySQL costs also move with the buffer pool.
+
+## Q8. The trial that saw the wrong keys
+
+**Question:** why did MongoDB's trial pick the right index for 5 January and the wrong one for 1 January, and what fixed it for every day?
+
+The `status_1` index lists the 350,000 paid keys in record order, which here is date order, so its first keys are 1 January orders. For 1 January those first keys all matched: 101 results in 101 works, score 2.0002, against 35 results for `created_at_1`. The winner had no bounds on the date and read all 350,000 keys (median 138 ms) instead of 2,740 (3 ms). For 5 January the same first keys matched nothing, and `created_at_1` won. A compound index `{ status: 1, created_at: 1 }` bounds both fields: 959 keys for 959 results, median 3 ms, whatever the day.
+
+> **Common mistake:** testing a MongoDB query with one "typical" value. The trial depends on where the matches sit in each index, and the edges of the data (first day, newest tenant) behave differently.

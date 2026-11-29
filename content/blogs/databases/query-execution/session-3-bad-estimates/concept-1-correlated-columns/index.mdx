@@ -1,0 +1,395 @@
+---
+title: "Concept 1: Correlated columns"
+description: "Planners multiply the selectivity of each filter as if columns were independent. On a customers table where city and currency follow from country, PostgreSQL estimated 94 rows for 10,050, chose nested loops through two joins and touched 535,000 buffers (median 466 ms); CREATE STATISTICS fixed the estimate to 10,123, switched to hash joins and cut buffers to 28,900 (median 239 ms). Functional dependencies made a contradiction worse (11,757 for 0 rows) until MCV statistics gave 1. MySQL assumed 10% per unindexed equality (99 rows) and histograms did not help; a composite index's dive did. MongoDB has no estimate to get wrong: its trial counted the real work."
+type: "concept"
+tags: ["query-planner", "statistics", "estimates", "extended-statistics", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/planner-stats.html#PLANNER-STATS-EXTENDED"
+  - "https://www.postgresql.org/docs/17/sql-createstatistics.html"
+  - "https://www.postgresql.org/docs/17/multivariate-statistics-examples.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-statistics.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/range-optimization.html#equality-range-optimization"
+  - "https://www.mongodb.com/docs/manual/core/query-plans/"
+---
+
+<Tldr>
+A planner turns each filter into a fraction of rows (its **selectivity**) and, for `a AND b`, **multiplies** the fractions. That is right only if the columns are independent. Here `city` and `currency` follow from `country`, so `country = 'SG' AND city = 'Singapore' AND currency = 'SGD'` keeps 10% of customers, not 0.1%. **PostgreSQL** estimated **94** rows for **10,050**, picked nested loops for both joins and touched **535,000** buffers (median **466 ms**). `CREATE STATISTICS (dependencies)` raised the estimate to 10,123, the plan became two hash joins, and buffers fell to **28,900** (median **239 ms**). Dependencies do not fix a **contradiction** (`TH` + `Hanoi`): the estimate rose to 11,757 for 0 rows until **MCV** statistics gave 1. **MySQL** has no multi-column statistics: it assumed 10% per unindexed equality (99 rows), histograms gave 96, and only a **composite index** let it count (an index dive: 18,940). **MongoDB** keeps no statistics, so there is nothing to multiply: its trial run counted real keys and picked the index that finished first.
+</Tldr>
+
+## The data
+
+The Indexing dataset's `customers` table has `country` (40% VN, 30% TH, 10% each SG, MY, PH). This session adds two columns that depend on it, the way an address does: `city` (one to three cities per country) and `currency` (one per country). The lab prints the statements.
+
+| country | cities (customers) | currency |
+|---|---|---|
+| SG | Singapore (10,050) | SGD |
+| VN | Ho Chi Minh City (24,075), Hanoi (12,022), Da Nang (3,991) | VND |
+| TH | Bangkok (20,939), Chiang Mai (8,900) | THB |
+| MY | Kuala Lumpur (7,038), Penang (3,094) | MYR |
+| PH | Manila (6,972), Cebu (2,919) | PHP |
+
+| Term | Meaning |
+|---|---|
+| Selectivity | The fraction of rows a filter keeps, as the planner believes it |
+| Independence assumption | `sel(a AND b) = sel(a) × sel(b)`: true only if knowing `a` tells nothing about `b` |
+| Correlated columns | Columns where one predicts the other (`city` → `country`) |
+| Functional dependency | Every value of one column maps to one value of another; PostgreSQL measures how close the data is to that |
+| MCV list | Most common values (here: most common **combinations**) with their frequencies |
+| Contradiction | Filters that each match rows, but never together (`TH` and `Hanoi`) |
+| **✓ / ✗** | The estimate is close to / far from the real row count |
+
+## PostgreSQL
+
+The query: total item revenue from Singapore customers, through `orders` and `order_items`. Indexes: `orders (customer_id)` and `order_items (order_id)`. Parallel query was off (`max_parallel_workers_per_gather = 0`) so plans stay comparable.
+
+```sql
+SELECT count(*), sum(i.price * i.qty)
+FROM customers c
+JOIN orders o      ON o.customer_id = c.id
+JOIN order_items i ON i.order_id = o.id
+WHERE c.country = 'SG' AND c.city = 'Singapore' AND c.currency = 'SGD';
+```
+
+Each filter alone is estimated well (about 10%). Multiplied: 0.1033 × 0.1012 × 0.1033 × 100,000 ≈ **94**.
+
+<Flow
+  title="PostgreSQL: three dependent filters, with and without extended statistics"
+  height={400}
+  nodes={[
+    { id: 'q', label: 'WHERE SG + Singapore + SGD', sub: '3 equality filters', x: 20, y: 20, w: 240 },
+    { id: 'stats', label: 'Per-column stats', sub: 'pg_stats: ~10% each', x: 290, y: 20, w: 220 },
+    { id: 'ext', label: 'Extended stats', sub: 'pg_statistic_ext', x: 560, y: 20, w: 220 },
+    { id: 'est', label: 'Row estimate', sub: 'customers after filter', x: 290, y: 160, w: 220 },
+    { id: 'nl', label: 'Nested loop plan', sub: 'index probe per row', x: 20, y: 300, w: 240 },
+    { id: 'hj', label: 'Hash join plan', sub: 'scan + hash once', x: 290, y: 300, w: 220 },
+    { id: 'cost', label: 'Work done', sub: 'buffers, time', x: 560, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-stats', from: 'q', to: 'stats' },
+    { id: 'stats-ext', from: 'stats', to: 'ext' },
+    { id: 'stats-est', from: 'stats', to: 'est', label: 'multiply' },
+    { id: 'est-nl', from: 'est', to: 'nl' },
+    { id: 'est-hj', from: 'est', to: 'hj' },
+    { id: 'hj-cost', from: 'hj', to: 'cost' },
+  ]}
+  cases={[
+    {
+      title: 'No extended statistics',
+      path: 'per-column stats ✓ 10% each → multiply ✗ 94 rows (real 10,050) → nested loop ✗ 535k buffers',
+      summary: 'The estimate is 107× too low and the plan probes indexes 110,854 times.',
+      steps: [
+        {
+          title: 'Each column is estimated correctly',
+          note: 'pg_stats: country SG 0.1033, city Singapore 0.1012, currency SGD 0.1033. All three are right on their own.',
+          active: ['q', 'stats'],
+          edges: ['q-stats'],
+          subs: { stats: '✓ ~0.10 each' },
+        },
+        {
+          title: 'The product is wrong',
+          note: 'With no other information the planner multiplies: 0.1033 × 0.1012 × 0.1033 × 100,000 = 94 rows. The real answer is 10,050: every Singapore customer is SG and pays SGD.',
+          active: ['stats', 'est'],
+          edges: ['stats-est'],
+          subs: { est: '✗ 94 (real 10,050)' },
+        },
+        {
+          title: '94 customers: probe indexes',
+          note: 'For 94 customers, probing orders_customer_id_idx then order_items_order_id_idx is cheapest. Real run: 10,050 probes into orders, 100,804 into order_items, 535,000 buffers touched, median 466 ms over 7 runs.',
+          active: ['est', 'nl', 'cost'],
+          edges: ['est-nl'],
+          subs: { nl: '✗ 110,854 probes', cost: '535k buffers, 466 ms' },
+        },
+      ],
+    },
+    {
+      title: 'CREATE STATISTICS (dependencies)',
+      path: 'extended stats ✓ city → country 1.0 → estimate ✓ 10,123 → hash joins ✓ 28.9k buffers',
+      summary: 'The planner learns that the filters say the same thing.',
+      steps: [
+        {
+          title: 'Measure the dependencies',
+          note: 'ANALYZE stores a degree for each direction. city → country 1.0, currency → country 1.0, country → city only 0.10 (SG has one city, VN three).',
+          code: 'CREATE STATISTICS customers_geo (dependencies)\n  ON country, city, currency FROM customers;\nANALYZE customers;',
+          active: ['q', 'stats', 'ext'],
+          edges: ['q-stats', 'stats-ext'],
+          subs: { ext: '✓ city → country 1.0' },
+        },
+        {
+          title: 'Estimate 10,123',
+          note: 'Filters implied by another filter stop counting: the estimate is close to the city filter alone, 10,123 for 10,050.',
+          active: ['ext', 'stats', 'est'],
+          edges: ['stats-ext', 'stats-est'],
+          subs: { est: '✓ 10,123 (real 10,050)' },
+        },
+        {
+          title: 'Two hash joins',
+          note: 'Now 101,230 orders are expected, so hashing them once beats 100,000 index probes. Real run: 28,900 buffers, median 239 ms over 7 runs (alternating with the old plan on a copy of the table).',
+          active: ['est', 'hj', 'cost'],
+          edges: ['est-hj', 'hj-cost'],
+          subs: { hj: '✓ 2 hash joins', cost: '28.9k buffers, 239 ms' },
+        },
+      ],
+    },
+    {
+      title: 'A contradiction: TH + Hanoi',
+      path: 'per-column ✗ 3,528 → dependencies ✗ 11,757 → MCV list ✓ 1 (real 0)',
+      summary: 'Dependencies assume the combination exists; only an MCV list knows it never occurs.',
+      steps: [
+        {
+          title: 'Independent columns: 3,528',
+          note: 'TH 0.298 × Hanoi 0.12 × 100,000 = 3,528. Real: 0 rows. No Thai customer lives in Hanoi.',
+          code: "SELECT * FROM customers WHERE country = 'TH' AND city = 'Hanoi';",
+          active: ['q', 'stats', 'est'],
+          edges: ['q-stats', 'stats-est'],
+          subs: { est: '✗ 3,528 (real 0)' },
+        },
+        {
+          title: 'Dependencies: 11,757',
+          note: 'city → country is 1.0, so the planner drops the country filter as implied and keeps the city estimate: 11,757. Worse than before.',
+          active: ['ext', 'est'],
+          edges: ['stats-ext', 'stats-est'],
+          subs: { ext: 'dependencies only', est: '✗ 11,757 (real 0)' },
+        },
+        {
+          title: 'MCV statistics: 1',
+          note: "CREATE STATISTICS … (mcv, ndistinct) ON country, city stores the 10 real combinations. TH + Hanoi is not among them, so the estimate is 1 (the planner's minimum).",
+          code: 'CREATE STATISTICS customers_geo_mcv (mcv, ndistinct)\n  ON country, city FROM customers;',
+          active: ['ext', 'est'],
+          edges: ['stats-ext', 'stats-est'],
+          subs: { ext: '✓ 10 combinations', est: '✓ 1 (real 0)' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Query | Real rows | No extended stats | `dependencies` | `mcv, ndistinct` |
+|---|---|---|---|---|
+| SG + Singapore + SGD | 10,050 | ✗ 94 | ✓ 10,123 | — |
+| SG + Singapore | 10,050 | ✗ 1,050 | ✓ 10,117 | ✓ |
+| TH + Hanoi | 0 | ✗ 3,528 | ✗ 11,757 | ✓ 1 |
+| `GROUP BY country, city` (groups) | 10 | ✗ 50 (5 × 10) | — | ✓ 10 (`ndistinct`) |
+
+The join plan, measured 7 times each, alternating between the table with extended statistics and an identical copy without:
+
+| Plan | Estimate | Buffers touched | Execution time (median, range) |
+|---|---|---|---|
+| Nested loop → nested loop (no extended stats) | 94 customers | 535,198 | 466 ms (373–1,480) |
+| Hash join → hash join (`dependencies`) | 10,123 customers | 28,877 | 239 ms (210–781) |
+
+The buffers are stable from run to run; the times move with whatever else the shared server is doing. On a server where the probed pages are not cached, the nested loop's 535,000 page visits become random reads and the gap widens.
+
+### Two statistics objects on the same columns
+
+The two objects above were created one after the other. Once **both** exist, the three-filter query is estimated badly again: **963** rows for 10,050 (re-checked on the same table later in the session).
+
+| Statistics objects on `customers` | SG + Singapore + SGD (real 10,050) | TH + Hanoi (real 0) |
+|---|---|---|
+| `customers_geo (dependencies)` on all three only | ✓ 9,813 | ✗ 11,830 |
+| plus `customers_geo_mcv (mcv, ndistinct)` on `(country, city)` | ✗ 963 | ✓ 1 |
+| one `(mcv)` object on `(country, city, currency)` instead | ✓ 9,997 | ✓ 1 |
+
+PostgreSQL applies MCV statistics first and functional dependencies only to the clauses left over (from the PostgreSQL source, `statext_clauselist_selectivity`). The two-column MCV list covers `country` and `city`, about 0.098 for SG + Singapore. Only `currency` is left, and one clause on its own has nothing to depend on, so the planner multiplies by SGD's own frequency (0.098) again: 0.098 × 0.098 × 100,000 ≈ 963. One MCV object that covers every column the queries filter on gets both queries right. (The 9,813 and 11,830 differ a little from the 10,123 and 11,757 above because each `ANALYZE` reads a different random sample.)
+
+## MySQL InnoDB
+
+MySQL has **no multi-column statistics**. For a column with no index and no histogram it uses a fixed guess: 10% for an equality. With a histogram it uses the histogram, one column at a time, and still multiplies.
+
+<Flow
+  title="MySQL: where the 99 comes from, and what an index dive sees"
+  height={400}
+  nodes={[
+    { id: 'q', label: 'WHERE SG + Singapore + SGD', sub: 'columns not indexed', x: 20, y: 20, w: 240 },
+    { id: 'guess', label: 'Fixed guess', sub: '10% per equality', x: 290, y: 20, w: 220 },
+    { id: 'hist', label: 'Histograms', sub: 'one per column', x: 560, y: 20, w: 220 },
+    { id: 'est', label: 'filtered × rows', sub: 'EXPLAIN estimate', x: 290, y: 160, w: 220 },
+    { id: 'idx', label: 'Index dive', sub: '(country, city, currency)', x: 560, y: 160, w: 220 },
+    { id: 'plan', label: 'Join order', sub: 'customers first', x: 290, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-guess', from: 'q', to: 'guess' },
+    { id: 'guess-hist', from: 'guess', to: 'hist' },
+    { id: 'guess-est', from: 'guess', to: 'est', label: 'multiply' },
+    { id: 'idx-est', from: 'idx', to: 'est' },
+    { id: 'est-plan', from: 'est', to: 'plan' },
+  ]}
+  cases={[
+    {
+      title: 'No index on the filter columns',
+      path: 'fixed guess ✗ 10% × 3 → histograms ✗ still multiplied → estimate ✗ 96 (real 10,050)',
+      summary: 'Histograms make each factor exact and the product still wrong.',
+      steps: [
+        {
+          title: 'Fixed guesses',
+          note: 'EXPLAIN FORMAT=TREE: Filter (currency, city, country) rows=99.4 from a table scan of 99,416 rows: 0.1 × 0.1 × 0.1.',
+          active: ['q', 'guess', 'est'],
+          edges: ['q-guess', 'guess-est'],
+          subs: { est: '✗ 99 (real 10,050)' },
+        },
+        {
+          title: 'Histograms',
+          note: 'ANALYZE TABLE customers UPDATE HISTOGRAM ON country, city, currency WITH 32 BUCKETS. Each column is now exact (about 0.10), and the product is 95.6.',
+          active: ['guess', 'hist', 'est'],
+          edges: ['guess-hist', 'guess-est'],
+          subs: { hist: '✓ each ~0.10', est: '✗ 96 (real 10,050)' },
+        },
+        {
+          title: 'The plan does not change here',
+          note: 'With an index on orders.customer_id MySQL joins by index lookup whatever the estimate, customers first. EXPLAIN ANALYZE: 10,050 customers, 100,500 orders, 201,000 items, 521 ms. The estimate matters when it changes the join order (Session 4).',
+          active: ['est', 'plan'],
+          edges: ['est-plan'],
+          subs: { plan: 'nested loop, 521 ms' },
+        },
+      ],
+    },
+    {
+      title: 'A composite index on the filter columns',
+      path: 'index dive ✓ counts in the index: 18,940 (real 10,050) → TH + Hanoi ✓ 1 (real 0)',
+      summary: 'A dive reads the index pages for the exact key, so correlation is already inside the count.',
+      steps: [
+        {
+          title: 'Dive into (country, city, currency)',
+          note: 'CREATE INDEX customers_geo_idx ON customers (country, city, currency). The optimizer estimates the range SG/Singapore/SGD by reading the index: 18,940. Not exact (it extrapolates from the pages it reads), but the right order of magnitude.',
+          active: ['q', 'idx', 'est'],
+          edges: ['idx-est'],
+          subs: { est: '✓ 18,940 (real 10,050)' },
+        },
+        {
+          title: 'The contradiction is found',
+          note: "country = 'TH' AND city = 'Hanoi': the dive finds no entries and estimates 1. Without the index (IGNORE INDEX) the guess was 3,032.",
+          active: ['idx', 'est'],
+          edges: ['idx-est'],
+          subs: { est: '✓ 1 (real 0)' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Estimate source | SG + Singapore + SGD (real 10,050) | TH + Hanoi (real 0) |
+|---|---|---|
+| Fixed guesses (no index, no histogram) | ✗ 99 | — |
+| Histograms on each column | ✗ 96 | ✗ 3,032 |
+| Index dive on `(country, city, currency)` | ✓ 18,940 | ✓ 1 |
+
+## MongoDB
+
+MongoDB keeps **no statistics**. When a query has more than one usable index, it runs every candidate plan for a short **trial** and keeps the one that produced results with the least work (Session 1). Correlation cannot distort an estimate that does not exist. The test used indexes `{ country: 1 }` and `{ city: 1 }` on the same customers, with the same `city` and `currency` values.
+
+<Flow
+  title="MongoDB: the trial counts real keys"
+  height={380}
+  nodes={[
+    { id: 'q', label: 'find(country, city)', sub: 'two usable indexes', x: 20, y: 20, w: 220 },
+    { id: 'a', label: 'Plan A: country_1', sub: 'scan country keys', x: 290, y: 20, w: 220 },
+    { id: 'b', label: 'Plan B: city_1', sub: 'scan city keys', x: 560, y: 20, w: 220 },
+    { id: 'race', label: 'Trial', sub: '101 results or EOF', x: 290, y: 160, w: 220 },
+    { id: 'win', label: 'Winning plan', sub: 'cached for the shape', x: 290, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-a', from: 'q', to: 'a' },
+    { id: 'a-b', from: 'a', to: 'b' },
+    { id: 'a-race', from: 'a', to: 'race' },
+    { id: 'b-race', from: 'b', to: 'race' },
+    { id: 'race-win', from: 'race', to: 'win' },
+  ]}
+  cases={[
+    {
+      title: 'TH + Hanoi (no matches)',
+      path: 'plan A ✗ 12,023 keys, no EOF → plan B ✓ EOF after 12,022 keys → winner city_1, 0 rows',
+      summary: 'The plan that reaches the end of its keys first wins.',
+      steps: [
+        {
+          title: 'Run both plans in turns',
+          note: 'Neither plan finds a match, so neither reaches 101 results. Plan B runs out of Hanoi keys (12,022) and reports EOF; Plan A has 29,839 TH keys and is still going. A third candidate that intersects both indexes also ran.',
+          code: "db.customers.find({ country: 'TH', city: 'Hanoi' }).explain('allPlansExecution')",
+          active: ['q', 'a', 'b', 'race'],
+          edges: ['q-a', 'a-b', 'a-race', 'b-race'],
+          subs: { a: '✗ 12,023 works', b: '✓ EOF at 12,022' },
+        },
+        {
+          title: 'city_1 wins',
+          note: 'Winning plan: IXSCAN city_1, 0 returned, 12,022 keys examined. No estimate was involved, only counted work.',
+          active: ['race', 'win'],
+          edges: ['race-win'],
+          subs: { win: '✓ city_1, 0 rows' },
+        },
+      ],
+    },
+    {
+      title: 'SG + Singapore (10,050 matches)',
+      path: 'plan A ✓ 101 results in 101 works → plan B ✓ 101 in 101 → tie, country_1 kept → 10,050 keys',
+      summary: 'When every key matches, both plans are equally good and the tie is harmless.',
+      steps: [
+        {
+          title: 'Both plans match every key',
+          note: 'Every SG key is Singapore and every Singapore key is SG, so both plans produced 101 results in 101 works. The intersection plan produced 50.',
+          active: ['q', 'a', 'b', 'race'],
+          edges: ['q-a', 'a-b', 'a-race', 'b-race'],
+          subs: { a: '✓ 101 in 101', b: '✓ 101 in 101' },
+        },
+        {
+          title: 'Either is fine',
+          note: 'Winner country_1: 10,050 keys for 10,050 documents. The trial cannot be fooled by correlation; it can be fooled by something else (Concept 4).',
+          active: ['race', 'win'],
+          edges: ['race-win'],
+          subs: { win: '✓ country_1, 10,050' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Multi-column knowledge | `CREATE STATISTICS` (dependencies, ndistinct, mcv, expressions) | none; a composite index's dive counts combinations | not needed: no estimates |
+| SG + Singapore + SGD, default | ✗ 94 for 10,050 | ✗ 99 for 10,050 | trial: tie, 10,050 keys |
+| Fix | `dependencies` → 10,123 | index on the filter columns → 18,940 | — |
+| Contradiction TH + Hanoi | `mcv` → 1 (dependencies made it 11,757) | index dive → 1 | trial picked the shorter index |
+
+<Pitfall>
+`CREATE STATISTICS … (dependencies)` is not a general fix for "columns that go together". It assumes the combination in the query **exists** and only removes the double counting. For values that never occur together it made the estimate worse (11,757 for 0). Ask for `mcv` as well when queries combine specific values, and check the estimate with EXPLAIN after ANALYZE, every time.
+</Pitfall>
+
+## Real-world scenario: the Singapore campaign report
+
+A brand partner asks for revenue from Singapore customers paying in SGD. The report joins customers, orders and order items. In testing, with a few hundred customers per country, it runs in milliseconds. In production the planner estimates under a hundred customers and chooses nested loops; the report visits half a million pages and takes several times longer than the identical query on a market without the currency filter.
+
+| Fix | Effect in the lab |
+|---|---|
+| Drop the redundant filters (`currency` and `country` follow from `city`) | One filter, estimated from its own statistics: 10,117 |
+| `CREATE STATISTICS (dependencies)` on the address columns | 10,123; hash joins; 535k → 28.9k buffers |
+| MySQL: composite index on the filter columns | dive estimate 18,940 instead of 99 |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) | The dataset and containers |
+| Concept 2 | Expressions get fixed default selectivities; statistics on expressions fix those too |
+| Concept 3 | Statistics that were right yesterday |
+| [Concept 4](/blogs/databases/query-execution/session-3-bad-estimates/concept-4-histograms-and-trials) | MySQL histograms that change a join order, and a MongoDB trial that picks the wrong index |
+| [Session 4: join order](/blogs/databases/query-execution/session-4-join-planning/concept-1-join-order-search) | How a row count turns into a join order and a join method |
+
+## Key takeaways
+
+1. Planners multiply selectivities; correlated filters make the product too small, contradictory ones make it too large.
+2. PostgreSQL: 94 for 10,050 turned two joins into nested loops (535k buffers, median 466 ms); `CREATE STATISTICS (dependencies)` gave 10,123 and hash joins (28.9k buffers, 239 ms).
+3. Dependencies made a contradiction worse (11,757 for 0); `mcv` statistics gave 1. Two overlapping objects gave 963 for 10,050; one MCV object on all three columns gave 9,997 and 1.
+4. MySQL has no multi-column statistics: 10% guesses or per-column histograms, multiplied; an index on the filter columns lets it count instead.
+5. MongoDB has no estimates; its trial counted keys and picked the right index for both queries.
+
+## Check questions
+
+1. Write the arithmetic that produced PostgreSQL's estimate of 94.
+2. Why did the nested loop plan touch 535,000 buffers, and why were the times noisier than the buffers?
+3. Why did functional dependencies raise the TH + Hanoi estimate from 3,528 to 11,757?
+4. What does an MCV list on `(country, city)` store, and why does it fix the contradiction?
+5. Why didn't MySQL's histograms fix the estimate, and what did?
+6. Why can't correlation mislead MongoDB's planner in the same way?
+7. With both statistics objects in place, why was the SG + Singapore + SGD estimate 963?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-3-bad-estimates/concept-1-correlated-columns/answers">Worked answers to Q1–Q7</DeepDive>
