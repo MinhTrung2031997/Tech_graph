@@ -1,0 +1,363 @@
+---
+title: "Lab and session quiz: Embedding or referencing"
+description: "Add 200,000 product reviews to the course database sd in MongoDB and PostgreSQL, build three product shapes (embed all, reference, subset), measure product and order pages with and without $lookup indexes, fan-out updates of embedded copies, grow one document to the 16 MB limit, store reviews in buckets, and compare JSONB arrays with child tables in PostgreSQL."
+type: "how-to"
+tags: ["schema-design", "mongodb", "postgresql", "embedding", "jsonb", "lab"]
+status: "draft"
+sources:
+  - "https://www.mongodb.com/docs/manual/reference/limits/"
+  - "https://www.mongodb.com/docs/manual/reference/operator/aggregation/lookup/"
+  - "https://www.postgresql.org/docs/17/storage-toast.html"
+---
+
+<Tldr>
+Uses the database `sd` from the [Session 1 lab](/blogs/databases/schema-design/session-1-normalization/lab) (base seed in MongoDB and PostgreSQL) and `order_docs` from its Exercise 2d. Every script below is printed in full and was run as shown in a database named `sd12` on a laptop shared with other workloads; your times will differ, sizes, counts and error messages should not. The scripts run from the host with `docker cp file idx-mongo:/tmp/ && docker exec idx-mongo mongosh --quiet sd /tmp/file`.
+</Tldr>
+
+## Setup: reviews and three product shapes (Concept 1)
+
+`s2-reviews.js` creates `reviews` (product 1 has 20,000, the others about 90), `products_embed` (all reviews inside) and `products_subset` (10 newest + count + average). 1–2 minutes.
+
+```js
+// Session 2 data: 200,000 product reviews. Product 1 is a best-seller with 20,000 reviews;
+// the other reviews spread over products 2-2,000 (about 90 each). Text is 200 characters.
+db.reviews.drop();
+const t0 = Date.UTC(2026, 0, 1);
+const text = i => ('Review ' + i + ': ' + 'good value, fast delivery, would buy again. ').repeat(5).slice(0, 200);
+let batch = [];
+for (let r = 1; r <= 200000; r++) {
+  batch.push({ _id: r, product_id: r <= 20000 ? 1 : 2 + (r * 7919) % 1999, customer_id: 1 + (r * 104729) % 48001,
+               rating: 1 + (r * 7) % 5, text: text(r), created_at: new Date(t0 + r * 120000) });
+  if (batch.length === 5000) { db.reviews.insertMany(batch); batch = []; }
+}
+db.reviews.createIndex({ product_id: 1, created_at: -1 });
+
+// Shape A, embed everything: each product with all of its reviews.
+db.products_embed.drop();
+db.products.aggregate([
+  { $lookup: { from: 'reviews', localField: '_id', foreignField: 'product_id', as: 'reviews',
+               pipeline: [{ $sort: { created_at: 1 } }, { $project: { product_id: 0 } }] } },
+  { $out: 'products_embed' }], { allowDiskUse: true });
+
+// Shape C, subset pattern: the 10 newest reviews embedded, plus count and average; the rest in reviews.
+db.products_subset.drop();
+db.products.aggregate([
+  { $lookup: { from: 'reviews', localField: '_id', foreignField: 'product_id', as: 'recent',
+               pipeline: [{ $sort: { created_at: -1 } }, { $limit: 10 }, { $project: { product_id: 0 } }] } },
+  { $lookup: { from: 'reviews', localField: '_id', foreignField: 'product_id', as: 's',
+               pipeline: [{ $group: { _id: null, n: { $sum: 1 }, avg: { $avg: '$rating' } } }] } },
+  { $set: { review_count: { $first: '$s.n' }, rating_avg: { $first: '$s.avg' } } }, { $unset: 's' },
+  { $out: 'products_subset' }]);
+
+const size = (c, id) => db.getCollection(c).aggregate([{ $match: { _id: id } }, { $project: { b: { $bsonSize: '$$ROOT' } } }]).next().b;
+for (const c of ['products', 'products_embed', 'products_subset'])
+  print(c, 'product 1:', size(c, 1), 'B | product 2:', size(c, 2), 'B | avgObjSize', db.getCollection(c).stats().avgObjSize,
+        '| storage', db.getCollection(c).stats().storageSize);
+print('reviews', db.reviews.stats().avgObjSize, db.reviews.countDocuments({ product_id: 2 }));
+```
+
+Lab output (the `storage` figures are left out: right after the build WiredTiger had not yet flushed the new collections and reported 4096 bytes):
+
+```text
+products product 1: 344 B | product 2: 340 B | avgObjSize 351
+products_embed product 1: 5609248 B | product 2: 25364 B | avgObjSize 28180
+products_subset product 1: 3165 B | product 2: 3161 B | avgObjSize 3172
+reviews 290 90
+```
+
+## Exercise 1: read cost (Concept 2)
+
+```js
+// Product page: the product and its 10 newest reviews, four ways. ms per page, N pages per round, 3 rounds.
+const ways = {
+  'subset findOne': id => db.products_subset.findOne({ _id: id }),
+  'reference, 2 queries': id => [db.products.findOne({ _id: id }),
+                                 db.reviews.find({ product_id: id }).sort({ created_at: -1 }).limit(10).toArray()],
+  '$lookup, limit 10': id => db.products.aggregate([{ $match: { _id: id } },
+      { $lookup: { from: 'reviews', localField: '_id', foreignField: 'product_id', as: 'recent',
+                   pipeline: [{ $sort: { created_at: -1 } }, { $limit: 10 }] } }]).toArray(),
+  'embed all, $slice -10': id => db.products_embed.findOne({ _id: id }, { reviews: { $slice: -10 } }),
+};
+for (const [label, ids] of [['product 1 (20,000 reviews)', Array(300).fill(1)],
+                            ['products 2-2000 (about 90)', Array.from({ length: 2000 }, (_, i) => 2 + (i * 37) % 1999)]]) {
+  for (const [w, f] of Object.entries(ways)) {
+    const res = [];
+    for (let r = 0; r < 3; r++) { const t = Date.now(); for (const id of ids) f(id); res.push(((Date.now() - t) / ids.length).toFixed(3)); }
+    print(label, '|', w, '| ms per page:', res.join(' / '));
+  }
+}
+```
+
+Lab (ms per page, 3 rounds):
+
+| Page | subset | reference, 2 queries | `$lookup`, limit 10 | embed all + `$slice` |
+|---|---|---|---|---|
+| product 1 | 0.333 / 0.340 / 0.287 | 0.640 / 0.600 / 0.503 | 0.323 / 0.267 / 0.267 | 3.650 / 3.443 / 3.743 |
+| products 2–2,000 | 0.170 / 0.178 / 0.193 | 0.393 / 0.384 / 0.321 | 0.236 / 0.234 / 0.291 | 0.207 / 0.155 / 0.172 |
+
+The same `$lookup` against a copy of `reviews` without the index:
+
+```js
+db.reviews.aggregate([{ $out: 'reviews_noidx' }]);          // $out copies documents, not indexes
+const f = (coll, id) => db.products.aggregate([{ $match: { _id: id } },
+  { $lookup: { from: coll, localField: '_id', foreignField: 'product_id', as: 'recent',
+               pipeline: [{ $sort: { created_at: -1 } }, { $limit: 10 }] } }]).toArray();
+for (let r = 0; r < 3; r++) { const t = Date.now(); for (let i = 0; i < 20; i++) f('reviews_noidx', 2 + i * 37);
+  print('no index: ms per page', (Date.now() - t) / 20); }
+db.products.explain('executionStats').aggregate([{ $match: { _id: 2 } },
+  { $lookup: { from: 'reviews_noidx', localField: '_id', foreignField: 'product_id', as: 'recent' } }]).stages[1]
+```
+
+Lab: 40.4, 32.9, 34.3 ms per page; `totalDocsExamined: 200000`, `collectionScans: 1`, `indexesUsed: []`. Against `reviews`: 90 keys, 90 documents.
+
+## Exercise 2: update cost (Concept 3)
+
+Fan-out on `order_docs` (index on `lines.product_id` from Session 1):
+
+```js
+const ren = (filter, b, af) => { const t = Date.now();
+  const r = db.order_docs.updateMany(filter, { $set: { 'lines.$[l].product_name': b } }, { arrayFilters: [af] });
+  return r.modifiedCount + ' docs in ' + (Date.now() - t) + ' ms'; };
+// by the indexed reference, then back
+print(ren({ 'lines.product_id': 17 }, 'Rice crackers 200g', { 'l.product_id': 17 }));
+print(ren({ 'lines.product_id': 17 }, 'Haircare item 17', { 'l.product_id': 17 }));
+// by the copied value (no index), then back
+print(ren({ 'lines.product_name': 'Haircare item 17' }, 'Rice crackers 200g', { 'l.product_name': 'Haircare item 17' }));
+print(ren({ 'lines.product_name': 'Rice crackers 200g' }, 'Haircare item 17', { 'l.product_name': 'Rice crackers 200g' }));
+db.order_docs.updateMany({ 'customer.id': 7 }, { $set: { 'customer.phone': '0912345678' } })   // 9 documents
+```
+
+Lab: by id 251 ms cold, then 5–6 ms; by name 1,703 ms cold, then 152–165 ms; 533 documents each time. Phone: 9 documents, 0–3 ms. Set the phone back to `0900055433`.
+
+Adding a review three ways:
+
+```js
+// Adding a review, three ways. ms per review over 200 reviews, 3 rounds.
+let next = 1000000;
+const rev = pid => ({ _id: next++, product_id: pid, customer_id: 7, rating: 5, text: 'x'.repeat(200), created_at: new Date() });
+const ways = {
+  'reference: insertOne': pid => db.reviews.insertOne(rev(pid)),
+  'subset: insertOne + $push/$slice': pid => { const r = rev(pid); db.reviews.insertOne(r); const { product_id, ...e } = r;
+      db.products_subset.updateOne({ _id: pid }, { $push: { recent: { $each: [e], $position: 0, $slice: 10 } }, $inc: { review_count: 1 } }); },
+  'embed all: $push': pid => { const { product_id, ...e } = rev(pid); db.products_embed.updateOne({ _id: pid }, { $push: { reviews: e } }); },
+};
+for (const pid of [2, 1]) for (const [w, f] of Object.entries(ways)) {
+  const res = [];
+  for (let r = 0; r < 3; r++) { const t = Date.now(); for (let i = 0; i < 200; i++) f(pid); res.push(((Date.now() - t) / 200).toFixed(2)); }
+  print('product', pid, '|', w, '| ms per review:', res.join(' / '));
+}
+```
+
+Lab (ms per review, 3 rounds of 200):
+
+| | product 2 | product 1 |
+|---|---|---|
+| reference: insertOne | 0.68 / 0.21 / 0.20 | 0.14 / 0.12 / 0.12 |
+| subset: insertOne + `$push`/`$slice` | 0.80 / 0.39 / 0.34 | 0.30 / 0.33 / 0.27 |
+| embed all: `$push` | 0.47 / 0.52 / 0.40 | 7.40 / 11.16 / 13.45 |
+
+## Exercise 3: the 16 MB limit (Concept 4)
+
+```js
+// Grow one product document until it hits the 16 MB limit: steps of 1,000 reviews with $each, then single reviews.
+// At checkpoints, time 50 single-review $push operations.
+db.growth.drop(); db.growth2.drop();
+db.growth.insertOne({ _id: 1, name: 'Skincare item 1', reviews: [] });
+const rev = i => ({ review_id: i, customer_id: 7, rating: 5, text: 'x'.repeat(200), created_at: new Date() });
+const sizeMB = () => (db.growth.aggregate([{ $project: { b: { $bsonSize: '$$ROOT' } } }]).next().b / 1048576).toFixed(2);
+let n = 0; const cps = [1000, 5000, 10000, 20000, 30000, 40000, 50000];
+const timed = () => { const t = Date.now(); for (let i = 0; i < 50; i++) db.growth.updateOne({ _id: 1 }, { $push: { reviews: rev(++n) } });
+  print('reviews', n, '| doc', sizeMB(), 'MB | ms per single $push', ((Date.now() - t) / 50).toFixed(2)); };
+try {
+  while (true) {
+    db.growth.updateOne({ _id: 1 }, { $push: { reviews: { $each: Array.from({ length: 1000 }, (_, i) => rev(n + 1 + i)) } } });
+    n += 1000;
+    if (cps.length && n >= cps[0]) { cps.shift(); timed(); }
+  }
+} catch (e) { print('batch of 1,000 failed at', n, 'reviews,', sizeMB(), 'MB:', e.code, '-', e.message); }
+try { while (true) db.growth.updateOne({ _id: 1 }, { $push: { reviews: rev(++n) } }); }
+catch (e) { n--; print('single $push failed after', n, 'reviews,', sizeMB(), 'MB:', e.code, e.codeName, '-', e.message); }
+try { db.growth2.insertOne({ _id: 1, blob: 'x'.repeat(16 * 1024 * 1024) }); print('insert 16 MiB string ok?'); }
+catch (e) { print('insert:', e.code, e.codeName, '-', e.message); }
+```
+
+Lab (one of three runs; the timings of all three are in Concept 4):
+
+```text
+reviews 1050 | doc 0.29 MB | ms per single $push 2.64
+reviews 5100 | doc 1.39 MB | ms per single $push 2.46
+reviews 10150 | doc 2.77 MB | ms per single $push 2.64
+reviews 20200 | doc 5.52 MB | ms per single $push 5.06
+reviews 30250 | doc 8.27 MB | ms per single $push 7.20
+reviews 40300 | doc 11.02 MB | ms per single $push 10.02
+reviews 50350 | doc 13.77 MB | ms per single $push 12.76
+batch of 1,000 failed at 58350 reviews, 15.96 MB: 10334 - BSONObj size: 17022394 (0x103BDBA) is invalid. Size must be between 0 and 16793600(16MB) First element: _id: 1
+single $push failed after 58495 reviews, 16.00 MB: 10334  - Resulting document after update is larger than 16777216
+insert: 10334  - object to insert too large. size in bytes: 16777241, max size: 16777216
+```
+
+## Exercise 4: buckets (Concept 4)
+
+```js
+// Bucket pattern: reviews of a product in documents of at most 200, newest bucket found by an index.
+db.review_buckets.drop();
+db.review_buckets.createIndex({ product_id: 1, first_at: -1 });
+let t = Date.now();
+db.reviews.aggregate([{ $match: { product_id: { $in: [1, 2] }, _id: { $lt: 1000000 } } }, { $sort: { product_id: 1, created_at: 1 } },
+  { $group: { _id: '$product_id', all: { $push: { review_id: '$_id', customer_id: '$customer_id', rating: '$rating', text: '$text', created_at: '$created_at' } } } }
+]).forEach(p => {
+  const docs = [];
+  for (let i = 0; i < p.all.length; i += 200) {
+    const rs = p.all.slice(i, i + 200);
+    docs.push({ product_id: p._id, first_at: rs[0].created_at, count: rs.length, reviews: rs });
+  }
+  db.review_buckets.insertMany(docs);
+});
+print('built buckets in', Date.now() - t, 'ms:', db.review_buckets.countDocuments({ product_id: 1 }), 'for product 1,',
+      db.review_buckets.countDocuments({ product_id: 2 }), 'for product 2; avg bucket', db.review_buckets.stats().avgObjSize, 'B');
+// Add a review: push into the newest bucket that is not full, or start a new one (upsert).
+let next = 2000000;
+const add = pid => {
+  const r = { review_id: next++, customer_id: 7, rating: 5, text: 'x'.repeat(200), created_at: new Date() };
+  const res = db.review_buckets.updateOne({ product_id: pid, count: { $lt: 200 } },
+    { $push: { reviews: r }, $inc: { count: 1 }, $setOnInsert: { first_at: r.created_at } }, { upsert: true });
+  return res.upsertedCount;
+};
+for (const pid of [1, 2]) { const res = [];
+  for (let k = 0; k < 3; k++) { let ups = 0; t = Date.now(); for (let i = 0; i < 200; i++) ups += add(pid); res.push(((Date.now() - t) / 200).toFixed(2) + ' (' + ups + ' new)'); }
+  print('product', pid, 'add review ms:', res.join(' / ')); }
+// Read the 10 newest reviews: the newest bucket (and the one before if it holds fewer than 10).
+const page = pid => {
+  const bs = db.review_buckets.find({ product_id: pid }).sort({ first_at: -1 }).limit(2).toArray();
+  return bs.flatMap(b => b.reviews).sort((a, b) => b.created_at - a.created_at).slice(0, 10);
+};
+for (const pid of [1, 2]) { const res = [];
+  for (let k = 0; k < 3; k++) { t = Date.now(); for (let i = 0; i < 1000; i++) page(pid); res.push(((Date.now() - t) / 1000).toFixed(3)); }
+  print('product', pid, 'newest-10 page ms:', res.join(' / '), '| newest:', page(pid)[0].review_id); }
+```
+
+Lab:
+
+```text
+built buckets in 882 ms: 100 for product 1, 1 for product 2; avg bucket 56660 B
+product 1 add review ms: 0.38 (1 new) / 0.33 (1 new) / 0.27 (1 new)
+product 2 add review ms: 0.27 (1 new) / 0.24 (1 new) / 0.21 (1 new)
+product 1 newest-10 page ms: 2.447 / 2.410 / 2.824
+product 2 newest-10 page ms: 1.658 / 1.542 / 1.593
+```
+
+(The bucket build reads `reviews` with `_id` below 1,000,000, so the reviews added in Exercise 2 are not included.)
+
+## Exercise 5: PostgreSQL, JSONB arrays vs child tables (Concept 5)
+
+```sql
+-- Session 2, PostgreSQL: the same order model with lines as a JSONB array, and reviews as a child table vs a JSONB array.
+SET client_min_messages = warning;
+DROP TABLE IF EXISTS orders_json, reviews, products_json;
+CREATE TABLE orders_json AS
+SELECT o.*, (SELECT jsonb_agg(jsonb_build_object('line_no', ol.line_no, 'variant_id', ol.variant_id, 'qty', ol.qty,
+                                                  'unit_price', ol.unit_price) ORDER BY ol.line_no)
+             FROM order_lines ol WHERE ol.order_id = o.id) AS lines
+FROM orders o;
+ALTER TABLE orders_json ADD PRIMARY KEY (id);
+-- 200,000 reviews, same formula as the MongoDB collection: product 1 has 20,000, the rest about 90 each.
+CREATE TABLE reviews AS
+SELECT r AS id, CASE WHEN r <= 20000 THEN 1 ELSE 2 + (r * 7919) % 1999 END AS product_id,
+       (1 + (r::bigint * 104729) % 48001)::int AS customer_id, 1 + (r * 7) % 5 AS rating,
+       left(repeat('Review ' || r || ': good value, fast delivery, would buy again. ', 5), 200) AS text,
+       timestamptz '2026-01-01 00:00:00+00' + r * interval '120 seconds' AS created_at
+FROM generate_series(1, 200000) r;
+ALTER TABLE reviews ADD PRIMARY KEY (id);
+CREATE INDEX ON reviews (product_id, created_at DESC);
+CREATE TABLE products_json AS
+SELECT p.*, coalesce((SELECT jsonb_agg(jsonb_build_object('review_id', r.id, 'customer_id', r.customer_id, 'rating', r.rating,
+                                                          'text', r.text, 'created_at', r.created_at) ORDER BY r.created_at)
+                      FROM reviews r WHERE r.product_id = p.id), '[]') AS reviews
+FROM products p;
+ALTER TABLE products_json ADD PRIMARY KEY (id);
+VACUUM ANALYZE orders_json, reviews, products_json;
+SELECT 'orders_json' t, pg_size_pretty(pg_total_relation_size('orders_json')) total, pg_size_pretty(pg_relation_size('orders_json')) heap
+UNION ALL SELECT 'orders + order_lines', pg_size_pretty(pg_total_relation_size('orders') + pg_total_relation_size('order_lines')),
+                 pg_size_pretty(pg_relation_size('orders') + pg_relation_size('order_lines'))
+UNION ALL SELECT 'products_json', pg_size_pretty(pg_total_relation_size('products_json')), pg_size_pretty(pg_relation_size('products_json'))
+UNION ALL SELECT 'reviews', pg_size_pretty(pg_total_relation_size('reviews')), pg_size_pretty(pg_relation_size('reviews'));
+SELECT id, pg_column_size(reviews) AS stored_bytes, octet_length(reviews::text) AS text_bytes, jsonb_array_length(reviews) FROM products_json WHERE id IN (1, 2);
+SELECT avg(pg_column_size(lines))::int AS avg_lines_bytes FROM orders_json;
+```
+
+Lab: `orders_json` 143 MB heap / 151 MB total vs `orders` + `order_lines` 91 MB / 165 MB; product 1's reviews 6,224,304 bytes as text, 429,940 stored; average `lines` value 275 bytes.
+
+Writes, each inside `BEGIN … ROLLBACK`, 3 runs:
+
+```sql
+EXPLAIN (ANALYZE, WAL, COSTS OFF) UPDATE order_lines SET qty = 5 WHERE order_id = 123459 AND line_no = 2;     -- 289 B
+EXPLAIN (ANALYZE, WAL, COSTS OFF) UPDATE orders_json SET lines = jsonb_set(lines, '{1,qty}', '5') WHERE id = 123459;  -- 680 B
+EXPLAIN (ANALYZE, WAL, COSTS OFF) INSERT INTO reviews VALUES (300001, 1, 7, 5, repeat('x', 200), now());     -- 423 B, 0.08-0.27 ms
+EXPLAIN (ANALYZE, WAL, COSTS OFF) UPDATE products_json SET reviews = reviews || jsonb_build_object('review_id', 300001,
+  'customer_id', 7, 'rating', 5, 'text', repeat('x', 200), 'created_at', now()) WHERE id = 1;               -- 471 KB, 33-49 ms
+-- the same append for id = 2: 4.1 kB, 0.26-0.71 ms
+```
+
+Reads and queries:
+
+```sql
+-- one order, 20,000 times inside the server
+CREATE OR REPLACE FUNCTION bench_order(kind text, n int DEFAULT 20000) RETURNS numeric LANGUAGE plpgsql AS $$
+DECLARE t0 timestamptz; v_id bigint; r record;
+BEGIN
+  t0 := clock_timestamp();
+  FOR i IN 1..n LOOP
+    v_id := 1 + (i::bigint * 104729) % 400000;
+    IF kind = 'child' THEN
+      FOR r IN SELECT o.external_order_id, o.status, ol.line_no, ol.variant_id, ol.qty, ol.unit_price
+               FROM orders o JOIN order_lines ol ON ol.order_id = o.id WHERE o.id = v_id LOOP END LOOP;
+    ELSIF kind = 'jsonb' THEN
+      FOR r IN SELECT external_order_id, status, lines FROM orders_json WHERE id = v_id LOOP END LOOP;
+    ELSE   -- jsonb, expanded to one row per line like the child-table query
+      FOR r IN SELECT o.external_order_id, o.status, l.* FROM orders_json o,
+                      jsonb_to_recordset(o.lines) AS l(line_no int, variant_id int, qty int, unit_price numeric)
+               WHERE o.id = v_id LOOP END LOOP;
+    END IF;
+  END LOOP;
+  RETURN round(extract(epoch FROM clock_timestamp() - t0) * 1e6 / n, 1);
+END $$;
+SELECT bench_order('child'), bench_order('jsonb'), bench_order('expand');   -- 5 runs: 10.5-25.6, 5.2-7.6, 6.2-6.7 µs
+-- top SKUs (median of 5, max_parallel_workers_per_gather = 0)
+SELECT (l->>'variant_id')::int, sum((l->>'qty')::int) FROM orders_json, jsonb_array_elements(lines) l
+GROUP BY 1 ORDER BY 2 DESC LIMIT 10;                                                                  -- 294 ms
+SELECT variant_id, sum(qty) FROM order_lines GROUP BY 1 ORDER BY 2 DESC LIMIT 10;                     -- 77 ms
+-- containment
+CREATE INDEX orders_json_lines_gin ON orders_json USING gin (lines jsonb_path_ops);                   -- 12 MB
+SELECT count(*) FROM orders_json WHERE lines @> '[{"variant_id": 49}]';                              -- 200, 0.84 ms
+SELECT count(DISTINCT order_id) FROM order_lines WHERE variant_id = 49;                               -- 200, 0.81 ms
+-- constraints
+BEGIN;
+UPDATE orders_json SET lines = lines || '[{"line_no": 5, "variant_id": 999999, "qty": -3, "unit_price": "abc"}]' WHERE id = 123459;
+INSERT INTO order_lines VALUES (123459, 5, 999999, -3, 100);   -- ERROR: ... violates foreign key constraint "order_lines_variant_id_fkey"
+ROLLBACK;
+```
+
+## Cleanup
+
+```js
+// MongoDB: keep reviews if later sessions want it
+['products_embed', 'products_subset', 'reviews_noidx', 'growth', 'growth2', 'review_buckets'].forEach(c => db.getCollection(c).drop())
+```
+
+```sql
+-- PostgreSQL
+DROP TABLE IF EXISTS orders_json, products_json, reviews;
+```
+
+## Session quiz
+
+1. Which data in the marketplace would you embed, which would you reference, and which deserves the subset or extended reference pattern?
+2. A product page reads the 10 newest reviews. Rank the four shapes measured by read cost for the best-seller and explain the slowest.
+3. What does a `$lookup` without an index on `foreignField` cost, and how do you detect it?
+4. Renaming product 17 in `order_docs` took 5–6 ms one way and 152–165 ms the other. What is the difference, and what rule follows for embedded copies?
+5. Why did adding a review to the best-seller cost 7.4–13.5 ms when embedded and 0.27–0.39 ms with the subset pattern?
+6. What exactly happens when an embedded array reaches the 16 MB limit, and what are the two error messages?
+7. When is the bucket pattern a better choice than the subset pattern, and when worse?
+8. In PostgreSQL, when is a JSONB array a better choice than a child table, and what did the lab show it cannot do?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-2-embed-or-reference/lab/answers">Answers to the session quiz</DeepDive>

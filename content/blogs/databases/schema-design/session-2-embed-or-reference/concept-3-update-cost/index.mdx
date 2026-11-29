@@ -1,0 +1,201 @@
+---
+title: "Concept 3: Update cost: fan-out to embedded copies"
+description: "What each shape costs to write in MongoDB 8.0. Renaming a product copied into 533 order documents took 5–6 ms through an index on lines.product_id and 152–165 ms without one; renaming a brand copied into 53,334 documents took 0.5–1.5 s and stopped half-way under a time limit; a customer's phone in 9 orders took 0–3 ms. Adding a review cost 0.12–0.21 ms as a referenced document, 0.27–0.39 ms with the subset pattern, and 7.4–13.5 ms when pushed into a 5.6 MB embedded array."
+type: "concept"
+tags: ["schema-design", "mongodb", "embedding", "updates", "fan-out"]
+status: "draft"
+sources:
+  - "https://www.mongodb.com/docs/manual/reference/method/db.collection.updateMany/"
+  - "https://www.mongodb.com/docs/manual/reference/operator/update/positional-filtered/"
+  - "https://www.mongodb.com/docs/manual/reference/operator/update/slice/"
+---
+
+<Tldr>
+Every embedded copy is a write you owe when the original changes. The cost is the number of copies times the cost of finding and rewriting each document. A **product name** copied into 533 orders: `updateMany` with `arrayFilters` took **5–6 ms** when the filter used the index on `lines.product_id`, **152–165 ms** when it filtered on the copied name (collection scan of 400,000 documents), and 251 ms / 1,703 ms on the first, cold run. A **brand name** in 53,334 orders: **505–1,510 ms**, not atomic as a set (Session 1 showed 12,398–17,981 renamed when it was stopped). A **customer phone** in 9 orders: 0–3 ms. The normalized originals took about 1 ms (`products.updateOne`). For a growing list the cost moves to every insert: a new review cost **0.12–0.21 ms** as its own document, **0.27–0.39 ms** with the subset pattern (insert plus `$push` with `$slice: 10` into the product), and **7.4–13.5 ms** pushed into the best-seller's 5.6 MB embedded array, because the whole document is rewritten. Fan-out is fine for snapshots (never updated) and for small, rare fan-outs; index the copied reference, make the update idempotent, and avoid embedding anything that is both widely copied and often changed.
+</Tldr>
+
+## Fan-out
+
+| Term | Meaning |
+|---|---|
+| Fan-out | The number of documents holding a copy of one fact |
+| `arrayFilters` | Selects which array elements `$[l]` updates, e.g. only lines of product 17 |
+| Idempotent update | Running it twice has the same effect as once; safe to retry after a partial failure |
+| Document rewrite | WiredTiger writes a new version of the whole document for any change to it |
+
+| Change (on `order_docs`, 400,000 orders) | Copies | Filter | Time (3 runs) | Normalized original |
+|---|---|---|---|---|
+| Customer 7's phone | 9 documents | `customer.id` (indexed) | 0–3 ms | `customers`: 1 document |
+| Product 17's name | 533 documents | `lines.product_id` (indexed) | **5–6 ms** (cold: 251 ms) | `products.updateOne`: 1 ms |
+| Product 17's name | 533 documents | `lines.product_name` (not indexed) | **152–165 ms** (cold: 1,703 ms) | |
+| Brand Lotus Leaf | 53,334 documents | `lines.brand_name` (not indexed) | **505–1,510 ms** (6 runs) | `brands.updateOne`: 9 ms |
+
+<Flow
+  title="MongoDB: renaming a product copied into order lines"
+  height={360}
+  nodes={[
+    { id: 'app', label: 'Admin request', sub: 'rename product 17', x: 20, y: 20, w: 200 },
+    { id: 'prod', label: 'products', sub: '1 document', x: 20, y: 180, w: 200 },
+    { id: 'idx', label: 'Index lines.product_id', sub: 'multikey', x: 300, y: 20, w: 220 },
+    { id: 'scan', label: 'Collection scan', sub: '400,000 documents', x: 300, y: 180, w: 220 },
+    { id: 'docs', label: 'order_docs', sub: '533 documents to change', x: 580, y: 100, w: 200 },
+  ]}
+  edges={[
+    { id: 'app-prod', from: 'app', to: 'prod', label: 'updateOne' },
+    { id: 'app-idx', from: 'app', to: 'idx', label: 'by id' },
+    { id: 'idx-docs', from: 'idx', to: 'docs', label: '533' },
+    { id: 'prod-scan', from: 'prod', to: 'scan', quiet: true },
+    { id: 'scan-docs', from: 'scan', to: 'docs', label: '533' },
+  ]}
+  cases={[
+    {
+      title: 'Normalized: one document',
+      path: 'products ✓ 1 document, 1 ms → order_docs ✗ untouched',
+      summary: 'Orders that store product_id show the new name on their next read.',
+      steps: [
+        {
+          title: 'updateOne',
+          note: '1 ms. Orders that reference products by id pick the new name up through $lookup (Concept 2), at about 0.2 ms per order page.',
+          code: "db.products.updateOne({ _id: 17 }, { $set: { name: 'Rice crackers 200g' } })",
+          active: ['app', 'prod'],
+          edges: ['app-prod'],
+          subs: { prod: '✓ 1 doc, 1 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Embedded copies, found by index',
+      path: 'index lines.product_id ✓ 533 entries → order_docs ✓ 533 documents rewritten → 5–6 ms',
+      summary: 'Small fan-out plus an index on the reference: cheap.',
+      steps: [
+        {
+          title: 'updateMany with arrayFilters',
+          note: 'The filter and the arrayFilter both use product_id, which the copies keep next to the name. 533 documents modified in 5–6 ms on warm runs; the first run, with the documents not yet in cache, took 251 ms.',
+          code: "db.order_docs.updateMany({ 'lines.product_id': 17 },\n  { $set: { 'lines.$[l].product_name': 'Rice crackers 200g' } },\n  { arrayFilters: [{ 'l.product_id': 17 }] })",
+          active: ['app', 'idx', 'docs'],
+          edges: ['app-idx', 'idx-docs'],
+          subs: { idx: '✓ 533 entries', docs: '✓ 533 docs, 5–6 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Embedded copies, found by the copied value',
+      path: 'no index on lines.product_name → collection scan ✗ 400,000 documents → 533 rewritten → 152–165 ms',
+      summary: 'Copying the name without its id makes every fan-out a scan.',
+      steps: [
+        {
+          title: 'Filter on the name',
+          note: "Same 533 documents, found by scanning: 152–165 ms warm, 1,703 ms cold. This is what happens when an embedded copy keeps only the display value (product_name) and not the reference (product_id). The brand rename had this shape: 53,334 documents in 505–1,510 ms.",
+          code: "db.order_docs.updateMany({ 'lines.product_name': 'Haircare item 17' },\n  { $set: { 'lines.$[l].product_name': 'Rice crackers 200g' } },\n  { arrayFilters: [{ 'l.product_name': 'Haircare item 17' }] })",
+          active: ['app', 'prod', 'scan', 'docs'],
+          edges: ['prod-scan', 'scan-docs'],
+          subs: { scan: '✗ 400,000 scanned', docs: '✓ 533 docs, 152–165 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Writes to a growing list
+
+<Flow
+  title="MongoDB: adding one review"
+  height={340}
+  nodes={[
+    { id: 'app', label: 'New review', sub: '200-character text', x: 20, y: 20, w: 200 },
+    { id: 'rev', label: 'reviews', sub: '290 B per document', x: 300, y: 20, w: 200 },
+    { id: 'sub', label: 'products_subset', sub: 'recent: 10 newest', x: 580, y: 20, w: 200 },
+    { id: 'emb', label: 'products_embed', sub: 'product 1: 5.6 MB', x: 300, y: 200, w: 200 },
+    { id: 'res', label: 'Cost per review', sub: 'ms', x: 580, y: 200, w: 200 },
+  ]}
+  edges={[
+    { id: 'app-rev', from: 'app', to: 'rev', label: 'insertOne' },
+    { id: 'rev-sub', from: 'rev', to: 'sub', label: '$push $slice' },
+    { id: 'app-emb', from: 'app', to: 'emb', label: '$push' },
+    { id: 'emb-res', from: 'emb', to: 'res' },
+    { id: 'sub-res', from: 'sub', to: 'res' },
+  ]}
+  cases={[
+    {
+      title: 'Reference and subset',
+      path: 'reviews ✓ insert 290 B: 0.12–0.21 ms → products_subset ✓ $push + $slice: total 0.27–0.39 ms',
+      summary: 'Two small writes; the product document stays the same size.',
+      steps: [
+        {
+          title: 'Insert the review',
+          note: '200 reviews per round, 3 rounds: 0.12–0.21 ms each (a cold first round for product 2: 0.68 ms).',
+          code: 'db.reviews.insertOne({ _id: 1000000, product_id: 1, customer_id: 7, rating: 5, text: …, created_at: new Date() })',
+          active: ['app', 'rev'],
+          edges: ['app-rev'],
+          subs: { rev: '✓ 0.12–0.21 ms' },
+        },
+        {
+          title: 'Keep the subset current',
+          note: '$push with $position: 0 and $slice: 10 adds the review at the front and drops the oldest of the ten, so the document stays at about 3.2 kB; $inc keeps the count. Both writes together: 0.27–0.39 ms. They are two operations: if the second fails, the subset misses one review until it is rebuilt from reviews.',
+          code: "db.products_subset.updateOne({ _id: 1 }, { $push: { recent: { $each: [review], $position: 0, $slice: 10 } },\n                                          $inc: { review_count: 1 } })",
+          active: ['rev', 'sub', 'res'],
+          edges: ['rev-sub', 'sub-res'],
+          subs: { sub: '✓ stays 3.2 kB', res: '0.27–0.39 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Embed everything',
+      path: 'products_embed ✓ $push into a 5.6 MB document → whole document rewritten → 7.4–13.5 ms',
+      summary: 'A small change to a large document costs the large document.',
+      steps: [
+        {
+          title: '$push to the best-seller',
+          note: 'Product 1: 7.40, 11.16, 13.45 ms per review (rounds of 200). Product 2, whose document is 25 kB: 0.40–0.52 ms. The cost tracks document size: WiredTiger writes a new version of the whole document, the journal and the oplog (on a replica set) record it, and the cache holds both versions until eviction. Concept 4 follows the curve to the 16 MB limit.',
+          code: 'db.products_embed.updateOne({ _id: 1 }, { $push: { reviews: review } })',
+          active: ['app', 'emb', 'res'],
+          edges: ['app-emb', 'emb-res'],
+          subs: { emb: '✗ 5.6 MB rewritten', res: '7.4–13.5 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Rules for fan-out
+
+| Copy | Fan-out | Changes | Verdict |
+|---|---|---|---|
+| Product name and price in order lines, as at purchase | ~500 | never (snapshot) | embed; no updates owed |
+| Customer phone in that customer's orders | ~9 | rarely; and it should be a snapshot | embed as a snapshot |
+| Brand name in every order line | ~53,000 | rarely, but a rename is a big job | reference, or accept a slow, idempotent batch job |
+| Stock or price per marketplace in product pages | 1 per product, but changes constantly | constantly | reference |
+
+<Pitfall>
+Copying a display value without its id. `lines.brand_name` without `brand_id` meant the brand rename had to find its 53,334 documents by scanning for the old name, and a typo fixed in one place cannot be found again by value. Always embed the reference next to the copy (`{ brand_id, brand_name }`), index the reference if you plan to fan out, and filter the update on the id.
+</Pitfall>
+
+## Real-world scenario: the rebrand
+
+A brand partner renames a product line from "Lotus Leaf" to "Lotus Leaf Organics" and wants every order history, invoice and report to show it from Monday. Invoices are legal documents: they keep the name at the time of sale, so their snapshots must not change. Reports should group by brand id and show the current name through a lookup. The only fan-out left is the cached `brand_name` in `order_docs` used by the order history screen; run it as an idempotent `updateMany` by `lines.brand_id` in batches overnight, and re-run it until it modifies 0 documents.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 4 | The cost of writing to documents that keep growing |
+| [Session 1, Concept 2](/blogs/databases/schema-design/session-1-normalization/concept-2-anomalies) | What an interrupted fan-out leaves behind |
+| [Session 1, Concept 5](/blogs/databases/schema-design/session-1-normalization/concept-5-keeping-copies-correct) | Rules for keeping copies correct |
+
+## Key takeaways
+
+1. Fan-out cost is copies × cost to find and rewrite each one: 533 copies took 5–6 ms through an index and 152–165 ms without one.
+2. Embed the reference next to every copied value, and index it if the copy will ever be updated.
+3. A growing embedded array makes every insert pay for the whole document: 7.4–13.5 ms per review at 5.6 MB vs 0.27–0.39 ms with the subset pattern.
+4. Snapshots owe no fan-out; caches do. Decide which each copy is.
+
+## Check questions
+
+1. Why was the product rename 30 times faster when filtered on `lines.product_id`?
+2. Why was the first run of each rename so much slower than the others?
+3. The subset pattern needs two writes per review. What happens if the second one fails, and how do you repair it?
+4. Why did a `$push` to product 1 take 7.4–13.5 ms but to product 2 only 0.40–0.52 ms?
+5. Which copies in `order_docs` owe no fan-out at all?
+6. Design the brand rename so that it can be stopped and resumed safely.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-2-embed-or-reference/concept-3-update-cost/answers">Worked answers to Q1–Q6</DeepDive>
