@@ -1,0 +1,315 @@
+---
+title: "Concept 4: MySQL join order, hints and hash join"
+description: "MySQL searches join orders depth-first, extending partial plans table by table and pruning those that already cost more than the best complete plan. For the three-table report it read orders by date first: median 22 ms. STRAIGHT_JOIN in the written order scanned all order items: 877 ms; JOIN_ORDER(c, o, i): 64 ms. Planning a 14-table report took 55 ms at the default optimizer_search_depth = 62, 25 ms at 0 (automatic), 516 ms without pruning; depth 1 planned the 8-table report in 0.6 ms, and that plan did not finish in 10 seconds. With no usable index on either side, MySQL 8.4 used a hash join: 245 ms, against 26 ms with the index and 799 ms with a nested loop on the other index."
+type: "concept"
+tags: ["query-planner", "joins", "join-order", "hints", "hash-join", "mysql"]
+status: "draft"
+sources:
+  - "https://dev.mysql.com/doc/refman/8.4/en/controlling-query-plan-evaluation.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-hints.html#optimizer-hints-join-order"
+  - "https://dev.mysql.com/doc/refman/8.4/en/join.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/hash-joins.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-tracing.html"
+---
+
+<Tldr>
+MySQL does not use dynamic programming. It builds join orders **depth-first**: it picks a first table, extends the partial plan one table at a time, and abandons a partial plan as soon as it costs more than the best complete plan found so far. **`optimizer_search_depth`** (default 62) limits how many tables ahead each step looks. **`optimizer_prune_level = 1`** (default) also skips extensions that heuristics consider hopeless. For the three-table report the optimizer started from `orders` by date: median **22 ms**. The written order with **`STRAIGHT_JOIN`** scanned all 2,000,000 order items: **877 ms**. The hint **`JOIN_ORDER(c, o, i)`** forced a plausible but worse order: **64 ms**. For a 14-table report, planning took **55 ms** at depth 62, **25 ms** at depth 0 (automatic) and **516 ms** with pruning off. At **depth 1** the 8-table report was planned in 0.6 ms, with a plan that cross-joined lookup tables that have no condition between them. The query was stopped after **10 s**. With no usable index on either side of a join, MySQL 8.4 runs a **hash join** (245 ms). With the index it used an index nested loop (26 ms); with only the primary key of `orders` usable, a nested loop over all order items (799 ms).
+</Tldr>
+
+## How MySQL searches
+
+| Term | Meaning |
+|---|---|
+| Greedy / depth-first search | Extend a partial plan (prefix of tables) one table at a time; drop it when its cost exceeds the best complete plan |
+| `optimizer_search_depth` | How many tables ahead each step searches exhaustively (default 62 = all; 0 = chosen automatically; 1 = pure greedy) |
+| `optimizer_prune_level` | 1 (default): skip partial plans that heuristics judge not promising; 0: exhaustive |
+| `STRAIGHT_JOIN` | Join keyword (or `SELECT STRAIGHT_JOIN`) that reads the left table before the right one |
+| `JOIN_ORDER`, `JOIN_PREFIX`, `JOIN_SUFFIX`, `JOIN_FIXED_ORDER` | Optimizer hints in `/*+ … */` that fix all or part of the order |
+| Index nested loop | For each outer row, an index lookup in the inner table (`Index lookup on …` in EXPLAIN) |
+| Hash join | Build a hash table on one input, scan the other (`Inner hash join` in EXPLAIN); used when no index serves the join |
+| **✓ / ✗** | Plan close to / far from the fastest one measured |
+
+Times are `EXPLAIN ANALYZE` totals, medians of 5 unless noted, on a server shared with other databases. MySQL's costs change a little between runs because they depend on how much of each table is in the buffer pool (Session 1); the ranges show that. MySQL's `orders.customer_id` uses a different formula than PostgreSQL's, so the counts differ slightly: 938 orders and 1,876 items in the report.
+
+## Join order and hints
+
+```sql
+SELECT count(*), sum(i.price * i.qty)
+FROM order_items i JOIN orders o ON o.id = i.order_id JOIN customers c ON c.id = o.customer_id
+WHERE c.tier = 'gold' AND o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08';
+```
+
+<Flow
+  title="MySQL: the order the optimizer finds, and two orders forced on it"
+  height={400}
+  nodes={[
+    { id: 'q', label: 'items, orders, customers', sub: 'JOINs written in this order', x: 20, y: 20, w: 240 },
+    { id: 'search', label: 'Depth-first search', sub: '9 partial plans traced', x: 290, y: 20, w: 220 },
+    { id: 'hintsrc', label: 'Optimizer hint', sub: '/*+ JOIN_ORDER(c, o, i) */', x: 560, y: 20, w: 220 },
+    { id: 'sj', label: 'i → o → c', sub: 'STRAIGHT_JOIN', x: 20, y: 160, w: 240 },
+    { id: 'best', label: 'o → c → i', sub: 'chosen by the search', x: 290, y: 160, w: 220 },
+    { id: 'hint', label: 'c → o → i', sub: 'forced by the hint', x: 560, y: 160, w: 220 },
+    { id: 'run', label: 'EXPLAIN ANALYZE', sub: 'median of 5', x: 290, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-search', from: 'q', to: 'search' },
+    { id: 'search-hintsrc', from: 'search', to: 'hintsrc' },
+    { id: 'q-sj', from: 'q', to: 'sj' },
+    { id: 'search-best', from: 'search', to: 'best' },
+    { id: 'hintsrc-hint', from: 'hintsrc', to: 'hint' },
+    { id: 'sj-run', from: 'sj', to: 'run' },
+    { id: 'best-run', from: 'best', to: 'run' },
+    { id: 'hint-run', from: 'hint', to: 'run' },
+  ]}
+  cases={[
+    {
+      title: 'The optimizer chooses',
+      path: 'search ✓ orders by date first → customers by primary key → items by index ✓ median 22 ms',
+      summary: 'The written order is ignored; the cheapest prefix wins.',
+      steps: [
+        {
+          title: 'Depth-first search',
+          note: 'The optimizer trace (optimizer_trace = enabled=on) lists 9 plan prefixes for three tables. The best complete plan bounds the rest: a prefix that already costs more is dropped.',
+          active: ['q', 'search'],
+          edges: ['q-search'],
+          subs: { search: '9 prefixes' },
+        },
+        {
+          title: 'orders → customers → order_items',
+          note: 'Index range scan on orders_created_at_idx (19,178 rows, 36,288 estimated), primary-key lookup of each customer with the gold filter (938 left), index lookup on order_items_order_id_idx (1,876 items). Cost 52,436–62,771 across runs.',
+          active: ['search', 'best'],
+          edges: ['search-best'],
+          subs: { best: '✓ cost ~52k–63k' },
+        },
+        {
+          title: 'Run',
+          note: '20.7–41.2 ms, median 21.6 over 5 runs.',
+          active: ['best', 'run'],
+          edges: ['best-run'],
+          subs: { run: '✓ median 22 ms' },
+        },
+      ],
+    },
+    {
+      title: 'STRAIGHT_JOIN in the written order',
+      path: 'no search ✗ order_items first: table scan of 2,000,000 → orders by PK → customers ✗ median 877 ms',
+      summary: 'STRAIGHT_JOIN turns the text order into the plan.',
+      steps: [
+        {
+          title: 'Force the text order',
+          note: 'Each JOIN replaced by STRAIGHT_JOIN: order_items must be read before orders, orders before customers.',
+          code: 'FROM order_items i STRAIGHT_JOIN orders o ON o.id = i.order_id\n                  STRAIGHT_JOIN customers c ON c.id = o.customer_id',
+          active: ['q', 'sj'],
+          edges: ['q-sj'],
+          subs: { sj: '✗ cost 1.5–2.1 million' },
+        },
+        {
+          title: 'Run',
+          note: 'Table scan of 2,000,000 order items, 2,000,000 primary-key lookups into orders to apply the date filter (38,356 pass), then customers. 812–900 ms, median 877 over 3 runs.',
+          active: ['sj', 'run'],
+          edges: ['sj-run'],
+          subs: { run: '✗ median 877 ms' },
+        },
+      ],
+    },
+    {
+      title: 'JOIN_ORDER(c, o, i)',
+      path: 'hint ✓ fixes the order → customers scan (4,912 gold) → orders by customer_id ✗ median 64 ms',
+      summary: 'A hint is obeyed even when it is worse than the optimizer\'s choice.',
+      steps: [
+        {
+          title: 'Hint the order',
+          note: 'JOIN_ORDER names the tables (by alias) in the order to join them. Other choices (indexes, methods) are still the optimizer\'s.',
+          code: 'SELECT /*+ JOIN_ORDER(c, o, i) */ count(*), sum(i.price * i.qty) FROM order_items i JOIN orders o …',
+          active: ['q', 'search', 'hintsrc', 'hint'],
+          edges: ['q-search', 'search-hintsrc', 'hintsrc-hint'],
+          subs: { hint: 'cost 57k–76k' },
+        },
+        {
+          title: 'Run',
+          note: 'Scan customers (4,912 gold), 4,912 index lookups on orders_customer_id_idx with the date filter, then order items. 63.5–69.3 ms, median 63.7. A reasonable order, 3× slower than the optimizer\'s.',
+          active: ['hint', 'run'],
+          edges: ['hint-run'],
+          subs: { run: '✗ median 64 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Order | How it was obtained | Cost | Time |
+|---|---|---|---|
+| orders → customers → order_items | optimizer | 52,436–62,771 | ✓ median 21.6 ms (20.7–41.2) |
+| customers → orders → order_items | `JOIN_ORDER(c, o, i)` | 56,949–75,880 | median 63.7 ms (63.5–69.3) |
+| order_items → orders → customers | `STRAIGHT_JOIN` | 1.53–2.07 million | ✗ median 877 ms (812–900, 3 runs) |
+
+## Search depth and pruning
+
+The 14-table snowflake report from [Concept 2](/blogs/databases/query-execution/session-4-join-planning/concept-2-geqo-and-many-tables), run unchanged in MySQL. Planning time is the duration of `EXPLAIN` from `SHOW PROFILES` (medians of 5; EXPLAIN plans but does not execute).
+
+| Tables | depth 62 (default) | depth 0 (automatic) | depth 1 (greedy) | depth 62, `optimizer_prune_level = 0` |
+|---|---|---|---|---|
+| 8 | 0.80 ms, cost 100,467 | 0.60 ms, same plan | 0.62 ms, ✗ cost 7.68 × 10⁹ | 1.0 ms |
+| 12 | 3.6 ms, cost 38,189 | 5.0 ms, same plan | 0.81 ms, ✗ cost 2.25 × 10¹⁵ | 35 ms |
+| 14 | 55 ms, cost 60,083 | ✓ 25 ms, same plan | 0.88 ms, ✗ cost 1.58 × 10¹⁵ | ✗ 516 ms |
+
+The optimizer trace counted the partial plans: 9 for three tables, 717 for the 8-table report, 166,922 for 14 tables at depth 0. At depth 62 the trace overflowed 1 GB after 365,442 prefixes.
+
+**Depth 1** looks at one table ahead. It started with the smallest tables, which are tiny lookup tables with no join condition between them, and joined them by cross product. The plan took 0.62 ms to find, and the query did not finish:
+
+```sql
+SET optimizer_search_depth = 1;
+SELECT /*+ MAX_EXECUTION_TIME(10000) */ count(*), sum(i.price * i.qty) FROM orders o JOIN customers c … ;  -- 8 tables
+-- ERROR 3024 (HY000): Query execution was interrupted, maximum statement execution time exceeded
+```
+
+With the default depth, the 8-table report ran in a median 45 ms. The 14-table report ran in 243 ms at depth 62 and at depth 0 (same plan). It started from the lookup tables and customers (4,912 gold customers, then their orders), where the 8-table plan had started from the week's orders. `/*+ JOIN_PREFIX(o, c) */` made it start from orders: median 133 ms. Adding six lookup tables changed the order the search found, and the new one was worse. A prefix hint recovered about half of the difference.
+
+Pruning matters more than depth for dense graphs. The 14-way self-join of `customers` on `id` (Concept 2's dense case, 8 s to plan in PostgreSQL) planned in 0.54 ms at the default settings. With `optimizer_prune_level = 0` it took 2.0 ms for 8 tables, 16 ms for 9 and 149 ms for 10, about ×9 per table.
+
+## Hash join
+
+Since MySQL 8.0.20, a join that cannot use an index on the inner table runs as a **hash join**. It replaces the old block nested loop (from the documentation). The test: the week's orders joined to order items, with index hints that remove the access paths one by one.
+
+<Flow
+  title="MySQL: which join runs depends on the usable indexes"
+  height={400}
+  nodes={[
+    { id: 'q', label: 'week ⋈ order_items', sub: '19,178 orders', x: 20, y: 20, w: 240 },
+    { id: 'idx', label: 'Usable indexes', sub: 'IGNORE INDEX hints', x: 290, y: 20, w: 220 },
+    { id: 'none', label: 'No index either side', sub: 'equality, no access path', x: 560, y: 20, w: 220 },
+    { id: 'inl', label: 'Index nested loop', sub: 'probe order_id index', x: 20, y: 160, w: 240 },
+    { id: 'pk', label: 'Nested loop via PK', sub: 'scan items, probe orders', x: 290, y: 160, w: 220 },
+    { id: 'hj', label: 'Hash join', sub: 'hash orders, scan items', x: 560, y: 160, w: 220 },
+    { id: 'run', label: 'EXPLAIN ANALYZE', sub: 'median of 5', x: 290, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-idx', from: 'q', to: 'idx' },
+    { id: 'idx-none', from: 'idx', to: 'none' },
+    { id: 'idx-inl', from: 'idx', to: 'inl' },
+    { id: 'idx-pk', from: 'idx', to: 'pk' },
+    { id: 'none-hj', from: 'none', to: 'hj' },
+    { id: 'inl-run', from: 'inl', to: 'run' },
+    { id: 'pk-run', from: 'pk', to: 'run' },
+    { id: 'hj-run', from: 'hj', to: 'run' },
+  ]}
+  cases={[
+    {
+      title: 'Index on order_items.order_id',
+      path: 'index ✓ order_items_order_id_idx → index nested loop ✓ 19,178 probes → median 26 ms',
+      summary: 'The normal case for a foreign-key join.',
+      steps: [
+        {
+          title: 'Plan',
+          note: 'Covering index range scan on orders_created_at_idx, then index lookup on order_items_order_id_idx per order. Cost 74,615.',
+          active: ['q', 'idx', 'inl'],
+          edges: ['q-idx', 'idx-inl'],
+          subs: { inl: '✓ cost 74,615' },
+        },
+        {
+          title: 'Run',
+          note: '25.1–48.6 ms, median 26.1.',
+          active: ['inl', 'run'],
+          edges: ['inl-run'],
+          subs: { run: '✓ 26 ms' },
+        },
+      ],
+    },
+    {
+      title: 'IGNORE INDEX (order_items_order_id_idx)',
+      path: 'orders PK still usable → nested loop from order_items ✗ 2,000,000 PK probes → median 799 ms',
+      summary: 'Any index on either side keeps it a nested loop, even a bad one.',
+      steps: [
+        {
+          title: 'Plan',
+          note: 'With the order_id index ignored, the optimizer turns the join around: table scan of order_items, single-row lookup in orders by primary key, date filter. Cost 1.29 million.',
+          code: 'FROM orders o JOIN order_items i IGNORE INDEX (order_items_order_id_idx) ON i.order_id = o.id',
+          active: ['q', 'idx', 'pk'],
+          edges: ['q-idx', 'idx-pk'],
+          subs: { pk: '✗ cost 1.29 million' },
+        },
+        {
+          title: 'Run',
+          note: '786–807 ms, median 799.',
+          active: ['pk', 'run'],
+          edges: ['pk-run'],
+          subs: { run: '✗ 799 ms' },
+        },
+      ],
+    },
+    {
+      title: 'No usable index on either side',
+      path: 'IGNORE INDEX on both → hash join ✓ build 19,178 orders, probe 2,000,000 items → median 245 ms',
+      summary: 'MySQL 8 builds a hash table instead of looping over a full scan per row.',
+      steps: [
+        {
+          title: 'Plan',
+          note: 'orders IGNORE INDEX (PRIMARY) as well: Inner hash join (i.order_id = o.id), Hash over the week\'s orders, table scan of order_items as the probe side. The printed cost is 7.23 × 10⁹, close to the 7.42 × 10⁹ of a nested loop with a full scan of order_items per order (NO_BNL hint, EXPLAIN only). The printed cost is on the scale of that nested loop, not of the hash join that actually runs.',
+          code: 'FROM orders o IGNORE INDEX (PRIMARY)\nJOIN order_items i IGNORE INDEX (order_items_order_id_idx) ON i.order_id = o.id',
+          active: ['q', 'idx', 'none', 'hj'],
+          edges: ['q-idx', 'idx-none', 'none-hj'],
+          subs: { hj: '✓ build 19,178 rows' },
+        },
+        {
+          title: 'Run',
+          note: 'Hash built in 2 ms, 2,000,000 items scanned and probed: 244–271 ms, median 245. Three times faster than the nested loop over the primary key, ten times slower than the right index.',
+          active: ['hj', 'run'],
+          edges: ['hj-run'],
+          subs: { run: '245 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Access paths left | Plan | Cost printed | Time |
+|---|---|---|---|
+| all | index nested loop on `order_items_order_id_idx` | 74,615 | ✓ median 26 ms |
+| no `order_items (order_id)` index | nested loop: scan items, PK lookup in orders | 1.29 million | ✗ median 799 ms |
+| no index on either side | hash join | 7.23 × 10⁹ | median 245 ms |
+| no index, `/*+ NO_BNL(o, i) */` | nested loop, full scan of items per order | 7.42 × 10⁹ | not run |
+
+Two things stand out. MySQL picks a nested loop whenever *any* index can serve the join, even when a hash join would be three times faster (799 vs 245 ms). And the printed cost of a hash join is not comparable with the other plans' costs.
+
+<Pitfall>
+`STRAIGHT_JOIN` and `JOIN_ORDER` are obeyed even when they are wrong (`JOIN_ORDER(c, o, i)` made the report 3× slower), and they stay in the SQL after the data changes. Prefer fixing the estimate (a histogram or an index) and use hints for the cases where that is impossible. Never lower `optimizer_search_depth` to 1 to save planning time: the greedy plan for 8 tables was a cross product of lookup tables that did not finish in 10 seconds. If planning time is the problem, `optimizer_search_depth = 0` halved it for 14 tables with the same plan.
+</Pitfall>
+
+## Real-world scenario: an ORM that emits STRAIGHT_JOIN
+
+A reporting library adds `STRAIGHT_JOIN` to "make plans stable" and writes tables in the order of the model's relations: line items, orders, customers. The plan is stable and slow: every report scans all line items. Removing the keyword let the optimizer start from the week's orders.
+
+| Fix | Effect in the lab |
+|---|---|
+| Remove `STRAIGHT_JOIN`, let the optimizer order the joins | 877 ms → 22 ms |
+| If an order must be pinned, pin the right one with `JOIN_PREFIX(o)` | starts from the selective table |
+| For many-table reports with slow planning: `optimizer_search_depth = 0` per session | 14 tables: 55 → 25 ms planning, same plan |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) | The dataset and containers |
+| [Concept 2](/blogs/databases/query-execution/session-4-join-planning/concept-2-geqo-and-many-tables) | PostgreSQL's dynamic programming and GEQO on the same queries |
+| [Concept 3](/blogs/databases/query-execution/session-4-join-planning/concept-3-join-methods) | Join methods and their costs in PostgreSQL |
+| [Session 3: histograms](/blogs/databases/query-execution/session-3-bad-estimates/concept-4-histograms-and-trials) | A histogram that flipped MySQL's join order |
+| [Indexing: join algorithms](/blogs/databases/indexing/session-9-indexes-for-joins/concept-1-join-algorithms) | Index nested loop and hash join with the indexes they need |
+
+## Key takeaways
+
+1. MySQL builds join orders depth-first and prunes partial plans that already cost more than the best complete one.
+2. The optimizer's order ran in 22 ms; `STRAIGHT_JOIN` in the written order 877 ms; `JOIN_ORDER(c, o, i)` 64 ms. Hints are obeyed, right or wrong.
+3. 14 tables planned in 55 ms at depth 62, 25 ms at depth 0, 516 ms without pruning. Depth 1 produced a plan that did not finish in 10 s.
+4. MySQL 8.4 uses a hash join only when no index serves the join: 245 ms, against 26 ms with the right index and 799 ms with a nested loop over the wrong one.
+5. Printed hash-join costs are on the old block-nested-loop scale; do not compare them with other plans' costs.
+
+## Check questions
+
+1. How does MySQL's join-order search differ from PostgreSQL's?
+2. Why did `JOIN_ORDER(c, o, i)` make the query slower, and what does that say about hints?
+3. What did `optimizer_search_depth = 1` do with the 8-table report, and why?
+4. Why was the dense 14-table self-join cheap to plan in MySQL but not in PostgreSQL?
+5. When does MySQL 8.4 use a hash join, and why did it not use one when only the orders primary key was usable?
+6. Why can't you compare the printed cost of a hash join with the cost of an index nested loop?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-4-join-planning/concept-4-mysql-join-order/answers">Worked answers to Q1–Q6</DeepDive>

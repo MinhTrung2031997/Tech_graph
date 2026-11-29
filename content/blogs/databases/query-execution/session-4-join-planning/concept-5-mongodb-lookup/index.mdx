@@ -1,0 +1,300 @@
+---
+title: "Concept 5: MongoDB $lookup: strategy, order and position"
+description: "MongoDB does not reorder joins: the collection you aggregate on is the outer side, and every $lookup runs once per document that reaches it. Without an index on the foreign field, 10 orders joined to 2,000,000 order items examined 22 million documents (2.7–2.9 s); with the index, 22 keys and 1 ms. MongoDB 8.0 picks the strategy by rule: an index means IndexedLoopJoin even where a HashJoin over a small collection was twice as fast (69 vs 35 ms). Starting from 513 customers instead of 19,178 orders cut a report from 314 to 18 ms, and moving $lookup after $group/$limit cut another from 168 to 20 ms."
+type: "concept"
+tags: ["query-planner", "joins", "lookup", "aggregation", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.mongodb.com/docs/manual/reference/operator/aggregation/lookup/"
+  - "https://www.mongodb.com/docs/manual/core/aggregation-pipeline-optimization/"
+  - "https://www.mongodb.com/docs/manual/reference/explain-results/"
+---
+
+<Tldr>
+A `$lookup` is a nested loop that you write by hand. The collection you call `aggregate` on is the **outer** side. Each document that reaches the `$lookup` stage triggers one search of the `from` collection. MongoDB never swaps the two, so **you choose the join order**. MongoDB 8.0 picks how each search runs **by rule** in the slot-based engine. If the foreign field has an index it uses **IndexedLoopJoin**. If not, and the foreign collection is small (at most 10,000 documents and 100 MB), it uses **HashJoin**. Otherwise it uses **NestedLoopJoin**, a collection scan per outer document. Measured: 10 orders joined to `order_items` with no index on `order_id` examined **22,000,000** documents (2.7–2.9 s); with the index, 22 keys and **1 ms**. Against a 5,000-document `products` collection, HashJoin took **35 ms** and the rule-chosen IndexedLoopJoin **69 ms**. The pipeline optimizer moves `$match` and `$limit` ahead of a `$lookup` when they do not depend on it. It does not move a `$lookup` past `$group`. Starting a report from 513 customers instead of 19,178 orders: **314 → 18 ms**. Joining the customer after `$group`/`$sort`/`$limit` instead of before: **168 → 20 ms**.
+</Tldr>
+
+## How $lookup runs
+
+| Term | Meaning |
+|---|---|
+| Outer / local side | The documents flowing through the pipeline; `localField` is read from them |
+| Foreign side | The `from` collection; `foreignField` is matched in it |
+| IndexedLoopJoin | For each outer document, an index lookup on `foreignField` |
+| HashJoin | Read the foreign collection once into a hash table, probe it per outer document |
+| NestedLoopJoin | For each outer document, scan the foreign collection |
+| Classic `$lookup` | The pre-SBE implementation; explain shows a `$lookup` stage with `collectionScans` and `indexesUsed` |
+| Pipeline optimization | MongoDB moves or merges stages (e.g. `$match` before `$lookup`) when the result cannot change |
+| **✓ / ✗** | Fast / slow plan for the same result |
+
+The strategy rule and its thresholds (`internalQueryCollectionMaxNoOfDocumentsToChooseHashJoin` = 10,000, `…MaxDataSizeBytesToChooseHashJoin` = 104,857,600) are from the MongoDB source; the threshold values were read with `getParameter` on this server (8.0). In these tests, pipelines where `$lookup` was followed by `$unwind` ran in the classic engine. The others showed an `EQ_LOOKUP` stage with its strategy in explain.
+
+Collections: `orders` (1,000,000; indexes `status`, `created_at`, `customer_id`), `customers` (100,000; `country`, `city`), `order_items` (2,000,000), plus `products` (5,000 documents `{ _id, sku, category }`) added for this concept. Times are medians of 5.
+
+## MongoDB: the search strategy
+
+<Flow
+  title="MongoDB: how each $lookup finds its foreign documents"
+  height={400}
+  nodes={[
+    { id: 'outer', label: 'Outer documents', sub: 'after $match', x: 20, y: 20, w: 240 },
+    { id: 'chk', label: 'Index on foreignField?', sub: 'checked first', x: 290, y: 20, w: 220 },
+    { id: 'size', label: 'Foreign collection small?', sub: '≤ 10,000 docs, ≤ 100 MB', x: 560, y: 20, w: 220 },
+    { id: 'ilj', label: 'IndexedLoopJoin', sub: 'index probe per doc', x: 20, y: 160, w: 240 },
+    { id: 'nlj', label: 'Nested loop', sub: 'collection scan per doc', x: 290, y: 160, w: 220 },
+    { id: 'hj', label: 'HashJoin', sub: 'hash foreign once', x: 560, y: 160, w: 220 },
+    { id: 'run', label: 'Measured', sub: 'docs, keys, time', x: 290, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'outer-chk', from: 'outer', to: 'chk' },
+    { id: 'chk-size', from: 'chk', to: 'size' },
+    { id: 'chk-ilj', from: 'chk', to: 'ilj' },
+    { id: 'size-nlj', from: 'size', to: 'nlj' },
+    { id: 'size-hj', from: 'size', to: 'hj' },
+    { id: 'ilj-run', from: 'ilj', to: 'run' },
+    { id: 'nlj-run', from: 'nlj', to: 'run' },
+    { id: 'hj-run', from: 'hj', to: 'run' },
+  ]}
+  cases={[
+    {
+      title: 'order_items, no index on order_id',
+      path: 'index ✗ none → collection ✗ 2,000,000 docs → collection scan per order ✗ 22,000,000 docs for 10 orders, 2.7–2.9 s',
+      summary: 'Every outer document pays for a full scan of the foreign collection.',
+      steps: [
+        {
+          title: '10 orders in five minutes',
+          note: 'Orders between 00:00 and 00:05 on 1 June, joined to their items, unwound and summed: 20 items.',
+          code: "db.orders.aggregate([{ $match: { created_at: { $gte: ISODate('2025-06-01T00:00Z'), $lt: ISODate('2025-06-01T00:05Z') } } },\n  { $lookup: { from: 'order_items', localField: '_id', foreignField: 'order_id', as: 'items' } },\n  { $unwind: '$items' }, { $group: { _id: null, n: { $sum: 1 } } }])",
+          active: ['outer', 'chk', 'size'],
+          edges: ['outer-chk', 'chk-size'],
+          subs: { chk: '✗ no index', size: '✗ 2,000,000 docs' },
+        },
+        {
+          title: 'A scan per order',
+          note: 'Classic $lookup stage: collectionScans 11, totalDocsExamined 22,000,000, executionTimeMillisEstimate 2,789. Two runs: 2.7 s and 2.9 s. The slot-based plan for the same join without $unwind shows EQ_LOOKUP [NestedLoopJoin].',
+          active: ['size', 'nlj', 'run'],
+          edges: ['size-nlj', 'nlj-run'],
+          subs: { nlj: '✗ 22M docs examined', run: '✗ 2.7–2.9 s' },
+        },
+      ],
+    },
+    {
+      title: 'order_items with { order_id: 1 }',
+      path: 'index ✓ order_id_1 → IndexedLoopJoin ✓ 22 keys for 10 orders, 1 ms; one week 38,358 keys, 254 ms',
+      summary: 'The index turns each scan into a probe.',
+      steps: [
+        {
+          title: 'Create the index',
+          note: 'createIndex on 2,000,000 documents took 981 ms.',
+          code: 'db.order_items.createIndex({ order_id: 1 })',
+          active: ['outer', 'chk', 'ilj'],
+          edges: ['outer-chk', 'chk-ilj'],
+          subs: { chk: '✓ order_id_1' },
+        },
+        {
+          title: 'One probe per order',
+          note: 'Same 10 orders: 22 keys, 22 documents, indexesUsed order_id_1, 0–1 ms. One week (19,178 orders): 38,358 keys, 249–277 ms, median 254.',
+          active: ['ilj', 'run'],
+          edges: ['ilj-run'],
+          subs: { ilj: '✓ 22 keys', run: '✓ 1 ms; week 254 ms' },
+        },
+      ],
+    },
+    {
+      title: 'products (5,000), no index on sku',
+      path: 'index ✗ none → collection ✓ small → HashJoin ✓ one week of orders in 35 ms',
+      summary: 'A small foreign collection is read once and hashed.',
+      steps: [
+        {
+          title: 'Small enough to hash',
+          note: 'products has 5,000 documents, below the 10,000-document threshold. Pipeline: one week of orders, $lookup products on sku, $group by category (20 groups).',
+          code: "{ $lookup: { from: 'products', localField: 'sku', foreignField: 'sku', as: 'prod' } }",
+          active: ['outer', 'chk', 'size', 'hj'],
+          edges: ['outer-chk', 'chk-size', 'size-hj'],
+          subs: { size: '✓ 5,000 docs', hj: '✓ EQ_LOOKUP [HashJoin]' },
+        },
+        {
+          title: 'Measured',
+          note: '19,178 probes into an in-memory hash table: 34–35 ms, median 35.',
+          active: ['hj', 'run'],
+          edges: ['hj-run'],
+          subs: { run: '✓ 35 ms' },
+        },
+      ],
+    },
+    {
+      title: 'products with { sku: 1 }',
+      path: 'index ✓ sku_1 → IndexedLoopJoin by rule ✗ 19,178 index probes, 69 ms (HashJoin was 35 ms)',
+      summary: 'The rule prefers an index even when hashing would be faster.',
+      steps: [
+        {
+          title: 'Index present',
+          note: 'With an index on the foreign field the slot-based engine always takes IndexedLoopJoin: EQ_LOOKUP(sku_1) [IndexedLoopJoin].',
+          code: 'db.products.createIndex({ sku: 1 })',
+          active: ['outer', 'chk', 'ilj'],
+          edges: ['outer-chk', 'chk-ilj'],
+          subs: { ilj: '✗ rule, not cost' },
+        },
+        {
+          title: 'Measured',
+          note: '68–71 ms, median 69: twice the HashJoin\'s time for the same 20 groups.',
+          active: ['ilj', 'run'],
+          edges: ['ilj-run'],
+          subs: { run: '✗ 69 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Foreign side | Strategy | Outer docs | Work | Time |
+|---|---|---|---|---|
+| `order_items`, no index | nested loop (classic: collection scans) | 10 | 22,000,000 docs | ✗ 2.7–2.9 s |
+| `order_items`, `{ order_id: 1 }` | IndexedLoopJoin | 10 | 22 keys | ✓ 1 ms |
+| `order_items`, `{ order_id: 1 }` | IndexedLoopJoin | 19,178 | 38,358 keys | 254 ms |
+| `products` (5,000), no index | HashJoin | 19,178 | one read of 5,000 docs | ✓ 35 ms |
+| `products`, `{ sku: 1 }` | IndexedLoopJoin | 19,178 | 19,178 probes | 69 ms |
+
+## MongoDB: the pipeline is the join order
+
+The report: orders and GMV of Singapore gold customers in one week (99 orders, GMV 23,832.66). It can start from either collection.
+
+<Flow
+  title="MongoDB: which collection drives the loop, and where the $lookup sits"
+  height={400}
+  nodes={[
+    { id: 'o', label: 'Start: orders', sub: 'week via created_at_1', x: 20, y: 20, w: 240 },
+    { id: 'opt', label: 'Pipeline optimizer', sub: 'moves $match, $limit', x: 290, y: 20, w: 220 },
+    { id: 'c', label: 'Start: customers', sub: 'SG gold via country_1', x: 560, y: 20, w: 220 },
+    { id: 'lk', label: '$lookup', sub: 'once per input doc', x: 290, y: 160, w: 220 },
+    { id: 'grp', label: '$group, $sort, $limit', sub: 'shrinks the stream', x: 560, y: 160, w: 220 },
+    { id: 'run', label: 'Measured', sub: 'median of 5', x: 290, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'o-lk', from: 'o', to: 'lk' },
+    { id: 'opt-lk', from: 'opt', to: 'lk' },
+    { id: 'c-lk', from: 'c', to: 'lk' },
+    { id: 'lk-grp', from: 'lk', to: 'grp' },
+    { id: 'lk-run', from: 'lk', to: 'run' },
+    { id: 'grp-run', from: 'grp', to: 'run' },
+  ]}
+  cases={[
+    {
+      title: 'Start from orders',
+      path: 'orders ✗ 19,178 in the week → $lookup customers ✗ 19,178 probes → country/tier filter after → 314 ms',
+      summary: 'The filter on the joined side can only run after every lookup.',
+      steps: [
+        {
+          title: 'One lookup per order',
+          note: '$match on the week (created_at_1, 19,178 orders), $lookup customers by _id, $unwind, $match country SG and tier gold. The $match on c.* is merged into the $lookup stage but still checked after each lookup.',
+          code: "db.orders.aggregate([{ $match: { created_at: week } },\n  { $lookup: { from: 'customers', localField: 'customer_id', foreignField: '_id', as: 'c' } }, { $unwind: '$c' },\n  { $match: { 'c.country': 'SG', 'c.tier': 'gold' } }, { $group: { _id: null, n: { $sum: 1 }, gmv: { $sum: '$amount' } } }])",
+          active: ['o', 'opt', 'lk'],
+          edges: ['o-lk', 'opt-lk'],
+          subs: { lk: '✗ 19,179 docs examined' },
+        },
+        {
+          title: 'Measured',
+          note: '309–339 ms, median 314. Result: 99 orders.',
+          active: ['lk', 'run'],
+          edges: ['lk-run'],
+          subs: { run: '✗ 314 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Start from customers',
+      path: 'customers ✓ 513 SG gold → $lookup orders by customer_id_1 + date ✓ 5,140 keys → 18 ms',
+      summary: 'Start from the side with the selective filter, as a SQL planner would.',
+      steps: [
+        {
+          title: 'One lookup per customer',
+          note: '$match country SG and tier gold (country_1, 513 customers), $lookup orders on customer_id with a pipeline $match on the week. orders needs { customer_id: 1 } (created in 780 ms).',
+          code: "db.customers.aggregate([{ $match: { country: 'SG', tier: 'gold' } },\n  { $lookup: { from: 'orders', localField: '_id', foreignField: 'customer_id', as: 'o',\n               pipeline: [{ $match: { created_at: week } }] } }, { $unwind: '$o' }, …])",
+          active: ['c', 'opt', 'lk'],
+          edges: ['c-lk', 'opt-lk'],
+          subs: { lk: '✓ 5,140 keys' },
+        },
+        {
+          title: 'Measured',
+          note: '16–19 ms, median 18, same 99 orders. Writing $match tier after the $lookup gave the same plan (17 ms): the optimizer moved it before the $lookup because it reads only customer fields.',
+          active: ['lk', 'run'],
+          edges: ['lk-run'],
+          subs: { run: '✓ 18 ms' },
+        },
+      ],
+    },
+    {
+      title: '$lookup before or after $group',
+      path: 'before ✗ 19,179 lookups, 168 ms → after $group/$sort/$limit ✓ 10 lookups, 20 ms (same top 10)',
+      summary: 'The optimizer moves $match and $limit for you; it never moves a $lookup past a $group.',
+      steps: [
+        {
+          title: 'Join first, then group',
+          note: 'Top 10 customers by GMV in the week, with their country. $lookup customers for every order, then $group by customer, $sort, $limit 10: 19,179 documents examined in the lookup, 167–175 ms, median 168.',
+          active: ['o', 'lk', 'grp'],
+          edges: ['o-lk', 'lk-grp'],
+          subs: { lk: '✗ 19,179 lookups' },
+        },
+        {
+          title: 'Group first, then join',
+          note: '$group by customer_id, $sort, $limit 10, then $lookup customers: 10 lookups, 19–20 ms, median 20. The results were identical.',
+          active: ['grp', 'lk', 'run'],
+          edges: ['grp-run', 'lk-run'],
+          subs: { grp: '✓ 10 docs left', run: '✓ 20 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+What the pipeline optimizer did with stage positions (explain, `queryPlanner`):
+
+| Written | Executed |
+|---|---|
+| `$lookup`, `$unwind`, `$match` on `created_at` | `$match` moved first (IXSCAN `created_at_1`), then `$lookup` |
+| `$lookup`, `$unwind`, `$match` on the joined `c.country` | `$match` merged into the `$lookup` stage, checked per lookup |
+| `$sort`, `$lookup`, `$limit 10` | `$limit` moved before the `$lookup`: 30 keys examined, same as writing it there |
+| `$lookup`, `$group`, `$sort`, `$limit` | unchanged: the `$lookup` runs for every input document |
+
+<Pitfall>
+A SQL habit does not carry over: in MongoDB the join order is the order you write. The optimizer will move a `$match` that only reads local fields in front of a `$lookup`. It will not start from the other collection, and it will not delay a `$lookup` until after a `$group` that would shrink the stream. Also check explain for the strategy: an index on the foreign field is always used (IndexedLoopJoin), even where a small collection would hash faster. Without any index on a large foreign collection, each outer document costs a full scan.
+</Pitfall>
+
+## Real-world scenario: a "top sellers this week" endpoint
+
+An API returns the week's top 10 customers with their country, using a pipeline written to read naturally: match the week, look up the customer, group, sort, limit. It does 19,179 lookups to show 10 rows. Reordering the stages does 10.
+
+| Fix | Effect in the lab |
+|---|---|
+| Move `$lookup` after `$group`/`$sort`/`$limit` | 168 → 20 ms (19,179 → 10 lookups) |
+| Start from the collection with the selective filter | SG gold report 314 → 18 ms |
+| Index the foreign field of large `from` collections | 10 orders: 2.7 s → 1 ms |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) | The dataset and containers |
+| [Concept 1](/blogs/databases/query-execution/session-4-join-planning/concept-1-join-order-search) | What a SQL planner does for you that `$lookup` does not |
+| [Concept 3](/blogs/databases/query-execution/session-4-join-planning/concept-3-join-methods) | The same three join methods, chosen by cost in PostgreSQL |
+| [Indexing: join algorithms](/blogs/databases/indexing/session-9-indexes-for-joins/concept-1-join-algorithms) | Indexes for `$lookup` (Indexing course) |
+| [Session 3: MongoDB's trial](/blogs/databases/query-execution/session-3-bad-estimates/concept-4-histograms-and-trials) | How the outer `$match`'s index is chosen |
+
+## Key takeaways
+
+1. `$lookup` is a nested loop over the pipeline's documents; MongoDB never swaps outer and foreign side.
+2. With no index on a large foreign collection, each outer document scans it: 22,000,000 documents for 10 orders. An index made it 22 keys and 1 ms.
+3. MongoDB 8.0 picks the strategy by rule: index → IndexedLoopJoin; small collection → HashJoin; otherwise nested loop. The rule chose a 69 ms index plan over a 35 ms hash join.
+4. Starting from the selective side cut a report from 314 to 18 ms.
+5. The optimizer moves `$match` and `$limit` before a `$lookup`, not the `$lookup` after a `$group`: 168 → 20 ms by moving it yourself.
+
+## Check questions
+
+1. Why did joining 10 orders to `order_items` examine 22 million documents, and what changed it?
+2. How does MongoDB 8.0 choose between IndexedLoopJoin, HashJoin and a nested loop, and what does that mean for the `products` join?
+3. Why was the Singapore report 17× faster when it started from `customers`?
+4. A `$match` on `created_at` written after the `$lookup` did not slow the pipeline down. Why not?
+5. Why did moving the `$lookup` after `$group`, `$sort` and `$limit` change the time, and why didn't the optimizer do it?
+6. How can you tell from explain whether a `$lookup` used an index?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-4-join-planning/concept-5-mongodb-lookup/answers">Worked answers to Q1–Q6</DeepDive>
