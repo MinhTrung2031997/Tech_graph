@@ -1,0 +1,265 @@
+---
+title: "Concept 2: Commits and crashes: duplicates or losses"
+description: "When a consumer dies, the group re-reads everything after the committed offset, so the commit strategy decides what a crash costs. Killed after 6 s on a 10,000-order topic: default auto-commit wrote 637 orders twice (736 in another run) and lost none; committing after each write wrote none twice and lost none; handing orders to an in-memory queue and returning at once had committed all 10,000 offsets while only 4,048 orders were written, so 5,952 were lost for good."
+type: "concept"
+tags: ["kafka", "consumer", "commits", "at-least-once", "at-most-once", "duplicates", "crash"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#semantics"
+  - "https://kafka.apache.org/documentation/#consumerconfigs_enable.auto.commit"
+  - "https://github.com/confluentinc/confluent-kafka-javascript/blob/master/MIGRATION.md"
+---
+
+<Tldr>
+Every consumer crash ends the same way: the next owner of the partition starts at the **committed offset**. What it costs depends on where the commit sits relative to your side effect (a database write, an API call). **Commit after the side effect** and a crash re-delivers what was done but not yet committed: **duplicates** (at-least-once). **Commit before the side effect is durable** and a crash skips what was committed but not done: **losses** (at-most-once). Measured with `kill -9` after 6 s on 10,000 orders, each "processed" by appending its id to a sink file: **default auto-commit** → 637 orders written twice (736 in another run), 0 lost; **commit after each write** → 0 twice, 0 lost; **hand-off to an in-memory queue** (handler returns before the write) → all 10,000 offsets committed, 4,048 written, **5,952 lost**. Per-message commits wrote 10,000 commit records to `__consumer_offsets` instead of 2, and added no measurable time here.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Side effect | What processing changes outside Kafka: here one line appended to a sink file per order (a stand-in for a DB insert) |
+| At-least-once | Every message is processed, some maybe twice. Commit after the side effect |
+| At-most-once | No message is processed twice, some maybe never. Commit before the side effect |
+| Auto-commit | Stored positions committed every 5 s; a position is stored when `eachMessage` returns |
+| Manual commit | `autoCommit: false` and `commitOffsets([{ topic, partition, offset: offset + 1 }])` after the side effect |
+| Hand-off | `eachMessage` pushes the order to an in-memory work queue and returns immediately; a background loop writes it |
+| **✓ / ✗** | In the sink once / written twice or never |
+
+The test (`s3-sink.mjs` + `crash-consumer.sh`): topic `cg-crash`, 1 partition, orders `ORD-000000000` … `ORD-000009999`. The consumer writes each order id to the sink (about 1 ms each), is killed with `kill -9` after 6 s, and is started again with the same group until the topic is drained. `s3-check-sink.mjs` then compares the sink with the 10,000 ids.
+
+## Auto-commit (the default)
+
+<Flow
+  title="Kafka consumer, auto-commit every 5 s, killed after 6 s"
+  height={340}
+  nodes={[
+    { id: 'msg', label: 'Message', sub: 'offset n', x: 20, y: 20, w: 170 },
+    { id: 'write', label: 'Write to sink', sub: 'side effect', x: 20, y: 160, w: 170 },
+    { id: 'ret', label: 'Handler returns', sub: 'position n+1 stored', x: 290, y: 160, w: 190 },
+    { id: 'tick', label: 'Auto-commit', sub: 'every 5 s', x: 290, y: 20, w: 190 },
+    { id: 'co', label: 'Committed offset', sub: '__consumer_offsets', x: 580, y: 20, w: 190 },
+    { id: 'crash', label: 'kill -9 at +6 s', sub: 'between commits', x: 290, y: 280, w: 190 },
+    { id: 'restart', label: 'New owner', sub: 'starts at committed', x: 580, y: 160, w: 190 },
+    { id: 'dup', label: '✗ Written twice', sub: 'committed → killed', x: 580, y: 280, w: 190 },
+  ]}
+  edges={[
+    { id: 'm-w', from: 'msg', to: 'write' },
+    { id: 'w-r', from: 'write', to: 'ret' },
+    { id: 'r-t', from: 'ret', to: 'tick', quiet: true },
+    { id: 't-co', from: 'tick', to: 'co' },
+    { id: 'r-cr', from: 'ret', to: 'crash', quiet: true },
+    { id: 'co-re', from: 'co', to: 'restart' },
+    { id: 're-dup', from: 'restart', to: 'dup' },
+  ]}
+  cases={[
+    {
+      title: 'Killed between two auto-commits',
+      path: 'write ✓ → return ✓ → auto-commit at +5 s ✓ (3,445) → more writes ✓ → kill at +6 s ✗ → restart at 3,445 → 637 orders written twice ✗',
+      summary: 'Processed after the last commit = processed again.',
+      steps: [
+        {
+          title: 'Write, then return',
+          note: 'For each order the handler appends the id to the sink, then returns; the client stores offset + 1. The write always happens before the position moves.',
+          active: ['msg', 'write', 'ret'],
+          edges: ['m-w', 'w-r'],
+          subs: { write: '✓ written' },
+        },
+        {
+          title: 'Last commit before the crash',
+          note: 'The auto-commit timer saves the stored position. The last one before the crash saved 3,445.',
+          active: ['ret', 'tick', 'co'],
+          edges: ['r-t', 't-co'],
+          subs: { co: 'committed 3,445' },
+        },
+        {
+          title: 'kill -9 at +6 s',
+          note: 'The sink holds 4,082 orders: offsets 0-4,081 written. Offsets 3,445-4,081 were written after the last commit. The process dies without a final commit.',
+          active: ['ret', 'crash'],
+          edges: ['r-cr'],
+          subs: { crash: '✗ 4,082 written' },
+        },
+        {
+          title: 'Restart: 637 orders again',
+          note: 'The partition was reassigned 29.2 s after the kill (session timeout). The new consumer started at 3,445 and wrote 6,555 orders. Sink: 10,637 writes, 10,000 distinct, 637 written twice, 0 never written. Another run: 736 twice.',
+          active: ['co', 'restart', 'dup'],
+          edges: ['co-re', 're-dup'],
+          subs: { restart: 'from 3,445', dup: '✗ 637 duplicates' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Commit after each write
+
+<Flow
+  title="Kafka consumer, manual commit after each write, killed after 6 s"
+  height={340}
+  nodes={[
+    { id: 'msg', label: 'Message', sub: 'offset n', x: 20, y: 20, w: 170 },
+    { id: 'write', label: 'Write to sink', sub: 'side effect', x: 20, y: 160, w: 170 },
+    { id: 'commit', label: 'commitOffsets', sub: 'offset n+1', x: 290, y: 160, w: 190 },
+    { id: 'co', label: 'Committed offset', sub: '__consumer_offsets', x: 290, y: 20, w: 190 },
+    { id: 'crash', label: 'kill -9 at +6 s', sub: 'after a commit', x: 290, y: 280, w: 190 },
+    { id: 'restart', label: 'New owner', sub: 'starts at committed', x: 580, y: 160, w: 190 },
+    { id: 'once', label: '✓ Each order once', sub: 'nothing re-read', x: 580, y: 20, w: 190 },
+    { id: 'window', label: '✗ Tiny window', sub: 'write ✓, commit not yet', x: 580, y: 280, w: 190 },
+  ]}
+  edges={[
+    { id: 'm-w', from: 'msg', to: 'write' },
+    { id: 'w-c', from: 'write', to: 'commit' },
+    { id: 'c-co', from: 'commit', to: 'co' },
+    { id: 'c-cr', from: 'commit', to: 'crash', quiet: true },
+    { id: 'co-re', from: 'co', to: 'restart' },
+    { id: 're-once', from: 'restart', to: 'once' },
+    { id: 'cr-w', from: 'crash', to: 'window', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Killed: nothing written twice',
+      path: 'write ✓ → commit n+1 ✓ → … → kill at +6 s → committed = written (4,133) ✓ → restart at 4,133 → 0 duplicates, 0 lost ✓',
+      summary: 'The committed offset follows the sink exactly.',
+      steps: [
+        {
+          title: 'Write, then commit this message',
+          note: 'autoCommit is off. After the sink write, the handler commits offset + 1 for its partition before returning. The next message is handled only after that.',
+          code: "await write(id);\nawait c.commitOffsets([{ topic, partition, offset: (BigInt(message.offset) + 1n).toString() }]);",
+          active: ['msg', 'write', 'commit', 'co'],
+          edges: ['m-w', 'w-c', 'c-co'],
+          subs: { co: 'committed = written' },
+        },
+        {
+          title: 'kill -9 at +6 s',
+          note: 'Sink: 4,133 orders. Committed offset: 4,133. They match, so nothing was processed after the last commit.',
+          active: ['commit', 'crash', 'co'],
+          edges: ['c-cr'],
+          subs: { crash: '✗ 4,133 written', co: 'committed 4,133' },
+        },
+        {
+          title: 'Restart from 4,133',
+          note: 'Reassigned 30.0 s after the kill. The new owner wrote the remaining 5,867. Sink: 10,000 writes, 10,000 distinct, 0 twice, 0 never written.',
+          active: ['co', 'restart', 'once'],
+          edges: ['co-re', 're-once'],
+          subs: { once: '✓ 10,000, each once' },
+        },
+        {
+          title: 'Still at-least-once',
+          note: 'A kill between the write and its commit would write that one order twice. The window is one write wide, so the lab never hit it; it still exists. Per-message commits put 10,000 commit records in __consumer_offsets (auto-commit: 2) and took 0.6 s against 0.2-0.4 s for 10,000 orders with no other work.',
+          active: ['crash', 'window'],
+          edges: ['cr-w'],
+          subs: { window: 'possible, not observed' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Hand-off to an in-memory queue
+
+<Flow
+  title="Kafka consumer, handler returns before the write (auto-commit on), killed after 6 s"
+  height={340}
+  nodes={[
+    { id: 'msg', label: 'Message', sub: 'offset n', x: 20, y: 20, w: 170 },
+    { id: 'push', label: 'Push to work queue', sub: 'in memory', x: 20, y: 160, w: 170 },
+    { id: 'ret', label: 'Handler returns', sub: 'at once', x: 290, y: 20, w: 190 },
+    { id: 'co', label: 'Committed offset', sub: 'auto-commit', x: 580, y: 20, w: 190 },
+    { id: 'worker', label: 'Background writer', sub: '~1 ms per order', x: 290, y: 160, w: 190 },
+    { id: 'sink', label: 'Sink', sub: 'written orders', x: 580, y: 160, w: 190 },
+    { id: 'crash', label: 'kill -9 at +6 s', sub: 'queue in memory', x: 290, y: 280, w: 190 },
+    { id: 'lost', label: '✗ Lost', sub: 'committed, never written', x: 580, y: 280, w: 190 },
+  ]}
+  edges={[
+    { id: 'm-p', from: 'msg', to: 'push' },
+    { id: 'm-r', from: 'msg', to: 'ret', quiet: true },
+    { id: 'r-co', from: 'ret', to: 'co', label: 'commit' },
+    { id: 'p-w', from: 'push', to: 'worker' },
+    { id: 'w-s', from: 'worker', to: 'sink' },
+    { id: 'w-cr', from: 'worker', to: 'crash', quiet: true },
+    { id: 'cr-l', from: 'crash', to: 'lost' },
+  ]}
+  cases={[
+    {
+      title: 'Killed: 5,952 orders lost',
+      path: 'push ✓ → return at once ✓ → position races ahead → auto-commit 10,000 ✓ → writer at 4,048 → kill ✗ → queue gone → 5,952 never written ✗',
+      summary: 'Kafka was told the orders were done before they were.',
+      steps: [
+        {
+          title: 'Return before the work is done',
+          note: 'The handler pushes the order id into an array and returns. From the client\'s point of view the message is processed: its position moves on immediately.',
+          code: "eachMessage: async ({ message }) => { work.push(id(message)); }   // returns before the write",
+          active: ['msg', 'push', 'ret'],
+          edges: ['m-p', 'm-r'],
+          subs: { push: 'queue grows' },
+        },
+        {
+          title: 'Offsets committed far ahead',
+          note: 'Pushing to an array takes microseconds, so the position ran to the end of the topic and auto-commit saved 10,000 before the kill at +6 s. The writer, at about 1 ms per order, had written about 4,000.',
+          active: ['ret', 'co', 'push', 'worker', 'sink'],
+          edges: ['r-co', 'p-w', 'w-s'],
+          subs: { co: 'committed 10,000', sink: 'writing …' },
+        },
+        {
+          title: 'kill -9 at +6 s',
+          note: 'The sink held 4,048 orders. The other 5,952 were only in the process\'s memory, and the committed offset already said 10,000.',
+          active: ['worker', 'crash', 'lost', 'sink'],
+          edges: ['w-cr', 'cr-l'],
+          subs: { sink: '4,048 written', lost: '✗ 5,952 in memory' },
+        },
+        {
+          title: 'Restart: nothing to read',
+          note: 'The restarted consumer started at 10,000, the end of the topic, and received nothing. Sink: 4,048 writes, 0 twice, 5,952 never written. No error anywhere.',
+          active: ['co', 'lost'],
+          subs: { lost: '✗ 5,952 lost' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## The numbers
+
+10,000 orders, consumer killed with `kill -9` after 6 s, restarted with the same group:
+
+| Strategy | In sink at kill | Committed at kill | Written twice | Never written |
+|---|---|---|---|---|
+| Auto-commit (default) | 4,082 | 3,445 | **637** (736 in a second run) | 0 |
+| Manual commit after each write | 4,133 | 4,133 | 0 | 0 |
+| Hand-off, return at once | 4,048 | 10,000 | 0 | **5,952** |
+
+<Pitfall>
+The hand-off bug hides in innocent-looking code: `eachMessage: async (m) => { saveOrder(m) }` without `await`, a `queue.add()` to an in-process job queue, or a `setImmediate`. Anything that lets the handler return before the side effect is durable turns Kafka's at-least-once into at-most-once, with no error until a crash. The rule: **return from the handler only after the work is durable**, or disable auto-commit and commit explicitly when the work is done.
+</Pitfall>
+
+## Real-world scenario: invoices that were never generated
+
+A brand's invoicing service consumes paid-order events and generates e-invoices through a government-approved provider API, about 300 ms per call. To "go faster", a developer changes the handler to push each order to an in-process promise pool and return immediately. Throughput looks great. A week later the pod is OOM-killed during a sales peak; the finance team later finds 2,300 paid orders without invoices. The offsets had been auto-committed long before the API calls ran. The fix: await the API call in the handler (and scale with partitions and consumers), or commit offsets manually only up to the last order whose invoice is confirmed, plus an idempotency key on the provider call so the resulting duplicates (at-least-once) are harmless.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Position vs committed offset: the gap this concept turns into duplicates |
+| [Session 2, Concept 4](/blogs/message-queues/kafka/session-2-producers/concept-4-acks-retries-idempotence) | Duplicates from the producer side; idempotent producers do not remove these |
+| [Session 6](/blogs/message-queues/kafka/session-6-exactly-once/lab) | Transactions commit offsets atomically with output to Kafka, not to a database |
+| [Replication, Session 7: delivery and outbox](/blogs/databases/replication/session-7-logical-replication-cdc/concept-5-delivery-and-outbox) | Idempotent consumers and the outbox pattern |
+
+## Key takeaways
+
+1. After a crash, the group re-reads from the committed offset; the commit strategy decides the damage.
+2. Commit after the side effect: duplicates (637 here with auto-commit). Commit before: losses.
+3. Per-message manual commits gave 0 duplicates and 0 losses, at the cost of one commit record per message.
+4. Returning from the handler before the work is durable lost 5,952 of 10,000 orders silently.
+5. At-least-once is the practical default; make side effects idempotent so duplicates are harmless.
+
+## Check questions
+
+1. With auto-commit, why were exactly the orders between offsets 3,445 and 4,081 written twice?
+2. Why did auto-commit produce duplicates but no losses in this test?
+3. Manual per-message commits gave 0 duplicates. Is the consumer now exactly-once? Explain.
+4. In the hand-off test, why was the committed offset 10,000 when only 4,048 orders had been written?
+5. Per-message commits wrote 10,000 commit records. What is a cheaper way to commit after the work and keep the duplicate window small?
+6. Your handler calls a payment-provider API. Which commit strategy do you choose, and what must the API call carry?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-3-consumers-and-groups/concept-2-commits-and-crashes/answers">Worked answers to Q1–Q6</DeepDive>

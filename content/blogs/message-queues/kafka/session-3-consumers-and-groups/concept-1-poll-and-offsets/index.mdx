@@ -1,0 +1,198 @@
+---
+title: "Concept 1: The poll loop, position and committed offset"
+description: "A Kafka consumer keeps two numbers per partition: its position (the next offset it will hand to your code) and the committed offset (what the group has saved in __consumer_offsets). With the default auto-commit every 5 s, the committed offset trailed the position by up to 3,669 orders while 10,000 orders were processed at about 1 ms each: a crash at that moment would re-deliver them all. After a kill -9, the partition went back to a consumer only 29.2 s later, when the dead member's session timed out."
+type: "concept"
+tags: ["kafka", "consumer", "poll", "offsets", "auto-commit", "session-timeout"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#consumerconfigs_enable.auto.commit"
+  - "https://kafka.apache.org/documentation/#consumerconfigs_auto.commit.interval.ms"
+  - "https://kafka.apache.org/documentation/#consumerconfigs_session.timeout.ms"
+  - "https://github.com/confluentinc/confluent-kafka-javascript/blob/master/MIGRATION.md"
+---
+
+<Tldr>
+A consumer **pulls**: a background thread fetches batches from the partition leader into a local queue, and the client calls your handler (`eachMessage`) one message at a time. Two numbers matter per partition. The **position** is the next offset your code will get; it moves as soon as a handler returns. The **committed offset** is what the group has saved in `__consumer_offsets`; it moves only when the client commits. With the default **auto-commit**, the client commits the stored position every **5 seconds**. Measured on 10,000 orders processed at about 1 ms each: the committed offset stayed at **-1** (nothing) for the first 4 seconds, jumped to 4,142, then to 8,518, then to 10,000, a sawtooth that trailed the position by up to **3,669 orders**. That gap is exactly what a crash re-delivers (Concept 2). And a consumer that dies without leaving keeps its partitions until its **session times out**: after `kill -9`, the replacement got its first message **29.2 s** later (30.0 s in a second run).
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Fetch | Background request to the leader: "partition P from offset X". Responses fill a local queue ahead of your code |
+| `eachMessage` | Your handler, called for one message at a time per partition; the next message waits until it returns |
+| Position | Next offset to hand to your code: message offset + 1 once the handler has returned (the client "stores" it) |
+| Committed offset | The group's saved offset in `__consumer_offsets`. Where any member of the group restarts reading |
+| Auto-commit | `enable.auto.commit = true` (default): commit the stored positions every `auto.commit.interval.ms` (5,000 ms) and on a clean close |
+| Heartbeat / session | Members heartbeat to the group coordinator; one silent for `session.timeout.ms` is removed from the group (30 s default in this client's KafkaJS mode; 45 s in the Java client) |
+| **✓ / ✗** | Saved in `__consumer_offsets` / only in the consumer's memory |
+
+`s3-position.mjs` (lab) consumed the 10,000-order topic `cg-crash` with 1 ms of work per order and asked the broker for the group's committed offset once a second:
+
+```text
++1 s  position   749, committed   -1
++4 s  position  3393, committed   -1
++5 s  position  4284, committed 4142      <- first auto-commit
++9 s  position  7811, committed 4142      <- 3,669 orders processed but not committed
++10 s position  8647, committed 8518
++12 s position 10000, committed 8518
++15 s position 10000, committed 10000
+```
+
+## From fetch to commit
+
+<Flow
+  title="Kafka consumer: one partition, auto-commit every 5 s"
+  height={350}
+  nodes={[
+    { id: 'leader', label: 'Partition leader', sub: 'cg-crash-0, 10,000 orders', x: 20, y: 20, w: 190 },
+    { id: 'queue', label: 'Fetch queue', sub: 'prefetched batches', x: 20, y: 160, w: 190 },
+    { id: 'handler', label: 'eachMessage', sub: 'your code, ~1 ms', x: 300, y: 160, w: 190 },
+    { id: 'pos', label: 'Position', sub: 'in memory', x: 300, y: 20, w: 190 },
+    { id: 'timer', label: '5 s since last commit?', sub: 'auto.commit.interval', x: 300, y: 285, w: 190 },
+    { id: 'wait', label: '✗ Not yet', sub: 'committed unchanged', x: 590, y: 285, w: 180 },
+    { id: 'commit', label: '✓ Commit', sub: 'stored position', x: 590, y: 160, w: 180 },
+    { id: 'co', label: '__consumer_offsets', sub: 'committed: none', x: 590, y: 20, w: 180 },
+  ]}
+  edges={[
+    { id: 'l-q', from: 'leader', to: 'queue', label: 'fetch' },
+    { id: 'q-h', from: 'queue', to: 'handler' },
+    { id: 'h-p', from: 'handler', to: 'pos', label: 'returns' },
+    { id: 'h-t', from: 'handler', to: 'timer', quiet: true },
+    { id: 't-w', from: 'timer', to: 'wait' },
+    { id: 't-c', from: 'timer', to: 'commit', quiet: true },
+    { id: 'c-co', from: 'commit', to: 'co' },
+  ]}
+  cases={[
+    {
+      title: 'Between commits: the position runs ahead',
+      path: 'fetch ✓ → handler ✓ → position moves ✓ → 5 s passed? ✗ → committed stays at -1 ✗',
+      summary: 'For the first 4 seconds, 3,393 orders were processed and none committed.',
+      steps: [
+        {
+          title: 'Fetch ahead',
+          note: 'The client\'s background thread fetches batches from offset 0 and queues them. Your code never sees the fetch; it only gets messages from the queue.',
+          active: ['leader', 'queue'],
+          edges: ['l-q'],
+          subs: { queue: 'offsets 0, 1, 2 …' },
+        },
+        {
+          title: 'Handler returns, position moves',
+          note: 'eachMessage processes offset 0 (about 1 ms here). When it returns, the client stores position = 1 for this partition, in memory. One second in: position 749.',
+          code: "c.run({ eachMessage: async ({ message }) => { await work(message); } })   // returns -> offset+1 stored",
+          active: ['queue', 'handler', 'pos'],
+          edges: ['q-h', 'h-p'],
+          subs: { pos: '749 at +1 s' },
+        },
+        {
+          title: 'No commit yet',
+          note: 'Auto-commit fires every 5 s. At +4 s the position is 3,393 and the committed offset is still -1: nothing has been saved. If the process died now, the group would restart from the beginning (auto.offset.reset).',
+          active: ['handler', 'timer', 'wait', 'co'],
+          edges: ['h-t', 't-w'],
+          subs: { timer: '✗ 4 s of 5', wait: '✗ 3,393 unsaved', pos: '3,393 at +4 s' },
+        },
+      ],
+    },
+    {
+      title: 'The auto-commit fires',
+      path: '5 s passed ✓ → commit stored position ✓ → __consumer_offsets: 4,142 → position keeps moving → gap grows again',
+      summary: 'Each commit closes the gap, then it opens again until the next one.',
+      subs: { pos: '3,393 at +4 s' },
+      steps: [
+        {
+          title: 'Commit at about +5 s',
+          note: 'The timer fires and the client commits the stored position. The broker writes it to __consumer_offsets. The admin client read 4,142 at +5 s; the position was already 4,284.',
+          active: ['timer', 'commit', 'co'],
+          edges: ['t-c', 'c-co'],
+          subs: { timer: '✓ 5 s', commit: '✓ 4,142', co: 'committed 4,142' },
+        },
+        {
+          title: 'The gap opens again',
+          note: 'Processing continues; the committed offset does not. At +9 s: position 7,811, committed 4,142, a gap of 3,669 orders. At +10 s the next commit saved 8,518.',
+          active: ['handler', 'pos', 'timer', 'wait'],
+          edges: ['h-p', 'h-t', 't-w'],
+          subs: { pos: '7,811 at +9 s', wait: '✗ 3,669 unsaved' },
+        },
+        {
+          title: 'Caught up',
+          note: 'Position 10,000 at +12 s; the commit at +15 s saved 10,000. kafka-consumer-groups.sh shows this committed offset as CURRENT-OFFSET, not the position.',
+          active: ['commit', 'co', 'pos'],
+          edges: ['c-co'],
+          subs: { pos: '10,000', co: 'committed 10,000' },
+        },
+      ],
+    },
+    {
+      title: 'Consumer killed: session timeout, then restart',
+      path: 'kill -9 ✗ no leave request → coordinator waits for session timeout (29.2 s) → partition reassigned ✓ → restart from committed offset',
+      summary: 'A dead member keeps its partitions until the coordinator gives up on it.',
+      subs: { co: 'committed 3,445', pos: '4,082 when killed' },
+      steps: [
+        {
+          title: 'kill -9: no goodbye',
+          note: 'A killed process cannot send a LeaveGroup request or a final commit. The coordinator still counts it as the owner of the partition. Nobody processes cg-crash-0.',
+          active: ['handler', 'pos', 'co'],
+          subs: { handler: '✗ killed', wait: '✗ 637 unsaved' },
+        },
+        {
+          title: '29.2 s later: reassigned',
+          note: 'The replacement consumer started at once but received its first message 29.2 s after the kill: the dead member\'s session (session.timeout.ms, 30 s in this client\'s KafkaJS mode) had to expire first. Then the partition was assigned to it.',
+          active: ['co', 'queue'],
+          subs: { queue: 'resumes at 3,445' },
+        },
+        {
+          title: 'Restart from the committed offset',
+          note: 'The new owner fetches from the committed offset, 3,445, not from the dead consumer\'s position, 4,082. Offsets 3,445-4,081 (637 orders) are delivered again: Concept 2 counts them.',
+          active: ['leader', 'queue', 'handler'],
+          edges: ['l-q', 'q-h'],
+          subs: { handler: 'offsets 3,445+ again' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What the two numbers mean for you
+
+| Situation | What happens | Measured |
+|---|---|---|
+| Clean shutdown (`disconnect()`) | Final commit + LeaveGroup: partitions move at once, nothing re-read | Session 1: committed 100,000 on disconnect |
+| Crash (`kill -9`, OOM, node lost) | No final commit, no leave: partitions wait for the session timeout, then everything after the committed offset is re-read | 29.2 s wait; up to 3,669 orders re-read |
+| Handler slower than `max.poll.interval.ms` | The client leaves the group itself; another member takes over (Concept 4) | 19.5 s for a 10 s setting |
+| Reporting lag | `kafka-consumer-groups.sh` lag = log end − **committed**, so it includes up to 5 s of processed-but-uncommitted messages | |
+
+<Pitfall>
+Shorter `auto.commit.interval.ms` makes the window smaller, not zero: auto-commit saves positions on a timer, unrelated to whether your side effects are durable. If your handler writes to a database, commit after the write (Concept 2) or make the write idempotent. Lowering `session.timeout.ms` speeds up recovery after a crash but evicts healthy consumers during GC pauses or network blips, which causes rebalances (Concept 3).
+</Pitfall>
+
+## Real-world scenario: a Kubernetes rollout that re-processes orders
+
+A stock-reservation consumer runs as 6 pods. During a rollout, Kubernetes sends SIGTERM and kills each pod after 30 s, but the service ignores SIGTERM. Each killed pod loses up to 5 s of processed-but-uncommitted orders, which the next owner re-processes (double reservations unless the handler is idempotent), and its partitions sit idle for the session timeout (30–45 s) before anyone else takes them. Handling SIGTERM with `await consumer.disconnect()` makes the client commit its positions and leave the group: partitions move immediately and nothing is re-read.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1, Concept 4](/blogs/message-queues/kafka/session-1-the-log/concept-4-reading-does-not-delete) | The committed offset is the group's only state |
+| Concept 2 | Crashing between processing and commit: duplicates, and how commit strategies change them |
+| Concept 3 | Who owns which partition, and what happens when that changes |
+| [Session 3 lab](/blogs/message-queues/kafka/session-3-consumers-and-groups/lab) | Exercise 1 prints this sawtooth |
+
+## Key takeaways
+
+1. The consumer fetches ahead in the background; your handler sees one message at a time per partition.
+2. Position moves when the handler returns; the committed offset moves only on commit.
+3. Default auto-commit every 5 s left up to 3,669 processed orders uncommitted here.
+4. A crashed consumer holds its partitions until its session times out (29.2 s and 30.0 s measured).
+5. The group restarts from the committed offset, so everything after it is delivered again.
+
+## Check questions
+
+1. At +4 s the position was 3,393 and the committed offset -1. What would a replacement consumer read first if this one crashed then?
+2. Why does the committed offset move in steps of about 4,000 here, and what decides the step size?
+3. What does `CURRENT-OFFSET` in `kafka-consumer-groups.sh --describe` show: the position or the committed offset?
+4. Why did the replacement wait about 30 s after the `kill -9`, and why would it not wait after a clean `disconnect()`?
+5. You set `auto.commit.interval.ms = 100`. What improves, and what problem remains?
+6. Your handler returns before its database write has finished (it starts the write and does not await it). What does that do to the position, and why is it dangerous?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-3-consumers-and-groups/concept-1-poll-and-offsets/answers">Worked answers to Q1–Q6</DeepDive>

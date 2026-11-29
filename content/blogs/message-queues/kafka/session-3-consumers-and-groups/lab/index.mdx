@@ -1,0 +1,320 @@
+---
+title: "Lab and session quiz: Consumers and consumer groups"
+description: "Watch a consumer's position run ahead of its committed offset, kill consumers with three commit strategies and count duplicates and lost orders, compare eager, cooperative and KIP-848 rebalances on a live 6-partition topic, and push a group into its limits: growing lag, an idle fourth consumer and a handler that exceeds max.poll.interval.ms."
+type: "how-to"
+tags: ["kafka", "lab", "consumer", "commits", "rebalance", "lag"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#consumerconfigs"
+  - "https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md"
+  - "https://github.com/confluentinc/confluent-kafka-javascript/blob/master/MIGRATION.md"
+---
+
+<Tldr>
+Same setup as Session 1: `mq-kafka`, `k.sh` and the Node project with `lib.mjs` from the [Session 1 lab](/blogs/message-queues/kafka/session-1-the-log/lab), plus `s1-load.mjs` from that lab to fill topics. The crash tests use `kill -9` on your own Node processes, never on the broker. Expect waits of about 30 s after each kill: that is the session timeout being measured. Times are from a shared laptop; the counts (duplicates, losses, idle members) should match yours closely.
+</Tldr>
+
+## Exercise 1: position vs committed offset (Concept 1)
+
+**Predict:** 10,000 orders at about 1 ms each, default auto-commit. What does the broker report as committed after 1, 4, 5 and 9 seconds?
+
+```bash
+./k.sh topics --create --topic cg-crash --partitions 1 --replication-factor 1
+node s1-load.mjs cg-crash 10000
+```
+
+```js
+// Session 3: position vs committed offset over time, with the default auto-commit (every 5 s).
+// The consumer processes the 10,000 orders of a 1-partition topic at about 1 ms each; every second an admin
+// client reads the group's committed offset from the broker.
+// Usage: node s3-position.mjs <topic>
+import { kafka, sleep } from './lib.mjs';
+const topic = process.argv[2];
+const groupId = `pos-${Date.now()}`;
+let position = 0;
+const c = kafka().consumer({ kafkaJS: { groupId, fromBeginning: true } });
+await c.connect(); await c.subscribe({ topic });
+c.run({ eachMessage: async ({ message }) => { await sleep(1); position = +message.offset + 1; } });
+const admin = kafka().admin(); await admin.connect();
+const T0 = Date.now();
+for (let s = 1; s <= 16; s++) {
+  await sleep(T0 + s * 1000 - Date.now());
+  const [r] = await admin.fetchOffsets({ groupId, topics: [topic] });
+  const committed = r?.partitions?.[0]?.offset ?? '-1';          // -1: nothing committed yet
+  console.log(`+${s} s position ${position}, committed ${committed}, would be re-read after a crash: ${position - Math.max(0, +committed)}`);
+}
+await admin.disconnect(); await c.disconnect(); process.exit(0);
+```
+
+**Run:** `node s3-position.mjs cg-crash`. **Compare:** lab committed -1 until +4 s, then 4,142 at +5 s, 8,518 at +10 s, 10,000 at +15 s; the largest gap was 3,669 orders at +9 s.
+
+## Exercise 2: commits and crashes (Concept 2)
+
+**Predict:** the consumer is killed after 6 s. How many orders are written twice, and how many never, with auto-commit, with a commit after each write, and with a handler that hands orders to an in-memory queue?
+
+```js
+// Session 3: a consumer that "processes" each order by appending its id to a sink file (our stand-in for a DB
+// write, about 1 ms each), with three commit strategies. Kill it with kill -9 mid-run, start it again, then
+// count duplicates and gaps in the sink.
+// Usage: node s3-sink.mjs <topic> <group> <mode> <sink-file>
+//   mode auto    : default auto-commit (offsets stored after eachMessage returns, committed every 5 s)
+//   mode manual  : autoCommit off, commit offset+1 after each message is written to the sink
+//   mode handoff : eachMessage hands the order to an in-memory work queue and returns at once (auto-commit on)
+// Exits 5 s after the last message (waits up to 120 s for the first one: after a kill -9, the group waits for the
+// dead member's session to time out before it hands the partition to anyone else).
+import fs from 'node:fs';
+import { kafka, sleep } from './lib.mjs';
+const [topic, groupId, mode, sink] = process.argv.slice(2);
+const WORK_MS = +(process.env.WORK_MS ?? 1);                       // simulated processing time per order
+const c = kafka().consumer({ kafkaJS: { groupId, fromBeginning: true, autoCommit: mode !== 'manual' } });
+await c.connect(); await c.subscribe({ topic });
+const write = id => { fs.appendFileSync(sink, id + '\n'); };       // the side effect we must not lose or repeat
+const work = []; let last = 0, first = 0, done = 0;
+if (mode === 'handoff') (async () => {                            // background worker draining the queue
+  for (;;) { const id = work.shift(); if (id === undefined) { await sleep(5); continue; } await sleep(1); write(id); done++; }
+})();
+c.run({ eachMessage: async ({ partition, message }) => {
+  last = Date.now(); first ||= last;
+  const id = JSON.parse(message.value).order_id;
+  if (mode === 'handoff') { work.push(id); return; }                // "processed" from Kafka's point of view
+  if (WORK_MS) await sleep(WORK_MS); write(id); done++;
+  if (mode === 'manual') await c.commitOffsets([{ topic, partition, offset: (BigInt(message.offset) + 1n).toString() }]);
+} });
+const t0 = Date.now();
+while ((!first && Date.now() - t0 < 120000) || (first && Date.now() - last < 5000) || work.length) await sleep(200);
+const since = process.env.KILLED_AT ? `, ${((first - +process.env.KILLED_AT) / 1000).toFixed(1)} s after the kill` : '';
+console.log(`${mode}: first message after ${((first - t0) / 1000).toFixed(1)} s${since}, wrote ${done} orders in ${((last - first) / 1000).toFixed(1)} s, exiting`);
+await c.disconnect(); process.exit(0);
+```
+
+```js
+// Session 3: compare a sink file with the orders that were produced (ORD-000000000 .. N-1).
+// Usage: node s3-check-sink.mjs <sink-file> <N>
+import fs from 'node:fs';
+const [file, n] = [process.argv[2], +process.argv[3]];
+const ids = fs.readFileSync(file, 'utf8').trim().split('\n');
+const count = new Map(); for (const id of ids) count.set(id, (count.get(id) ?? 0) + 1);
+let missing = 0; for (let i = 0; i < n; i++) if (!count.has(`ORD-${String(i).padStart(9, '0')}`)) missing++;
+const dup = [...count.values()].filter(x => x > 1).length;
+console.log(`${file.split('/').pop()}: ${ids.length} writes, ${count.size} distinct, ${dup} written twice or more, ${missing} never written`);
+```
+
+`crash-consumer.sh` runs one test: start, `kill -9` after N seconds, show the committed offset, start again until the topic is drained, check the sink:
+
+```bash
+#!/bin/bash
+# Session 3: run s3-sink.mjs, kill -9 it after <seconds>, then run it again to the end and check the sink.
+# Usage: crash-consumer.sh <topic> <mode> <seconds> <N> <run-name>
+D=$(cd "$(dirname "$0")" && pwd)
+T=$1; M=$2; S=$3; N=$4; R=$5; SINK=$D/logs/sink-$R.txt; G=g-$R
+mkdir -p $D/logs; : > $SINK
+BROKER=${BROKER:-localhost:9092} node $D/s3-sink.mjs $T $G $M $SINK & PID=$!
+sleep $S; kill -9 $PID; K=$(node -e "console.log(Date.now())"); wait $PID 2>/dev/null
+echo "killed after $S s with $(wc -l < $SINK | tr -d ' ') orders in the sink; committed offset:"
+$D/k.sh consumer-groups --describe --group $G 2>/dev/null | awk 'NR>2 {print "  partition " $3 " committed " $4 " end " $5}'
+KILLED_AT=$K BROKER=${BROKER:-localhost:9092} node $D/s3-sink.mjs $T $G $M $SINK
+node $D/s3-check-sink.mjs $SINK $N
+```
+
+**Run** (each takes about a minute, most of it the session timeout):
+
+```bash
+chmod +x crash-consumer.sh
+./crash-consumer.sh cg-crash auto    6 10000 auto
+./crash-consumer.sh cg-crash manual  6 10000 manual
+./crash-consumer.sh cg-crash handoff 6 10000 handoff
+```
+
+**Compare:**
+
+| Mode | Sink at kill | Committed at kill | Written twice | Never written | First message after the kill |
+|---|---|---|---|---|---|
+| auto | 4,082 | 3,445 | 637 (736 in another run) | 0 | 29.2 s |
+| manual | 4,133 | 4,133 | 0 | 0 | 30.0 s |
+| handoff | 4,048 | 10,000 | 0 | 5,952 | (nothing left to read) |
+
+Optional: compare commit cost with no simulated work, `WORK_MS=0 node s3-sink.mjs cg-crash fast-auto auto logs/fast-auto.txt` and the same with `manual` (lab: 0.2–0.4 s vs 0.6 s for 10,000), then count commit records in `__consumer_offsets` for each group with `./k.sh dump-log --offsets-decoder` (lab: 2 vs 10,000).
+
+## Exercise 3: three rebalance protocols (Concept 3)
+
+**Predict:** consumer B joins consumer A on a 6-partition topic at 1,200 orders/s. Under each protocol, which partitions stop, and for how long?
+
+```js
+// Session 3: what a rebalance does to processing. A producer writes 1,200 orders/s spread over 6 partitions;
+// consumer A runs from the start, consumer B joins at +8 s and leaves (clean disconnect) at +18 s.
+// For each partition we record the longest gap between two consecutive messages consumed, around the join and
+// around the leave, plus which consumer owned the partition afterwards.
+// Usage: node s3-rebalance.mjs <topic> <protocol>
+//   protocol: range | roundrobin | cooperative-sticky   (classic group protocol with that assignor)
+//             consumer                                  (new consumer group protocol, KIP-848)
+import { kafka, sleep } from './lib.mjs';
+const [topic, proto] = process.argv.slice(2);
+const groupId = `rb-${proto}-${Date.now()}`;
+const cfg = proto === 'consumer'
+  ? { 'group.protocol': 'consumer', kafkaJS: { groupId, fromBeginning: false } }
+  : { 'partition.assignment.strategy': proto, kafkaJS: { groupId, fromBeginning: false } };
+const T0 = Date.now(); const now = () => Date.now() - T0;
+const seen = {};                     // partition -> [{t, who}]
+const mk = name => { const c = kafka().consumer(structuredClone(cfg)); return { name, c }; };
+const startConsumer = async ({ name, c }) => {
+  await c.connect(); await c.subscribe({ topic });
+  c.run({ eachMessage: async ({ partition }) => { (seen[partition] ??= []).push({ t: now(), who: name }); } });
+};
+// Producer: 1,200 orders/s = 6 partitions x 200/s, every 10 ms one message per partition... x2.
+const p = kafka().producer(); await p.connect();
+let producing = true;
+(async () => { for (let tick = 0; producing; tick++) {
+  for (let part = 0; part < 6; part++) for (let k = 0; k < 2; k++) p.send({ topic, messages: [{ partition: part, value: String(now()) }] });
+  const due = (tick + 1) * 10; if (due > now()) await sleep(due - now());
+} })();
+const A = mk('A'), B = mk('B');
+await startConsumer(A);
+await sleep(8000 - now()); await startConsumer(B); const joinAt = now();
+await sleep(18000 - now()); const leaveAt = now(); await B.c.disconnect();
+await sleep(26000 - now()); producing = false; await sleep(500);
+await A.c.disconnect(); await p.disconnect();
+const gap = (arr, from, to) => { let g = 0, prev = null; for (const x of arr) { if (x.t < from) { prev = x.t; continue; } if (x.t > to) break; if (prev !== null) g = Math.max(g, x.t - prev); prev = x.t; } return g; };
+const owner = (arr, from, to) => [...new Set(arr.filter(x => x.t > from && x.t < to).map(x => x.who))].join('+');
+console.log(`${proto}: B joined at ${(joinAt / 1000).toFixed(1)} s, left at ${(leaveAt / 1000).toFixed(1)} s`);
+for (let part = 0; part < 6; part++) {
+  const a = seen[part] ?? [];
+  console.log(`  p${part}: max gap after join ${gap(a, joinAt, joinAt + 8000)} ms, after leave ${gap(a, leaveAt, leaveAt + 7000)} ms; owner while B in group: ${owner(a, joinAt + 6000, leaveAt)}`);
+}
+const all = Object.values(seen).flat().sort((x, y) => x.t - y.t);
+console.log(`  whole group: longest stretch with no message consumed: after join ${gap(all, joinAt, joinAt + 8000)} ms, after leave ${gap(all, leaveAt, leaveAt + 7000)} ms`);
+process.exit(0);
+```
+
+**Run:**
+
+```bash
+./k.sh topics --create --topic rb-6 --partitions 6 --replication-factor 1
+for pr in range cooperative-sticky consumer; do node s3-rebalance.mjs rb-6 $pr; done
+```
+
+**Compare** (lab medians of 3 runs): `range`: all six partitions paused, whole group stopped 112 ms (78–185); `cooperative-sticky`: the 3 moved partitions idle 3,079 ms, the others never stopped; `consumer` (KIP-848): moved partitions idle 2,810 ms, the others never stopped. Your owners may differ (which half B gets), the pattern should not.
+
+## Exercise 4: lag, idle members, slow handlers (Concept 4)
+
+**Predict:** (a) 1,000 orders/s in, about 445/s out: lag after 30 s? (b) four consumers, three partitions: messages per consumer? (c) a handler stuck for 40 s with `max.poll.interval.ms = 10000`: when does the other consumer take over, and from which offset?
+
+```js
+// Session 3: a consumer slower than the producer. Producer: 1,000 orders/s for 30 s on a 1-partition topic.
+// Consumer: about 2 ms of work per order. Every 5 s: produced, consumed, lag in messages, and how old the order
+// being processed is (now - its produce time).
+// Usage: node s3-lag.mjs <topic>
+import { kafka, sleep } from './lib.mjs';
+const topic = process.argv[2];
+const T0 = Date.now(); const now = () => Date.now() - T0;
+let produced = 0, consumed = 0, age = 0;
+const c = kafka().consumer({ kafkaJS: { groupId: `lag-${T0}`, fromBeginning: true } });
+await c.connect(); await c.subscribe({ topic });
+c.run({ eachMessage: async ({ message }) => { await sleep(2); consumed++; age = Date.now() - +message.value; } });
+const p = kafka().producer(); await p.connect();
+const log = setInterval(() => console.log(`+${(now() / 1000).toFixed(0)} s produced ${produced}, consumed ${consumed}, lag ${produced - consumed}, processing an order ${(age / 1000).toFixed(1)} s old`), 5000);
+for (let tick = 0; tick < 3000; tick++) {                    // 30 s, 10 orders per 10 ms
+  for (let k = 0; k < 10; k++) p.send({ topic, messages: [{ value: String(Date.now()) }] }).then(() => produced++);
+  const due = (tick + 1) * 10; if (due > now()) await sleep(due - now());
+}
+await sleep(5100); clearInterval(log);
+console.log(`group lag-${T0}`); await sleep(8000);
+await c.disconnect(); await p.disconnect(); process.exit(0);
+```
+
+```js
+// Session 3: four consumers in one group on a 3-partition topic, while a producer writes 600 orders/s.
+// Prints how many messages each consumer got in 15 s.
+// Usage: node s3-idle.mjs <topic>
+import { kafka, sleep } from './lib.mjs';
+const topic = process.argv[2];
+const groupId = `idle-${Date.now()}`;
+const got = { C1: 0, C2: 0, C3: 0, C4: 0 };
+const consumers = [];
+for (const name of Object.keys(got)) {
+  const c = kafka().consumer({ kafkaJS: { groupId, fromBeginning: false } });
+  await c.connect(); await c.subscribe({ topic });
+  c.run({ eachMessage: async () => { got[name]++; } });
+  consumers.push(c);
+}
+await sleep(5000);                                                   // let the group settle
+const p = kafka().producer(); await p.connect();
+for (let tick = 0; tick < 1500; tick++) {                           // 15 s, 6 orders per 10 ms, 2 per partition
+  for (let part = 0; part < 3; part++) p.send({ topic, messages: [{ partition: part, value: 'x' }, { partition: part, value: 'x' }] });
+  await sleep(10);
+}
+await sleep(2000);
+console.log('messages per consumer:', JSON.stringify(got));
+console.log(`describe the group now: kafka-consumer-groups.sh --describe --members --group ${groupId}`);
+await sleep(15000);                                                  // time to run the describe command
+for (const c of consumers) await c.disconnect();
+await p.disconnect(); process.exit(0);
+```
+
+```js
+// Session 3: a handler that blocks too long. Two consumers, X and Y, in one group on a 1-partition topic of
+// 1,000 orders. X owns the partition and gets stuck for 40 s on offset 50 (an external API that hangs).
+// max.poll.interval.ms = 10,000. Who processes what, and when?
+// Usage: node s3-slow.mjs <topic>
+import { kafka, sleep } from './lib.mjs';
+const topic = process.argv[2];
+const groupId = `slow-${Date.now()}`;
+const T0 = Date.now(); const t = () => ((Date.now() - T0) / 1000).toFixed(1);
+const processed = { X: [], Y: [] };
+const mk = (name, stuckAt) => {
+  const c = kafka().consumer({ 'max.poll.interval.ms': 10000, kafkaJS: { groupId, fromBeginning: true, sessionTimeout: 10000 } });
+  return { name, c, stuckAt };
+};
+const run = async ({ name, c, stuckAt }) => {
+  await c.connect(); await c.subscribe({ topic });
+  c.run({ eachMessage: async ({ message }) => {
+    const off = +message.offset;
+    if (off === stuckAt && !processed[name].includes(off)) {
+      console.log(`+${t()} s ${name}: offset ${off} calls the API, which hangs for 40 s`);
+      await sleep(40000);
+      console.log(`+${t()} s ${name}: offset ${off} finally returns`);
+    } else await sleep(20);                                        // normal order: 20 ms
+    processed[name].push(off);
+    if (processed[name].length === 1) console.log(`+${t()} s ${name}: first message, offset ${off}`);
+  } });
+};
+const X = mk('X', 50), Y = mk('Y', -1);
+await run(X); await sleep(3000); await run(Y);                    // Y joins 3 s later and gets nothing at first
+const timer = setInterval(() => console.log(`+${t()} s processed so far: X ${processed.X.length}, Y ${processed.Y.length}`), 10000);
+await sleep(70000); clearInterval(timer);
+const twice = processed.X.filter(o => processed.Y.includes(o));
+console.log(`X processed offsets ${Math.min(...processed.X)}-${Math.max(...processed.X)} (${processed.X.length}), Y processed ${processed.Y.length ? Math.min(...processed.Y) + '-' + Math.max(...processed.Y) : 'none'} (${processed.Y.length}); processed by both: ${twice.length} (offsets ${twice.length ? twice[0] + '-' + twice[twice.length - 1] : '-'})`);
+process.exit(0);
+```
+
+**Run:**
+
+```bash
+./k.sh topics --create --topic lag-1 --partitions 1 --replication-factor 1
+node s3-lag.mjs lag-1                      # then, while it waits: ./k.sh consumer-groups --describe --group <printed group>
+./k.sh topics --create --topic idle-3 --partitions 3 --replication-factor 1
+node s3-idle.mjs idle-3                    # then: ./k.sh consumer-groups --describe --members --group <printed group>
+./k.sh topics --create --topic slow-1 --partitions 1 --replication-factor 1
+node s1-load.mjs slow-1 1000
+node s3-slow.mjs slow-1
+```
+
+**Compare:** (a) lab lag 3,122 at +5 s growing to 16,726 at +30 s, orders 17.1 s old; (b) 0 / 3,000 / 3,000 / 3,000, one member with `#PARTITIONS 0`; (c) X stuck at +1.4 s, Y's first message at +20.9 s at offset 50 (19.5 s: twice the configured limit), X's late error `Maximum application poll interval (max.poll.interval.ms) exceeded`, offset 50 processed by both. Without `sessionTimeout: 10000` the client refuses to start: `` `max.poll.interval.ms`must be >= `session.timeout.ms` ``.
+
+## Reset
+
+```bash
+for t in cg-crash rb-6 lag-1 idle-3 slow-1; do ./k.sh topics --delete --topic $t; done
+```
+
+## Session quiz
+
+1. What is the difference between a consumer's position and its group's committed offset, and which one does `kafka-consumer-groups.sh` show?
+2. Why did the replacement consumer wait about 30 s after a `kill -9`, and what removes that wait on a planned shutdown?
+3. With auto-commit, 637 orders were written twice after a crash. Which ones, and why none were lost?
+4. Write the order of operations in a handler that gives at-least-once delivery, and the order that gives at-most-once.
+5. How did the hand-off handler lose 5,952 orders without any error?
+6. What did each rebalance protocol stop when B joined, and why might the measured winner change with 30 consumers?
+7. A topic has 3 partitions and lag keeps growing. Will a fourth consumer help? What will?
+8. A handler hangs on an external call. What happens to its consumer, its partition and the message it was processing?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-3-consumers-and-groups/lab/answers">Answers to the session quiz</DeepDive>
