@@ -1,0 +1,558 @@
+---
+title: "Concept 5: Whole-value rewrites and type drift"
+description: "Changing one key rewrites the whole document. In PostgreSQL, updating stock inside a 6 kB jsonb wrote 7.0 MB of WAL per 1,000 rows against 0.23 MB for a stock column, and reading the key touched 40,094 buffers against 74. In a small document with two GIN indexes, 10,000 one-key updates wrote 27–37 MB of WAL vs 5.6 MB without GIN. MySQL's binlog logged 12.07 MB for 1,000 updates with the default FULL row image, even when only the stock column changed; MINIMAL + PARTIAL_JSON logged 29 kB. And nothing stops a value from changing type: 1,334 stock values written as strings were silently skipped by @>, jsonpath and MongoDB queries until a CHECK, JSON_SCHEMA_VALID or $jsonSchema rule stopped them."
+type: "concept"
+tags: ["schema-design", "jsonb", "json", "wal", "binlog", "toast", "validation", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/storage-toast.html"
+  - "https://www.postgresql.org/docs/17/using-explain.html#USING-EXPLAIN-ANALYZE"
+  - "https://www.postgresql.org/docs/17/functions-json.html#FUNCTIONS-SQLJSON-PATH"
+  - "https://dev.mysql.com/doc/refman/8.4/en/json.html#json-partial-updates"
+  - "https://dev.mysql.com/doc/refman/8.4/en/replication-options-binary-log.html#sysvar_binlog_row_value_options"
+  - "https://dev.mysql.com/doc/refman/8.4/en/json-validation-functions.html"
+  - "https://www.mongodb.com/docs/manual/core/schema-validation/"
+---
+
+<Tldr>
+**Updates.** A document is one value; changing one key writes a new version of the value. **PostgreSQL**, 1,000 listings with a 6 kB document (description, images) stored in TOAST: `UPDATE … SET stock = stock + 1` on a real column wrote **226 kB of WAL**; the same change through `jsonb_set(attrs, '{stock}', …)` wrote **7.02 MB**, the whole document again. Reading `attrs->>'stock'` from those rows touched **40,094 buffers vs 74** for the column (44.8 vs 0.24 ms). For small in-line documents the extra cost is the indexes: 10,000 one-key updates wrote **5.6 MB** of WAL with no GIN and **27–37 MB** with two GIN indexes, because every key of the new version is re-indexed. **MySQL** with the default `binlog_row_image = FULL` logged **12.07 MB** for 1,000 updates of the 6 kB documents, even for an update of the separate `stock` column (the before and after images include the JSON). `MINIMAL` halved it (6.05 MB); `MINIMAL` + `binlog_row_value_options = PARTIAL_JSON` logged **29 kB**, but only for `JSON_SET` / `JSON_REPLACE` / `JSON_REMOVE` (`JSON_MERGE_PATCH`: 6.05 MB). **Type drift.** An importer wrote 1,334 `stock` values as strings. `@>` missed 134 of 400 rows with stock 13, a jsonpath `< 100` skipped 267 rows, and MongoDB's `{stock: {$lt: 100}}` skipped the same 267, all without an error; a cast failed the whole query on one `"169 g"`. Guards: a PostgreSQL `CHECK (jsonb_typeof(…))`, a MySQL `CHECK (JSON_SCHEMA_VALID(…))` or typed generated column, a MongoDB `$jsonSchema` validator.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Whole-value rewrite | Changing one key produces a complete new document value |
+| TOAST | PostgreSQL's out-of-line storage for values over about 2 kB; the row keeps a pointer |
+| HOT update | PostgreSQL update that skips index maintenance; needs no indexed column changed and free space on the page |
+| WAL bytes | Bytes written to PostgreSQL's write-ahead log, from `EXPLAIN (ANALYZE, WAL)` |
+| Row image | What MySQL's row-based binlog writes per changed row: `FULL` (all columns, before and after), `MINIMAL` (key before, changed columns after) |
+| `PARTIAL_JSON` | Binlog option that logs a JSON change as a diff when made with `JSON_SET`, `JSON_REPLACE`, `JSON_REMOVE` |
+| Type drift | The same key holding different JSON types in different documents (`13` vs `"13"`) |
+| **✓ / ✗** | Cheap or correct / expensive or silently wrong |
+
+## PostgreSQL: one key, whole value
+
+Lab tables: `listing_big` (10,000 rows; `stock int` column **and** a `stock` key inside `attrs`; `attrs` averages 6,056 bytes, stored in TOAST: heap 592 kB, TOAST 78 MB) and `listing` (200,000 rows, 345-byte documents, two GIN indexes). Each update ran inside `BEGIN … ROLLBACK`; WAL bytes are the lowest of 3–5 runs (runs right after a checkpoint add full-page images).
+
+<Flow
+  title="PostgreSQL: what one stock update writes"
+  height={420}
+  nodes={[
+    { id: 'app', label: 'Stock sync', sub: 'UPDATE stock', x: 290, y: 20, w: 220 },
+    { id: 'heap', label: 'Heap tuple', sub: 'new row version', x: 20, y: 160, w: 220 },
+    { id: 'toast', label: 'TOAST value', sub: '6 kB document', x: 290, y: 160, w: 220 },
+    { id: 'gin', label: 'GIN indexes', sub: 'ops + path_ops', x: 560, y: 160, w: 220 },
+    { id: 'heapv', label: 'Heap result', sub: 'written?', x: 20, y: 320, w: 220 },
+    { id: 'toastv', label: 'TOAST result', sub: 'written?', x: 290, y: 320, w: 220 },
+    { id: 'ginv', label: 'GIN result', sub: 'written?', x: 560, y: 320, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-heap', from: 'app', to: 'heap' },
+    { id: 'a-toast', from: 'app', to: 'toast' },
+    { id: 'a-gin', from: 'app', to: 'gin' },
+    { id: 'heap-v', from: 'heap', to: 'heapv' },
+    { id: 'toast-v', from: 'toast', to: 'toastv' },
+    { id: 'gin-v', from: 'gin', to: 'ginv' },
+  ]}
+  cases={[
+    {
+      title: 'stock as a column (big document)',
+      path: 'heap ✓ new small tuple → TOAST ✓ untouched, pointer reused → WAL 226 kB per 1,000 rows',
+      summary: 'The document is not copied when another column changes.',
+      steps: [
+        {
+          title: 'The update',
+          note: '1,000 rows of listing_big. No index on stock.',
+          code: 'UPDATE listing_big SET stock = stock + 1 WHERE id <= 1000;',
+          active: ['app', 'heap', 'toast'],
+          edges: ['a-heap', 'a-toast'],
+        },
+        {
+          title: 'Only the row changes',
+          note: 'The new heap tuple carries the same TOAST pointer. WAL: 3,011 records, 226 kB, about 226 bytes per row.',
+          active: ['heap', 'heapv', 'toast', 'toastv'],
+          edges: ['heap-v', 'toast-v'],
+          subs: { heapv: '✓ ~226 B WAL per row', toastv: '✓ not rewritten' },
+        },
+      ],
+    },
+    {
+      title: 'stock as a key inside the big document',
+      path: 'heap ✓ new tuple → TOAST ✗ the whole 6 kB written again → WAL 7.02 MB per 1,000 rows',
+      summary: 'jsonb_set returns a new document; the old one becomes dead TOAST chunks.',
+      steps: [
+        {
+          title: 'The update',
+          note: 'Same 1,000 rows, same logical change.',
+          code: "UPDATE listing_big SET attrs = jsonb_set(attrs, '{stock}', to_jsonb(stock + 1)) WHERE id <= 1000;",
+          active: ['app', 'heap', 'toast'],
+          edges: ['a-heap', 'a-toast'],
+        },
+        {
+          title: 'The whole value is written',
+          note: 'WAL: 15,020 records, 7.02 MB: about 7 kB per row, the size of the document plus chunk overhead. 31x the column update.',
+          active: ['toast', 'toastv', 'heap', 'heapv'],
+          edges: ['toast-v', 'heap-v'],
+          subs: { toastv: '✗ 6 kB rewritten per row', heapv: '✓ new tuple' },
+        },
+        {
+          title: 'Reading the key costs the same way',
+          note: 'sum(stock) over 10,000 rows: 74 heap pages, 0.24 ms. sum((attrs->>\'stock\')::int): every document detoasted, 40,094 buffer accesses, 44.8 ms (best of 5).',
+          code: "SELECT sum(stock) FROM listing_big;\nSELECT sum((attrs->>'stock')::int) FROM listing_big;",
+          active: ['app', 'toast', 'toastv'],
+          edges: ['a-toast', 'toast-v'],
+          subs: { toastv: '✗ 40,094 vs 74 buffers' },
+        },
+      ],
+    },
+    {
+      title: 'Small document, two GIN indexes',
+      path: 'heap ✓ new 345 B tuple → GIN ✗ every key re-indexed → WAL 27–37 MB vs 5.6 MB without GIN',
+      summary: 'Any change to an indexed column is a non-HOT update for every index on it.',
+      steps: [
+        {
+          title: 'The update',
+          note: '10,000 rows of listing, documents stored in the row (no TOAST).',
+          code: "UPDATE listing SET attrs = jsonb_set(attrs, '{stock}', to_jsonb((attrs->>'stock')::int + 1)) WHERE id <= 10000;",
+          active: ['app', 'heap', 'gin'],
+          edges: ['a-heap', 'a-gin'],
+        },
+        {
+          title: 'Without GIN indexes',
+          note: 'Indexes dropped inside the transaction: WAL 30,126 records, 5.59 MB, about 559 bytes per row (new tuple, old tuple marked, primary key entry).',
+          active: ['heap', 'heapv'],
+          edges: ['heap-v'],
+          subs: { heapv: '✓ 5.59 MB (559 B/row)' },
+        },
+        {
+          title: 'With jsonb_ops and jsonb_path_ops',
+          note: 'WAL 26.9–36.8 MB over three runs (84,000–108,000 records): 2.7–3.7 kB per row. Each new version gets entries for every key and value in both GINs, though only stock changed. The spread comes from GIN pending-list cleanups landing in some runs.',
+          active: ['gin', 'ginv'],
+          edges: ['gin-v'],
+          subs: { ginv: '✗ 27–37 MB (5–7x)' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Update, PostgreSQL | Rows | WAL | Per row |
+|---|---|---|---|
+| `stock` column, 6 kB document beside it | 1,000 | 226 kB | 226 B |
+| `stock` key inside the 6 kB document | 1,000 | 7.02 MB | 7.0 kB |
+| `stock` key in a 345 B document, no GIN | 10,000 | 5.59 MB | 559 B |
+| same, with `jsonb_ops` + `jsonb_path_ops` | 10,000 | 26.9–36.8 MB | 2.7–3.7 kB |
+
+None of these updates was HOT (`n_tup_hot_upd = 0` in `pg_stat_xact_user_tables`): the GIN updates because the indexed column changed, the others because the freshly vacuumed pages had no free space (`fillfactor` 100).
+
+## MySQL: what the binlog writes
+
+Same `listing_big` shape in MySQL (`attrs` averages 6,011 bytes by `JSON_STORAGE_SIZE`). Binlog bytes were summed from `SHOW BINLOG EVENTS` for the one transaction touching `sd34.listing_big`; the row-image settings are session variables.
+
+<Flow
+  title="MySQL: binlog bytes for 1,000 stock updates"
+  height={400}
+  nodes={[
+    { id: 'app', label: 'Stock sync', sub: 'UPDATE, autocommit', x: 290, y: 20, w: 220 },
+    { id: 'full', label: 'binlog_row_image FULL', sub: 'default', x: 20, y: 150, w: 220 },
+    { id: 'min', label: 'MINIMAL', sub: 'key + changed columns', x: 290, y: 150, w: 220 },
+    { id: 'part', label: 'MINIMAL + PARTIAL_JSON', sub: 'JSON as a diff', x: 560, y: 150, w: 220 },
+    { id: 'fullv', label: 'FULL result', sub: 'bytes', x: 20, y: 300, w: 220 },
+    { id: 'minv', label: 'MINIMAL result', sub: 'bytes', x: 290, y: 300, w: 220 },
+    { id: 'partv', label: 'PARTIAL_JSON result', sub: 'bytes', x: 560, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-full', from: 'app', to: 'full' },
+    { id: 'a-min', from: 'app', to: 'min' },
+    { id: 'a-part', from: 'app', to: 'part' },
+    { id: 'full-v', from: 'full', to: 'fullv' },
+    { id: 'min-v', from: 'min', to: 'minv' },
+    { id: 'part-v', from: 'part', to: 'partv' },
+  ]}
+  cases={[
+    {
+      title: 'Update the stock column',
+      path: 'FULL ✗ 12.07 MB (the JSON in both images) → MINIMAL ✓ 14 kB',
+      summary: 'With FULL images, a big JSON column is logged even when it does not change.',
+      steps: [
+        {
+          title: 'The update',
+          note: 'Only the INT column changes.',
+          code: 'UPDATE listing_big SET stock = stock + 1 WHERE id <= 1000;',
+          active: ['app', 'full', 'min'],
+          edges: ['a-full', 'a-min'],
+        },
+        {
+          title: 'Bytes logged',
+          note: 'FULL: 12,069,625 bytes, the 6 kB document twice per row (before and after image). MINIMAL: 14,326 bytes.',
+          active: ['full', 'fullv', 'min', 'minv'],
+          edges: ['full-v', 'min-v'],
+          subs: { fullv: '✗ 12.07 MB', minv: '✓ 14 kB' },
+        },
+      ],
+    },
+    {
+      title: 'Update the stock key with JSON_SET',
+      path: 'FULL ✗ 12.07 MB → MINIMAL ✗ 6.05 MB → MINIMAL + PARTIAL_JSON ✓ 29 kB',
+      summary: 'Only the partial format avoids logging the document.',
+      steps: [
+        {
+          title: 'The update',
+          note: 'One key changes inside each 6 kB document.',
+          code: "SET SESSION binlog_row_image = 'MINIMAL';\nSET SESSION binlog_row_value_options = 'PARTIAL_JSON';\nUPDATE listing_big SET attrs = JSON_SET(attrs, '$.stock', stock + 2) WHERE id <= 1000;",
+          active: ['app', 'full', 'min', 'part'],
+          edges: ['a-full', 'a-min', 'a-part'],
+        },
+        {
+          title: 'Bytes logged',
+          note: 'FULL: 12,069,625. MINIMAL: 6,049,940 (the new document once). MINIMAL + PARTIAL_JSON: 29,398, logged as Update_rows_partial events. FULL + PARTIAL_JSON: 6,084,940 (the before image is still whole).',
+          active: ['fullv', 'minv', 'part', 'partv', 'full', 'min'],
+          edges: ['full-v', 'min-v', 'part-v'],
+          subs: { fullv: '✗ 12.07 MB', minv: '✗ 6.05 MB', partv: '✓ 29 kB' },
+        },
+      ],
+    },
+    {
+      title: 'Partial needs the right function',
+      path: 'JSON_SET longer string ✓ 57 kB → JSON_MERGE_PATCH ✗ 6.05 MB',
+      summary: 'The diff is produced only by JSON_SET, JSON_REPLACE and JSON_REMOVE on the same column.',
+      steps: [
+        {
+          title: 'Two more updates under MINIMAL + PARTIAL_JSON',
+          note: 'A longer value through JSON_SET, and the same stock change through JSON_MERGE_PATCH.',
+          code: "UPDATE listing_big SET attrs = JSON_SET(attrs, '$.color', 'midnight-blue-limited-edition') WHERE id <= 1000;\nUPDATE listing_big SET attrs = JSON_MERGE_PATCH(attrs, JSON_OBJECT('stock', stock)) WHERE id <= 1000;",
+          active: ['app', 'part'],
+          edges: ['a-part'],
+        },
+        {
+          title: 'Bytes logged',
+          note: 'JSON_SET with a longer string: 57,506 bytes, still partial. JSON_MERGE_PATCH: 6,050,940 bytes, the whole document. An application that reads the document, edits it in code and writes it back behaves like the second.',
+          active: ['part', 'partv'],
+          edges: ['part-v'],
+          subs: { partv: '✓ 57 kB, ✗ MERGE_PATCH 6 MB' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| 1,000 updates, 6 kB documents | Row image | Binlog bytes |
+|---|---|---|
+| `SET stock = stock + 1` (column) | FULL | 12,069,625 |
+| `SET stock = stock + 1` (column) | NOBLOB | 12,126,957: identical to FULL measured at the same point (the documents had grown 57 bytes in the color test) |
+| `SET stock = stock + 1` (column) | MINIMAL | 14,326 |
+| `JSON_SET(attrs, '$.stock', …)` | FULL | 12,069,625 |
+| `JSON_SET(attrs, '$.stock', …)` | MINIMAL | 6,049,940 |
+| `JSON_SET(attrs, '$.stock', …)` | FULL + PARTIAL_JSON | 6,084,940 |
+| `JSON_SET(attrs, '$.stock', …)` | MINIMAL + PARTIAL_JSON | 29,398 |
+| `JSON_SET(attrs, '$.color', longer string)` | MINIMAL + PARTIAL_JSON | 57,506 |
+| `JSON_MERGE_PATCH(attrs, …)` | MINIMAL + PARTIAL_JSON | 6,050,940 |
+
+InnoDB can also apply `JSON_SET` / `JSON_REPLACE` / `JSON_REMOVE` in place when the new value is not larger (from the documentation; redo log bytes per statement cannot be isolated on a shared server). Before changing `binlog_row_image` server-wide, check what reads the binlog: CDC tools that expect full before images break with `MINIMAL` (see [Replication Session 7, MySQL binlog CDC](/blogs/databases/replication/session-7-logical-replication-cdc/concept-3-mysql-binlog-cdc)).
+
+## Type drift
+
+The documents accept any type for any key. To reproduce drift, a "TikTok importer" rewrote `stock` as a string for 1,334 listings, and a CSV upload wrote 20 weights as `"169 g"`. Everything below ran inside a transaction that was rolled back (MySQL, PostgreSQL) or was undone afterwards (MongoDB).
+
+### PostgreSQL
+
+<Flow
+  title="PostgreSQL: stock written as a string"
+  height={300}
+  nodes={[
+    { id: 'imp', label: 'TikTok importer', sub: 'writes "13", not 13', x: 20, y: 20, w: 220 },
+    { id: 'doc', label: 'listing.attrs', sub: '200,000 documents', x: 290, y: 20, w: 220 },
+    { id: 'chk', label: 'CHECK constraint', sub: 'jsonb_typeof = number', x: 560, y: 20, w: 220 },
+    { id: 'q1', label: '@> containment', sub: 'stock = 13', x: 20, y: 200, w: 220 },
+    { id: 'q2', label: 'jsonpath compare', sub: 'stock lower than 100', x: 290, y: 200, w: 220 },
+    { id: 'q3', label: '->> with a cast', sub: '::int', x: 560, y: 200, w: 220 },
+  ]}
+  edges={[
+    { id: 'imp-doc', from: 'imp', to: 'doc' },
+    { id: 'chk-doc', from: 'chk', to: 'doc' },
+    { id: 'doc-q1', from: 'doc', to: 'q1' },
+    { id: 'doc-q2', from: 'doc', to: 'q2' },
+    { id: 'doc-q3', from: 'doc', to: 'q3' },
+  ]}
+  cases={[
+    {
+      title: 'Strings get in',
+      path: 'importer → 1,334 string stocks, 20 "169 g" weights → no error',
+      summary: 'jsonb accepts any JSON type for any key.',
+      steps: [
+        {
+          title: 'The importer runs',
+          note: 'jsonb_typeof(attrs->\'stock\'): number 198,666, string 1,334.',
+          code: "UPDATE listing SET attrs = jsonb_set(attrs, '{stock}', to_jsonb(attrs->>'stock'))\nWHERE attrs->>'marketplace' = 'tiktok' AND id % 50 = 1;",
+          active: ['imp', 'doc'],
+          edges: ['imp-doc'],
+          subs: { doc: '1,334 string stocks' },
+        },
+      ],
+    },
+    {
+      title: 'Three queries on drifted data',
+      path: '@> ✗ 266 of 400 → jsonpath ✗ 39,733 of 40,000 → cast ✓ counts, ✗ ERROR on "169 g"',
+      summary: 'Typed comparisons skip strings without saying so.',
+      steps: [
+        {
+          title: 'Containment',
+          note: 'attrs @> \'{"stock": 13}\' → 266. attrs->>\'stock\' = \'13\' → 400. The number 13 does not contain the string "13".',
+          active: ['doc', 'q1'],
+          edges: ['doc-q1'],
+          subs: { q1: '✗ 266 of 400' },
+        },
+        {
+          title: 'jsonpath comparison',
+          note: 'attrs @? \'$.stock ? (@ < 100)\' → 39,733. (attrs->>\'stock\')::int < 100 → 40,000. In lax mode a comparison between a string and a number is unknown, so 267 rows vanish.',
+          active: ['doc', 'q2'],
+          edges: ['doc-q2'],
+          subs: { q2: '✗ 39,733 of 40,000' },
+        },
+        {
+          title: 'Cast',
+          note: 'The ->> text cast handles "13". But sum((attrs->>\'weight_g\')::int) over all rows: ERROR: invalid input syntax for type integer: "169 g". One bad document fails the whole report. ORDER BY attrs->\'stock\' puts all strings before all numbers.',
+          active: ['doc', 'q3'],
+          edges: ['doc-q3'],
+          subs: { q3: '✓ "13" ok, ✗ "169 g" ERROR' },
+        },
+      ],
+    },
+    {
+      title: 'Add a CHECK constraint',
+      path: 'NOT VALID ✓ blocks new strings → VALIDATE ✗ fails on the 1,334 old ones',
+      summary: 'Guard new writes now, clean old rows, then validate.',
+      steps: [
+        {
+          title: 'Guard new rows',
+          note: 'INSERT … \'{"stock": "5"}\' → ERROR: new row for relation "listing" violates check constraint "listing_stock_is_number".',
+          code: "ALTER TABLE listing ADD CONSTRAINT listing_stock_is_number\n  CHECK (jsonb_typeof(attrs->'stock') = 'number') NOT VALID;",
+          active: ['chk', 'doc'],
+          edges: ['chk-doc'],
+          subs: { chk: '✓ new rows checked' },
+        },
+        {
+          title: 'Validate old rows',
+          note: 'ALTER TABLE listing VALIDATE CONSTRAINT listing_stock_is_number → ERROR: check constraint "listing_stock_is_number" of relation "listing" is violated by some row. Fix the 1,334 rows first.',
+          active: ['chk', 'doc'],
+          edges: ['chk-doc'],
+          subs: { chk: '✗ 1,334 old rows fail' },
+        },
+      ],
+    },
+  ]}
+/>
+
+### MySQL
+
+<Flow
+  title="MySQL: stock written as a string"
+  height={300}
+  nodes={[
+    { id: 'imp', label: 'TikTok importer', sub: 'writes "13", not 13', x: 20, y: 20, w: 220 },
+    { id: 'doc', label: 'listing.attrs', sub: '200,000 documents', x: 290, y: 20, w: 220 },
+    { id: 'chk', label: 'Guards', sub: 'CHECK, generated column', x: 560, y: 20, w: 220 },
+    { id: 'q1', label: 'JSON compare', sub: "attrs->'$.stock' lower than 100", x: 20, y: 200, w: 220 },
+    { id: 'q2', label: 'JSON_CONTAINS', sub: 'stock = 13', x: 290, y: 200, w: 220 },
+    { id: 'q3', label: 'CAST of ->>', sub: 'AS UNSIGNED', x: 560, y: 200, w: 220 },
+  ]}
+  edges={[
+    { id: 'imp-doc', from: 'imp', to: 'doc' },
+    { id: 'chk-doc', from: 'chk', to: 'doc' },
+    { id: 'doc-q1', from: 'doc', to: 'q1' },
+    { id: 'doc-q2', from: 'doc', to: 'q2' },
+    { id: 'doc-q3', from: 'doc', to: 'q3' },
+  ]}
+  cases={[
+    {
+      title: 'Queries on drifted data',
+      path: 'JSON compare ✗ 39,733 → JSON_CONTAINS ✗ 266 of 400 → CAST ✗ warning 1292, "169 g" read as 169',
+      summary: 'Same silent misses; casts warn instead of failing.',
+      steps: [
+        {
+          title: 'The importer runs',
+          note: 'JSON_TYPE(attrs->\'$.stock\'): INTEGER 198,666, STRING 1,334.',
+          code: "UPDATE listing SET attrs = JSON_SET(attrs, '$.stock', CAST(attrs->>'$.stock' AS CHAR))\nWHERE attrs->>'$.marketplace' = 'tiktok' AND id % 50 = 1;",
+          active: ['imp', 'doc'],
+          edges: ['imp-doc'],
+          subs: { doc: '1,334 STRING stocks' },
+        },
+        {
+          title: 'JSON comparison and containment',
+          note: "attrs->'$.stock' < 100 → 39,733 (a JSON string is not compared as a number); attrs->>'$.stock' < 100 → 40,000. JSON_CONTAINS(attrs, '13', '$.stock') → 266; attrs->>'$.stock' = '13' → 400.",
+          active: ['doc', 'q1', 'q2'],
+          edges: ['doc-q1', 'doc-q2'],
+          subs: { q1: '✗ 39,733 of 40,000', q2: '✗ 266 of 400' },
+        },
+        {
+          title: 'Cast',
+          note: "SUM(CAST(attrs->>'$.weight_g' AS UNSIGNED)) returned a number with Warning 1292: Truncated incorrect INTEGER value: '169 g'. The query succeeds; a value like \"1,200 g\" would become 1.",
+          active: ['doc', 'q3'],
+          edges: ['doc-q3'],
+          subs: { q3: '✗ warning, not error' },
+        },
+      ],
+    },
+    {
+      title: 'Guards',
+      path: 'CHECK JSON_TYPE ✓ refuses drifted table (3819) → JSON_SCHEMA_VALID ✓ rejects INSERT → STORED INT column ✓ rejects "120 g" (1265)',
+      summary: 'MySQL checks existing rows when a CHECK is added: there is no NOT VALID.',
+      steps: [
+        {
+          title: 'CHECK on a table that already drifted',
+          note: "On a 2,000-row copy with one string stock: ALTER TABLE drift ADD CONSTRAINT stock_is_int CHECK (JSON_TYPE(attrs->'$.stock') = 'INTEGER') → ERROR 3819 (HY000): Check constraint 'stock_is_int' is violated. A STORED generated INT column on weight_g → ERROR 1265 (01000): Data truncated for column 'weight_g' at row 7.",
+          active: ['chk', 'doc'],
+          edges: ['chk-doc'],
+          subs: { chk: '✗ ALTER fails until fixed' },
+        },
+        {
+          title: 'After fixing the rows',
+          note: 'A JSON Schema CHECK (stock integer ≥ 0, price.currency VND or USD) and the STORED weight_g INT column were added. INSERT with "stock": "5" → ERROR 3819 … \'attrs_schema\' is violated; with "weight_g": "120 g" → ERROR 1265; with currency THB → ERROR 3819.',
+          code: `ALTER TABLE drift ADD CONSTRAINT attrs_schema CHECK (JSON_SCHEMA_VALID('{"type":"object",
+  "required":["stock","price"],
+  "properties":{"stock":{"type":"integer","minimum":0},
+    "price":{"type":"object","properties":{"currency":{"enum":["VND","USD"]}}}}}', attrs));`,
+          active: ['chk', 'doc'],
+          edges: ['chk-doc'],
+          subs: { chk: '✓ 3 bad INSERTs rejected' },
+        },
+      ],
+    },
+  ]}
+/>
+
+`JSON_SCHEMA_VALIDATION_REPORT` explains a failure: `"The JSON document location '#/stock' failed requirement 'type' at JSON Schema location '#/properties/stock'"`.
+
+### MongoDB
+
+<Flow
+  title="MongoDB: stock written as a string"
+  height={300}
+  nodes={[
+    { id: 'imp', label: 'TikTok importer', sub: 'writes "13", not 13', x: 20, y: 20, w: 220 },
+    { id: 'coll', label: 'sd34.listing', sub: '200,000 documents', x: 290, y: 20, w: 220 },
+    { id: 'val', label: '$jsonSchema validator', sub: 'stock: bsonType int', x: 560, y: 20, w: 220 },
+    { id: 'q1', label: 'Range query', sub: 'stock: $lt 100', x: 20, y: 200, w: 220 },
+    { id: 'q2', label: 'Equality query', sub: 'stock: 13', x: 290, y: 200, w: 220 },
+    { id: 'q3', label: '$type query', sub: 'find the drift', x: 560, y: 200, w: 220 },
+  ]}
+  edges={[
+    { id: 'imp-coll', from: 'imp', to: 'coll' },
+    { id: 'val-coll', from: 'val', to: 'coll' },
+    { id: 'coll-q1', from: 'coll', to: 'q1' },
+    { id: 'coll-q2', from: 'coll', to: 'q2' },
+    { id: 'coll-q3', from: 'coll', to: 'q3' },
+  ]}
+  cases={[
+    {
+      title: 'Queries on drifted data',
+      path: '$lt ✗ 39,733 (type bracketing) → equality ✗ 266 + 134 → $type ✓ 1,334 found',
+      summary: 'MongoDB compares only values of the same BSON type class.',
+      steps: [
+        {
+          title: 'The importer runs',
+          note: 'updateMany with an aggregation pipeline: modifiedCount 1,334.',
+          code: "db.listing.updateMany({ marketplace: 'tiktok', _id: { $mod: [50, 1] } },\n  [{ $set: { stock: { $toString: '$stock' } } }])",
+          active: ['imp', 'coll'],
+          edges: ['imp-coll'],
+          subs: { coll: '1,334 string stocks' },
+        },
+        {
+          title: 'Range and equality',
+          note: 'countDocuments({ stock: { $lt: 100 } }) → 39,733 (40,000 before). { stock: 13 } → 266; { stock: \'13\' } → 134. A range on numbers never matches strings.',
+          active: ['coll', 'q1', 'q2'],
+          edges: ['coll-q1', 'coll-q2'],
+          subs: { q1: '✗ 39,733 of 40,000', q2: '✗ 266 + 134' },
+        },
+        {
+          title: 'Find the drift',
+          note: 'countDocuments({ stock: { $type: \'string\' } }) → 1,334. Sorting { stock: -1 } returned strings first ("63"): strings sort after numbers in BSON order.',
+          active: ['coll', 'q3'],
+          edges: ['coll-q3'],
+          subs: { q3: '✓ 1,334 found' },
+        },
+      ],
+    },
+    {
+      title: 'Add a validator',
+      path: 'collMod ✓ ok, old docs not checked → insert ✗ 121 → strict: update of an old doc ✗ 121 → moderate ✓ allowed',
+      summary: 'Validation applies to writes, never retroactively.',
+      steps: [
+        {
+          title: 'collMod succeeds on a drifted collection',
+          note: 'collMod with validator $jsonSchema (stock bsonType int, minimum 0; price.currency enum VND/USD), validationLevel strict: ok 1. countDocuments({ $nor: [{ $jsonSchema: schema }] }) → 1,334 invalid documents still there.',
+          active: ['val', 'coll'],
+          edges: ['val-coll'],
+          subs: { val: 'strict, action error' },
+        },
+        {
+          title: 'New writes are checked',
+          note: 'insertOne({ …, stock: \'5\' }) → code 121, "Document failed validation", details: propertyName stock, bsonType int, reason "type did not match", consideredType string.',
+          active: ['imp', 'coll', 'val'],
+          edges: ['imp-coll', 'val-coll'],
+          subs: { val: '✓ insert rejected (121)' },
+        },
+        {
+          title: 'Old documents under strict and moderate',
+          note: 'strict: updateOne({ _id: 1 }, { $set: { color: \'red\' } }) on a drifted document → 121, although the update did not touch stock. Setting stock to NumberInt(13) worked. moderate: the same color update on drifted _id 51 succeeded.',
+          active: ['val', 'coll'],
+          edges: ['val-coll'],
+          subs: { val: 'strict ✗ / moderate ✓' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Drifted `stock` (1,334 strings) | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Equality 13 (400 true) | `@>`: 266 | `JSON_CONTAINS`: 266 | `{stock: 13}`: 266 |
+| Range below 100 (40,000 true) | jsonpath: 39,733 | `attrs->'$.stock' < 100`: 39,733 | `$lt`: 39,733 |
+| Text extraction | `->>` handles `"13"` | `->>` handles `"13"` | `$toInt` in aggregation |
+| Bad cast | ERROR, query fails | Warning 1292, value truncated | — |
+| Guard | `CHECK (jsonb_typeof(…))`, `NOT VALID` then `VALIDATE` | `CHECK (JSON_SCHEMA_VALID(…))`, typed generated column; existing rows checked at `ALTER` | `$jsonSchema` validator; existing documents not checked |
+
+<Pitfall>
+A JSON key that is updated often and lives in a big document turns every small update into a full rewrite: 31x the WAL in PostgreSQL. In MySQL the default FULL row image logs the whole document twice on any update of the row, key or column alike (12 MB per 1,000 rows; `NOBLOB` did not help), so there the fix is `MINIMAL` (column: 14 kB) or `MINIMAL` + `PARTIAL_JSON` (key via `JSON_SET`: 29 kB). Keep fast-changing values (stock, price, status) in their own columns or their own table, and keep the document for attributes that are written once and read together. When a key does stay in JSON, put a type guard on it before the first importer writes it, not after.
+</Pitfall>
+
+## Real-world scenario: flash-sale stock sync
+
+During a Shopee flash sale, a stock sync job updates `stock` for 20,000 listings every minute. Stock lives inside `attrs`, next to a 6 kB description.
+
+| Setting | Per minute (scaled from the 1,000-row measurements) |
+|---|---|
+| PostgreSQL, key in document | about 140 MB of WAL (7.02 MB × 20) |
+| PostgreSQL, `stock` column | about 4.5 MB (226 kB × 20) |
+| MySQL FULL row image, key or column | about 240 MB of binlog (12.07 MB × 20), shipped to every replica |
+| MySQL MINIMAL + PARTIAL_JSON, `JSON_SET` | about 0.6 MB |
+
+In PostgreSQL the fix with the smallest blast radius is a `stock` column (or a stock table per warehouse, Session 4), with `attrs` left alone. In MySQL a column alone changes nothing under FULL images: it also needs `binlog_row_image = MINIMAL` (about 0.3 MB per minute), after checking that no binlog consumer needs full before images.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Replication Session 2, synchronous commit](/blogs/databases/replication/session-2-sync-vs-async/concept-1-postgresql-synchronous-commit) | WAL and binlog volume is what replicas must receive and replay before they catch up |
+| Concept 2 | The GIN indexes that multiplied the WAL |
+| Session 4 | Where stock and prices go in a product model |
+
+## Key takeaways
+
+1. A one-key change writes the whole document: 7.0 kB of WAL per row for a 6 kB document vs 226 B for a column.
+2. GIN indexes on the document make every small update re-index every key (5–7x the WAL here).
+3. MySQL's FULL row image (and NOBLOB, in this test) logs a big JSON column on every update of the row, changed or not; MINIMAL + PARTIAL_JSON with `JSON_SET` logged 29 kB instead of 12 MB.
+4. Type drift is silent in all three engines: containment, jsonpath and range queries skip the wrong-typed values.
+5. Guards exist in each engine; they check new writes, and only PostgreSQL's `VALIDATE` and MySQL's `ALTER … CHECK` check old rows.
+
+## Check questions
+
+1. Why did a `stock` column update write 226 kB of WAL and a `jsonb_set` on the same rows 7.02 MB?
+2. Why did the GIN indexes multiply WAL for an update that changed one number?
+3. Why did MySQL log 12 MB for updating an INT column next to a JSON column, and which settings reduce it?
+4. Which update forms can MySQL log as a partial JSON diff? What happens when the application rewrites the whole document?
+5. 1,334 stock values became strings. Which queries returned wrong counts in each engine, and which one failed loudly?
+6. Compare the three guards (CHECK, JSON_SCHEMA_VALID, `$jsonSchema`) on how they treat existing documents.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-3-json-columns/concept-5-rewrites-and-type-drift/answers">Worked answers to Q1–Q6</DeepDive>

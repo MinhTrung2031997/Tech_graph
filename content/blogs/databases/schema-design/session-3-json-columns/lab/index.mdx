@@ -1,0 +1,482 @@
+---
+title: "Lab and session quiz: JSON columns"
+description: "Load 200,000 marketplace listings as json, jsonb, MySQL JSON and TEXT, and MongoDB documents. Measure size and read cost, test which GIN class and which MySQL index serves which filter (including the character-set trap), watch a missing per-key statistic pick a nested loop over 80,000 rows, measure WAL and binlog bytes for one-key updates, and reproduce type drift and its guards in all three engines."
+type: "how-to"
+tags: ["schema-design", "json", "jsonb", "postgresql", "mysql", "mongodb", "lab"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/datatype-json.html"
+  - "https://www.postgresql.org/docs/17/sql-createstatistics.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/json.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/create-index.html#create-index-multi-valued"
+  - "https://www.mongodb.com/docs/manual/core/schema-validation/"
+---
+
+<Tldr>
+Uses the shared lab containers: PostgreSQL 17 `idx-pg`, MySQL 8.4 `idx-mysql`, MongoDB 8.0 `idx-mongo`. This session creates its own data (it does not need the [Session 1](/blogs/databases/schema-design/session-1-normalization/lab) base schema). The scripts drop and recreate tables named `listing`, `listing_json`, `listing_text`, `listing_big`, `order_line` and `drift`, so they run in their own namespace: schema **`s3`** inside database `sd` in PostgreSQL, database **`sd_s3`** in MySQL and MongoDB. The quoted results come from the same scripts run on a shared laptop server; timings are best of 3 or 5 and vary 2–5x between runs, buffer counts, WAL and binlog bytes and row counts do not.
+</Tldr>
+
+## Setup
+
+```bash
+docker exec -it idx-pg psql -U postgres -c "CREATE DATABASE sd" 2>/dev/null   # skip if it exists
+docker exec -it idx-pg psql -U postgres -d sd -c "CREATE SCHEMA IF NOT EXISTS s3"
+docker exec -it idx-mysql mysql -uroot -plab -e "CREATE DATABASE IF NOT EXISTS sd_s3"
+
+alias s3pg='docker exec -it -e PGOPTIONS="-c search_path=s3" idx-pg psql -U postgres -d sd'
+alias s3my='docker exec -it idx-mysql mysql -uroot -plab --default-character-set=utf8mb4 sd_s3'
+alias s3mg='docker exec -it idx-mongo mongosh --quiet sd_s3'
+```
+
+`--default-character-set=utf8mb4` matters: without it this client connects as `latin1`, and Exercise 3 shows what that does to JSON indexes. To run a script file: `docker exec -i -e PGOPTIONS="-c search_path=s3" idx-pg psql -U postgres -d sd < file.sql`, `docker exec -i idx-mysql mysql -uroot -plab --default-character-set=utf8mb4 sd_s3 < file.sql`, and `docker cp file.js idx-mongo:/tmp/ && docker exec idx-mongo mongosh --quiet sd_s3 /tmp/file.js`.
+
+## Seed: PostgreSQL
+
+200,000 listings (same text as `json` and `jsonb`), 1,000,000 order lines, and 10,000 listings with a 6 kB document. About 30 s.
+
+```sql
+-- Session 3 seed: 200,000 marketplace listings with a JSON attribute document each.
+DROP TABLE IF EXISTS listing, listing_json CASCADE;
+
+-- The same document text, stored once as json (text) and once as jsonb (binary).
+CREATE TABLE listing_json (id bigint PRIMARY KEY, sku text NOT NULL, attrs json  NOT NULL);
+CREATE TABLE listing      (id bigint PRIMARY KEY, sku text NOT NULL, attrs jsonb NOT NULL);
+
+CREATE TEMP TABLE src AS
+SELECT i,
+       'SKU-' || lpad(i::text, 6, '0') AS sku,
+       jsonb_strip_nulls(jsonb_build_object(
+         'marketplace', (ARRAY['shopee','tiktok','lazada'])[1 + i % 3],
+         'category',    (ARRAY['phone_case','tshirt','lipstick','kettle'])[1 + (i / 3) % 4],
+         -- brand b01 is 40% of rows; b02..b50 share the rest (about 2,450 each)
+         'brand',       CASE WHEN i % 5 < 2 THEN 'b01' ELSE 'b' || lpad((2 + (i * 37) % 49)::text, 2, '0') END,
+         -- teal is rare: 200 rows
+         'color',       CASE WHEN i % 1000 = 0 THEN 'teal' ELSE (ARRAY['black','white','red','blue','green','pink'])[1 + (i / 7) % 6] END,
+         'size',        CASE WHEN (i / 3) % 4 = 1 THEN (ARRAY['S','M','L','XL'])[1 + (i / 12) % 4] END,
+         'tags',        (SELECT jsonb_agg(DISTINCT t) FROM unnest(ARRAY[
+                           (ARRAY['clearance','gift','new','bestseller','freeship','bundle','imported'])[1 + i % 7],
+                           (ARRAY['clearance','gift','new','bestseller','freeship','bundle','imported'])[1 + (i / 7) % 7],
+                           CASE WHEN i % 100 = 0 THEN 'flash_sale' END]) AS t WHERE t IS NOT NULL),
+         'price',       jsonb_build_object('amount', 50000 + ((i * 7919) % 950) * 1000, 'currency', 'VND'),
+         'stock',       (i * 13) % 500,
+         'weight_g',    50 + (i * 17) % 2000,
+         'platform',    CASE i % 3
+                          WHEN 0 THEN jsonb_build_object('shopee_item_id', 10000000000 + i, 'model_id', i * 10, 'logistics', jsonb_build_array('spx','ghn'))
+                          WHEN 1 THEN jsonb_build_object('tiktok_product_id', '1729' || lpad(i::text, 15, '0'), 'tiktok_sku_id', '1730' || lpad(i::text, 15, '0'))
+                          ELSE        jsonb_build_object('lazada_item_id', 2000000000 + i, 'seller_sku', 'LZ-' || i)
+                        END
+       ))::text AS doc
+FROM generate_series(1, 200000) AS i;  -- jsonb_strip_nulls drops "size" outside tshirts
+
+INSERT INTO listing_json SELECT i, sku, doc::json  FROM src;
+INSERT INTO listing      SELECT i, sku, doc::jsonb FROM src;
+VACUUM ANALYZE listing_json, listing;
+
+-- 1,000,000 order lines, 5 per listing
+DROP TABLE IF EXISTS order_line;
+CREATE TABLE order_line (
+  id         bigint PRIMARY KEY,
+  listing_id bigint NOT NULL REFERENCES listing (id),
+  qty        int    NOT NULL,
+  unit_price bigint NOT NULL
+);
+INSERT INTO order_line
+SELECT i, 1 + (i * 7) % 200000, 1 + i % 3, 50000 + (i % 950) * 1000
+FROM generate_series(1, 1000000) AS i;
+CREATE INDEX order_line_listing ON order_line (listing_id);
+VACUUM ANALYZE order_line;
+
+-- 10,000 listings with a large document (description + images): about 6 kB of JSON each.
+-- stock is kept twice: as a key inside attrs and as its own column, to compare updates.
+DROP TABLE IF EXISTS listing_big;
+CREATE TABLE listing_big (
+  id    bigint PRIMARY KEY,
+  stock int    NOT NULL,
+  attrs jsonb  NOT NULL
+);
+INSERT INTO listing_big
+SELECT l.id, (l.attrs->>'stock')::int,
+       l.attrs || jsonb_build_object(
+         'description', (SELECT string_agg(md5(l.id || '-' || k), ' ') FROM generate_series(1, 160) AS k),
+         'images',      (SELECT jsonb_agg('https://cdn.example.com/p/' || l.id || '/' || k || '.jpg') FROM generate_series(1, 10) AS k))
+FROM listing AS l
+WHERE l.id <= 10000;
+VACUUM ANALYZE listing_big;
+```
+
+Check: `SELECT count(*), avg(pg_column_size(attrs))::int FROM listing;` → 200000, 345. `SELECT count(*) FROM listing WHERE attrs @> '{"color":"teal"}';` → 200.
+
+## Seed: MySQL
+
+The same listings, the same documents in a `TEXT` column, the order lines and the big documents. About 20 s.
+
+```sql
+SET NAMES utf8mb4;
+-- Session 3 seed (MySQL): the same 200,000 listings as PostgreSQL.
+DROP TABLE IF EXISTS listing;
+CREATE TABLE listing (
+  id    BIGINT PRIMARY KEY,
+  sku   VARCHAR(20) NOT NULL,
+  attrs JSON NOT NULL
+);
+SET SESSION cte_max_recursion_depth = 200000;
+INSERT INTO listing (id, sku, attrs)
+WITH RECURSIVE seq (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 200000),
+t AS (
+  SELECT i,
+         ELT(1 + i % 7,       'clearance','gift','new','bestseller','freeship','bundle','imported') AS t1,
+         ELT(1 + (i DIV 7) % 7, 'clearance','gift','new','bestseller','freeship','bundle','imported') AS t2
+  FROM seq
+)
+SELECT i,
+       CONCAT('SKU-', LPAD(i, 6, '0')),
+       JSON_MERGE_PATCH(
+         JSON_OBJECT(
+           'marketplace', ELT(1 + i % 3, 'shopee','tiktok','lazada'),
+           'category',    ELT(1 + (i DIV 3) % 4, 'phone_case','tshirt','lipstick','kettle'),
+           'brand',       IF(i % 5 < 2, 'b01', CONCAT('b', LPAD(2 + (i * 37) % 49, 2, '0'))),
+           'color',       IF(i % 1000 = 0, 'teal', ELT(1 + (i DIV 7) % 6, 'black','white','red','blue','green','pink')),
+           'tags',        IF(i % 100 = 0,
+                             IF(t1 = t2, JSON_ARRAY(t1, 'flash_sale'), JSON_ARRAY(LEAST(t1, t2), GREATEST(t1, t2), 'flash_sale')),
+                             IF(t1 = t2, JSON_ARRAY(t1), JSON_ARRAY(LEAST(t1, t2), GREATEST(t1, t2)))),
+           'price',       JSON_OBJECT('amount', 50000 + ((i * 7919) % 950) * 1000, 'currency', 'VND'),
+           'stock',       (i * 13) % 500,
+           'weight_g',    50 + (i * 17) % 2000,
+           'platform',    CASE i % 3
+                            WHEN 0 THEN JSON_OBJECT('shopee_item_id', 10000000000 + i, 'model_id', i * 10, 'logistics', JSON_ARRAY('spx','ghn'))
+                            WHEN 1 THEN JSON_OBJECT('tiktok_product_id', CONCAT('1729', LPAD(i, 15, '0')), 'tiktok_sku_id', CONCAT('1730', LPAD(i, 15, '0')))
+                            ELSE        JSON_OBJECT('lazada_item_id', 2000000000 + i, 'seller_sku', CONCAT('LZ-', i))
+                          END),
+         -- a null in a merge patch removes the key: "size" exists only on tshirts
+         JSON_OBJECT('size', IF((i DIV 3) % 4 = 1, ELT(1 + (i DIV 12) % 4, 'S','M','L','XL'), NULL)))
+FROM t;
+ANALYZE TABLE listing;
+
+-- The same documents in a TEXT column (Concept 1)
+DROP TABLE IF EXISTS listing_text;
+CREATE TABLE listing_text (id BIGINT PRIMARY KEY, sku VARCHAR(20), attrs TEXT)
+  SELECT id, sku, CAST(attrs AS CHAR) AS attrs FROM listing;
+
+-- 1,000,000 order lines, 5 per listing (MySQL)
+DROP TABLE IF EXISTS order_line;
+CREATE TABLE order_line (
+  id         BIGINT PRIMARY KEY,
+  listing_id BIGINT NOT NULL,
+  qty        INT    NOT NULL,
+  unit_price BIGINT NOT NULL,
+  KEY order_line_listing (listing_id)
+);
+SET SESSION cte_max_recursion_depth = 1000000;
+INSERT INTO order_line
+WITH RECURSIVE seq (i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM seq WHERE i < 1000000)
+SELECT i, 1 + (i * 7) % 200000, 1 + i % 3, 50000 + (i % 950) * 1000 FROM seq;
+ANALYZE TABLE order_line;
+
+-- 10,000 listings with a large document (description + images), stock also as its own column (MySQL)
+DROP TABLE IF EXISTS listing_big;
+CREATE TABLE listing_big (
+  id    BIGINT PRIMARY KEY,
+  stock INT  NOT NULL,
+  attrs JSON NOT NULL
+);
+SET SESSION group_concat_max_len = 100000;
+INSERT INTO listing_big
+WITH RECURSIVE k (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM k WHERE n < 160)
+SELECT l.id, l.attrs->>'$.stock',
+       JSON_SET(l.attrs,
+         '$.description', (SELECT GROUP_CONCAT(MD5(CONCAT(l.id, '-', k.n)) ORDER BY k.n SEPARATOR ' ') FROM k),
+         '$.images',      (SELECT JSON_ARRAYAGG(CONCAT('https://cdn.example.com/p/', l.id, '/', k.n, '.jpg')) FROM k WHERE k.n <= 10))
+FROM listing AS l
+WHERE l.id <= 10000;
+ANALYZE TABLE listing_big;
+```
+
+Check: `SELECT AVG(JSON_STORAGE_SIZE(attrs)) FROM listing;` → about 296; `SELECT COUNT(*) FROM listing WHERE 'flash_sale' MEMBER OF (attrs->'$.tags');` → 2000.
+
+## Seed: MongoDB
+
+```js
+// Session 3 seed (MongoDB): the same 200,000 listings as documents.
+db.listing.drop();
+const TAGS = ['clearance', 'gift', 'new', 'bestseller', 'freeship', 'bundle', 'imported'];
+const COLORS = ['black', 'white', 'red', 'blue', 'green', 'pink'];
+const pad = (n, w) => String(n).padStart(w, '0');
+let batch = [];
+for (let i = 1; i <= 200000; i++) {
+  const d = {
+    _id: i,
+    sku: 'SKU-' + pad(i, 6),
+    marketplace: ['shopee', 'tiktok', 'lazada'][i % 3],
+    category: ['phone_case', 'tshirt', 'lipstick', 'kettle'][Math.floor(i / 3) % 4],
+    brand: i % 5 < 2 ? 'b01' : 'b' + pad(2 + (i * 37) % 49, 2),
+    color: i % 1000 === 0 ? 'teal' : COLORS[Math.floor(i / 7) % 6],
+    tags: [...new Set([TAGS[i % 7], TAGS[Math.floor(i / 7) % 7]])].sort().concat(i % 100 === 0 ? ['flash_sale'] : []),
+    price: { amount: 50000 + ((i * 7919) % 950) * 1000, currency: 'VND' },
+    stock: (i * 13) % 500,
+    weight_g: 50 + (i * 17) % 2000,
+  };
+  if (Math.floor(i / 3) % 4 === 1) d.size = ['S', 'M', 'L', 'XL'][Math.floor(i / 12) % 4];
+  batch.push(d);
+  if (batch.length === 10000) { db.listing.insertMany(batch); batch = []; }
+}
+print(db.listing.countDocuments());
+```
+
+## Exercise 1: json vs jsonb, JSON vs TEXT (Concept 1)
+
+```sql
+-- s3pg: normalization
+SELECT '{"sku":"A-1",  "price": 129000, "price": 99000, "amount": 1.50}'::json  AS as_json,
+       '{"sku":"A-1",  "price": 129000, "price": 99000, "amount": 1.50}'::jsonb AS as_jsonb;
+-- size
+SELECT avg(pg_column_size(attrs))::int FROM listing_json;   -- 286
+SELECT avg(pg_column_size(attrs))::int FROM listing;        -- 345
+-- read cost: run each 3 times
+SET max_parallel_workers_per_gather = 0;
+\timing on
+SELECT count(*) FROM listing_json WHERE attrs->>'brand' = 'b27';
+SELECT count(*) FROM listing      WHERE attrs->>'brand' = 'b27';
+-- what json cannot do
+SELECT DISTINCT attrs FROM listing_json LIMIT 1;
+CREATE INDEX ON listing_json USING gin (attrs);
+```
+
+Lab: json keeps both `price` keys and the spacing; jsonb returns `{"sku": "A-1", "price": 99000, "amount": 1.50}`. Reads: json 156 ms, jsonb 21 ms. The last two statements fail with `could not identify an equality operator for type json` and `data type json has no default operator class for access method "gin"`.
+
+To time inserts, copy `attrs::text` into a temp table `src` and run `INSERT … SELECT doc::json` and `doc::jsonb` into two temp tables, three times each (lab: 149 and 353 ms; plain text 60 ms).
+
+```sql
+-- s3my
+SELECT CAST('{"sku":"A-1",  "price": 129000, "price": 99000, "amount": 1.50,
+              "id": 172900000000000000001, "zz":1, "b":2}' AS JSON);
+INSERT INTO listing (id, sku, attrs) VALUES (999999, 'X', '{"sku": "A-1", "stock": 5,}');
+SET profiling = 1;
+SELECT COUNT(*) FROM listing_text WHERE attrs->>'$.brand' = 'b27';   -- run 3 times
+SELECT COUNT(*) FROM listing      WHERE attrs->>'$.brand' = 'b27';   -- run 3 times
+SHOW PROFILES;
+```
+
+Lab: `{"b": 2, "id": 1.729e20, "zz": 1, "sku": "A-1", "price": 99000, "amount": 1.5}`; the insert fails with `ERROR 3140 … Missing a name for object member`; TEXT 388 ms, JSON 37 ms.
+
+## Exercise 2: which index serves which jsonb filter (Concept 2)
+
+```sql
+-- s3pg
+\timing on
+CREATE INDEX listing_gin_ops  ON listing USING gin (attrs);
+CREATE INDEX listing_gin_path ON listing USING gin (attrs jsonb_path_ops);
+CREATE INDEX listing_color    ON listing ((attrs->>'color'));
+SELECT relname, pg_size_pretty(pg_relation_size(oid)) FROM pg_class WHERE relname LIKE 'listing%' AND relkind = 'i';
+```
+
+Then, for each index in turn, keep only that one inside a transaction and look at the plans:
+
+```sql
+BEGIN;
+DROP INDEX listing_gin_path, listing_color;          -- keeps listing_gin_ops; repeat for the other two
+SET LOCAL max_parallel_workers_per_gather = 0;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT id FROM listing WHERE attrs @> '{"color":"teal"}';
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT count(*) FROM listing WHERE attrs ? 'size';
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT id FROM listing WHERE attrs->>'color' = 'teal';
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT count(*) FROM listing WHERE attrs @> '{"category":"tshirt","size":"XL","color":"red"}';
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT count(*) FROM listing WHERE attrs @? '$.platform.shopee_item_id ? (@ == 10000000300)';
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT count(*) FROM listing WHERE attrs @? '$.price.amount ? (@ > 998000)';
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT count(*) FROM listing WHERE attrs->'tags' ? 'flash_sale';
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT count(*) FROM listing WHERE attrs @> '{"tags":["flash_sale"]}';
+ROLLBACK;
+```
+
+Lab (index pages): teal 63 (`jsonb_ops`) / 4 (`jsonb_path_ops`) / Seq Scan (B-tree); `? 'size'` only `jsonb_ops`; `->>` only the B-tree (2 pages); three keys 175 / 42; nested id 14 / 4; price range and `attrs->'tags' ?` Seq Scan everywhere; tags containment 64 / 5. Sizes 37 MB, 27 MB, 1.4 MB.
+
+Insert cost: in a transaction, drop all but one index, `\timing on`, `INSERT INTO listing SELECT id + 1000000, sku, attrs FROM listing WHERE id <= 20000;`, `ROLLBACK`. Lab, best of 5: no index 68 ms, B-tree 239 ms, `jsonb_ops` 396 ms, `jsonb_path_ops` 583 ms.
+
+Leave `listing_gin_ops` and `listing_gin_path` in place for Exercise 5; `DROP INDEX listing_color;` (Exercise 4 needs `->>` without an index).
+
+## Exercise 3: MySQL generated columns, functional and multi-valued indexes (Concept 3)
+
+```sql
+-- s3my (utf8mb4 session)
+ALTER TABLE listing ADD COLUMN brand VARCHAR(10) GENERATED ALWAYS AS (attrs->>'$.brand') VIRTUAL;
+ALTER TABLE listing ADD INDEX idx_brand (brand);
+ALTER TABLE listing ADD INDEX idx_color ((CAST(attrs->>'$.color' AS CHAR(10)) COLLATE utf8mb4_bin));
+ALTER TABLE listing ADD INDEX idx_tags ((CAST(attrs->'$.tags' AS CHAR(20) ARRAY)));
+EXPLAIN SELECT COUNT(*) FROM listing WHERE JSON_UNQUOTE(JSON_EXTRACT(attrs, '$.brand')) = 'b27';
+EXPLAIN SELECT id FROM listing WHERE attrs->>'$.color' = 'teal';
+EXPLAIN SELECT id FROM listing WHERE CAST(attrs->>'$.color' AS CHAR(10)) = 'teal';
+EXPLAIN SELECT COUNT(*) FROM listing WHERE 'flash_sale' MEMBER OF (attrs->'$.tags');
+EXPLAIN SELECT COUNT(*) FROM listing WHERE JSON_OVERLAPS(attrs->'$.tags', '["flash_sale","preorder"]');
+EXPLAIN SELECT COUNT(*) FROM listing WHERE JSON_OVERLAPS(attrs->'$.tags', '["flash_sale","bundle"]');
+EXPLAIN SELECT COUNT(*) FROM listing WHERE JSON_CONTAINS(attrs, '"flash_sale"', '$.tags');
+SELECT index_name, stat_value * 16 / 1024 AS mb FROM mysql.innodb_index_stats
+WHERE database_name = 'sd_s3' AND table_name = 'listing' AND stat_name = 'size';
+```
+
+Lab: ref on `idx_brand` (2,449), ref on `idx_color` (200), ALL for the cast without `COLLATE`, ref on `idx_tags` (2,000), range for the rare overlap, ALL (chosen) for the common one, ALL for the path argument. Sizes: 4.5, 4.5 and 9.5 MB.
+
+The character-set trap, from a second shell **without** `--default-character-set`:
+
+```bash
+docker exec -it idx-mysql mysql -uroot -plab sd_s3 -e "EXPLAIN ANALYZE SELECT id FROM listing WHERE attrs->>'\$.color' = 'teal'"
+```
+
+Lab: `Table scan on listing … rows=200000`. In that `latin1` session, create a throwaway generated column and look at its definition with `SHOW CREATE TABLE listing`: the path is stored as `_latin1'$…'`, and the `utf8mb4` session no longer matches it. Drop the throwaway column afterwards.
+
+## Exercise 4: estimates without per-key statistics (Concept 4)
+
+```sql
+-- s3pg
+EXPLAIN SELECT * FROM listing WHERE attrs->>'brand' = 'b01';            -- rows=1000 (actual 80,000)
+EXPLAIN SELECT * FROM listing WHERE (attrs->>'stock')::int < 10;        -- rows=66667 (actual 4,000)
+EXPLAIN SELECT * FROM listing WHERE attrs @> '{"brand":"b01"}';          -- close to 80,000
+EXPLAIN SELECT * FROM listing WHERE attrs @> '{"color":"teal"}';         -- rows=20 (actual 200)
+SET max_parallel_workers_per_gather = 0;
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT sum(o.qty * o.unit_price) FROM listing l JOIN order_line o ON o.listing_id = l.id
+WHERE l.attrs->>'brand' = 'b01';
+CREATE STATISTICS listing_brand_stx ON (attrs->>'brand') FROM listing;
+CREATE STATISTICS listing_stock_stx ON ((attrs->>'stock')::int) FROM listing;
+ANALYZE listing;
+-- repeat the EXPLAINs and the join
+SELECT statistics_name, most_common_freqs[1] FROM pg_stats_ext_exprs WHERE tablename = 'listing';
+```
+
+Lab: Nested Loop with 80,000 loops and 650,000 buffer accesses (338 ms best of 3) before; estimate 79,687, Hash Join, 17,353 buffers (188 ms) after. The `@>` estimates come from the sampled documents and change with each `ANALYZE` (84,848 and 74,747 seen).
+
+```sql
+-- s3my
+EXPLAIN ANALYZE SELECT SUM(o.qty * o.unit_price)
+FROM listing l IGNORE INDEX (idx_color) JOIN order_line o ON o.listing_id = l.id
+WHERE l.attrs->>'$.color' = 'teal';
+ALTER TABLE listing ADD COLUMN stock INT GENERATED ALWAYS AS (attrs->>'$.stock') VIRTUAL;
+EXPLAIN SELECT id FROM listing WHERE stock < 10;
+ANALYZE TABLE listing UPDATE HISTOGRAM ON stock WITH 64 BUCKETS;
+EXPLAIN SELECT id FROM listing WHERE stock < 10;
+```
+
+Lab: filter estimate 195,580 rows, join estimate 988,105, actual 1,000; `stock < 10` filtered 33.33, then 2.00.
+
+## Exercise 5: rewrites and type drift (Concept 5)
+
+**a. WAL per update.** Run each block three times and keep the lowest `WAL: bytes` (a run right after a checkpoint includes full-page images).
+
+```sql
+-- s3pg
+BEGIN;
+EXPLAIN (ANALYZE, WAL, COSTS OFF) UPDATE listing_big SET stock = stock + 1 WHERE id <= 1000;
+ROLLBACK;
+BEGIN;
+EXPLAIN (ANALYZE, WAL, COSTS OFF) UPDATE listing_big SET attrs = jsonb_set(attrs, '{stock}', to_jsonb(stock + 1)) WHERE id <= 1000;
+ROLLBACK;
+BEGIN;
+EXPLAIN (ANALYZE, WAL, COSTS OFF) UPDATE listing SET attrs = jsonb_set(attrs, '{stock}', to_jsonb((attrs->>'stock')::int + 1)) WHERE id <= 10000;
+ROLLBACK;
+BEGIN;
+DROP INDEX listing_gin_ops, listing_gin_path;
+EXPLAIN (ANALYZE, WAL, COSTS OFF) UPDATE listing SET attrs = jsonb_set(attrs, '{stock}', to_jsonb((attrs->>'stock')::int + 1)) WHERE id <= 10000;
+ROLLBACK;
+EXPLAIN (ANALYZE, BUFFERS) SELECT sum(stock) FROM listing_big;
+EXPLAIN (ANALYZE, BUFFERS) SELECT sum((attrs->>'stock')::int) FROM listing_big;
+```
+
+Lab: 226 kB, 7.02 MB, 26.9–36.8 MB, 5.59 MB; reads 74 vs 40,094 buffers.
+
+**b. Binlog per update.** Nothing else writes to your server, so the difference between two positions is the transaction's size:
+
+```bash
+pos() { docker exec idx-mysql mysql -uroot -plab -N -e "SHOW BINARY LOG STATUS" 2>/dev/null | awk '{print $2}'; }
+run() { a=$(pos); docker exec idx-mysql mysql -uroot -plab sd_s3 -e "$1" 2>/dev/null; echo "$(( $(pos) - a )) bytes: $1"; }
+run "UPDATE listing_big SET stock = stock + 1 WHERE id <= 1000"
+run "UPDATE listing_big SET attrs = JSON_SET(attrs, '\$.stock', stock) WHERE id <= 1000"
+run "SET binlog_row_image = 'MINIMAL'; UPDATE listing_big SET stock = stock + 1 WHERE id <= 1000"
+run "SET binlog_row_image = 'MINIMAL'; UPDATE listing_big SET attrs = JSON_SET(attrs, '\$.stock', stock) WHERE id <= 1000"
+run "SET binlog_row_image = 'MINIMAL'; SET binlog_row_value_options = 'PARTIAL_JSON'; UPDATE listing_big SET attrs = JSON_SET(attrs, '\$.stock', stock + 1) WHERE id <= 1000"
+run "SET binlog_row_image = 'MINIMAL'; SET binlog_row_value_options = 'PARTIAL_JSON'; UPDATE listing_big SET attrs = JSON_MERGE_PATCH(attrs, JSON_OBJECT('stock', stock)) WHERE id <= 1000"
+```
+
+The `SET` statements are session-level and end with the `mysql` call. Lab (summed from `SHOW BINLOG EVENTS` for the transaction): 12,069,625; 12,069,625; 14,326; 6,049,940; 29,398; 6,050,940 bytes.
+
+**c. Type drift, PostgreSQL** (all inside one transaction):
+
+```sql
+-- s3pg
+BEGIN;
+UPDATE listing SET attrs = jsonb_set(attrs, '{stock}', to_jsonb(attrs->>'stock'))
+WHERE attrs->>'marketplace' = 'tiktok' AND id % 50 = 1;
+UPDATE listing SET attrs = jsonb_set(attrs, '{weight_g}', to_jsonb((attrs->>'weight_g') || ' g')) WHERE id % 10000 = 7;
+SELECT jsonb_typeof(attrs->'stock'), count(*) FROM listing GROUP BY 1;
+SELECT count(*) FROM listing WHERE attrs @> '{"stock": 13}';
+SELECT count(*) FROM listing WHERE attrs->>'stock' = '13';
+SELECT count(*) FROM listing WHERE attrs @? '$.stock ? (@ < 100)';
+SELECT count(*) FROM listing WHERE (attrs->>'stock')::int < 100;
+SAVEPOINT a; SELECT sum((attrs->>'weight_g')::int) FROM listing; ROLLBACK TO a;
+ALTER TABLE listing ADD CONSTRAINT listing_stock_is_number CHECK (jsonb_typeof(attrs->'stock') = 'number') NOT VALID;
+SAVEPOINT b; INSERT INTO listing VALUES (900001, 'SKU-X', '{"stock": "5"}'); ROLLBACK TO b;
+SAVEPOINT c; ALTER TABLE listing VALIDATE CONSTRAINT listing_stock_is_number; ROLLBACK TO c;
+ROLLBACK;
+```
+
+Lab: 1,334 strings; 266 vs 400; 39,733 vs 40,000; `invalid input syntax for type integer: "169 g"`; the insert violates the check; `VALIDATE` fails.
+
+**d. Type drift, MySQL.** Run the same importer `UPDATE`s inside `BEGIN … ROLLBACK` (Concept 5 shows them) and compare `attrs->'$.stock' < 100` with `attrs->>'$.stock' < 100`, and `JSON_CONTAINS(attrs, '13', '$.stock')` with `attrs->>'$.stock' = '13'`. For the guards, use a copy, because DDL commits:
+
+```sql
+-- s3my
+DROP TABLE IF EXISTS drift;
+CREATE TABLE drift (id BIGINT PRIMARY KEY, attrs JSON NOT NULL) SELECT id, attrs FROM listing WHERE id <= 2000;
+UPDATE drift SET attrs = JSON_SET(attrs, '$.stock', CAST(attrs->>'$.stock' AS CHAR)) WHERE id = 1;
+ALTER TABLE drift ADD CONSTRAINT stock_is_int CHECK (JSON_TYPE(attrs->'$.stock') = 'INTEGER');   -- ERROR 3819
+UPDATE drift SET attrs = JSON_SET(attrs, '$.stock', 13) WHERE id = 1;
+ALTER TABLE drift ADD CONSTRAINT attrs_schema CHECK (JSON_SCHEMA_VALID('{"type":"object","required":["stock","price"],
+  "properties":{"stock":{"type":"integer","minimum":0},"weight_g":{"type":"integer"},
+  "price":{"type":"object","properties":{"amount":{"type":"integer"},"currency":{"enum":["VND","USD"]}}}}}', attrs));
+ALTER TABLE drift ADD COLUMN weight_g INT AS (attrs->>'$.weight_g') STORED;
+INSERT INTO drift (id, attrs) VALUES (9001, '{"stock": "5", "price": {"amount": 1000, "currency": "VND"}}');   -- ERROR 3819
+INSERT INTO drift (id, attrs) VALUES (9003, '{"stock": 5, "price": {"amount": 1000, "currency": "THB"}}');     -- ERROR 3819
+```
+
+**e. Type drift, MongoDB.**
+
+```js
+// s3mg
+db.listing.updateMany({ marketplace: 'tiktok', _id: { $mod: [50, 1] } }, [{ $set: { stock: { $toString: '$stock' } } }]);
+db.listing.countDocuments({ stock: { $lt: 100 } });          // 39,733
+db.listing.countDocuments({ stock: 13 });                    // 266
+db.listing.countDocuments({ stock: { $type: 'string' } });   // 1,334
+const schema = { bsonType: 'object', required: ['stock', 'price'], properties: {
+  stock: { bsonType: 'int', minimum: 0 },
+  price: { bsonType: 'object', properties: { amount: { bsonType: ['int', 'long'] }, currency: { enum: ['VND', 'USD'] } } } } };
+db.runCommand({ collMod: 'listing', validator: { $jsonSchema: schema }, validationLevel: 'strict', validationAction: 'error' });
+db.listing.countDocuments({ $nor: [{ $jsonSchema: schema }] });   // 1,334
+try { db.listing.insertOne({ _id: 900001, sku: 'SKU-X', stock: '5', price: { amount: 1000, currency: 'VND' } }) } catch (e) { printjson(e.errInfo) }
+try { db.listing.updateOne({ _id: 1 }, { $set: { color: 'red' } }) } catch (e) { print(e.code, e.errmsg) }   // 121 under strict
+// undo
+db.runCommand({ collMod: 'listing', validator: {}, validationLevel: 'strict' });
+db.listing.updateMany({ stock: { $type: 'string' } }, [{ $set: { stock: { $toInt: '$stock' } } }]);
+```
+
+## Clean up
+
+```sql
+-- s3pg
+DROP SCHEMA s3 CASCADE;
+-- s3my
+DROP DATABASE sd_s3;
+```
+
+```js
+// s3mg
+db.dropDatabase()
+```
+
+## Session quiz
+
+1. A marketplace webhook must be kept exactly as received and also queried by `order_sn`. Which PostgreSQL types do you use, and why not one `jsonb` column alone?
+2. On the lab data, `jsonb` was 21% larger than `json` and 7x faster to read one key. Explain both numbers.
+3. Name a jsonb filter that `jsonb_ops` serves and `jsonb_path_ops` cannot, one that both serve where `jsonb_path_ops` reads far fewer pages, and one that neither serves.
+4. A MySQL functional index works in your console and not from the application. Give two reasons from this session.
+5. Why did the brand report choose a nested loop for 80,000 listings, and what two changes fix the estimate in PostgreSQL? What is MySQL's equivalent?
+6. A stock sync updates one key in 6 kB documents. Compare the WAL in PostgreSQL and the binlog in MySQL with default settings, and give the cheapest fix in each engine.
+7. After an importer bug, some `stock` values are strings. Which queries in each engine return wrong results without an error?
+8. You add a guard against drift. How does each engine treat documents that were already wrong?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-3-json-columns/lab/answers">Answers to the session quiz</DeepDive>

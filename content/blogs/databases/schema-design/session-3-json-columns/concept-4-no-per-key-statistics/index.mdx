@@ -1,0 +1,300 @@
+---
+title: "Concept 4: No per-key statistics, and the plans that follow"
+description: "ANALYZE stores statistics for a jsonb column as a whole: 101 sampled documents, nothing per key. PostgreSQL estimated attrs->>'brand' = 'b01' at 1,000 rows (a fixed 0.5%) when 80,000 matched, and chose a nested loop that made 650,000 buffer accesses; CREATE STATISTICS on the expression fixed the estimate (79,687) and the plan (hash join, 17,353 buffers). Containment (@>) is estimated by testing the sampled documents: good for common values (84,848 vs 80,000), poor for rare ones (20 vs 200). MySQL applied no filter estimate at all to a JSON expression (100%), estimated a join at 988,105 rows that returned 1,000, and needed an index or a histogram on a generated column."
+type: "concept"
+tags: ["schema-design", "jsonb", "json", "statistics", "query-planning", "postgresql", "mysql"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/planner-stats.html"
+  - "https://www.postgresql.org/docs/17/sql-createstatistics.html"
+  - "https://www.postgresql.org/docs/17/view-pg-stats.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-statistics.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/analyze-table.html#analyze-table-histogram-statistics-analysis"
+---
+
+<Tldr>
+The planner chooses joins and scans from **row estimates**, and estimates come from statistics on columns. A JSON column is one column: **PostgreSQL** stores its statistics as a sample of **101 whole documents** (no most-common values, `n_distinct = -1`), nothing per key. A filter on `attrs->>'brand'` gets a **fixed 0.5%**: 1,000 rows estimated for `'b01'` (80,000 actual) and for `'b27'` (2,449 actual). A range on `(attrs->>'stock')::int` gets a fixed 33%: 66,667 estimated, 4,000 actual. Joining to 1,000,000 order lines, the 1,000 estimate chose a **nested loop**: 80,000 index probes, **650,000 buffer accesses**, 338 ms best of 3. `CREATE STATISTICS … ON (attrs->>'brand')` (PostgreSQL 14+) or an expression index gives the key its own statistics: estimate **79,687**, **hash join**, 17,353 buffers, 188 ms. Containment `@>` is estimated by testing the sampled documents: close for common values (84,848 or 74,747 depending on the sample, vs 80,000), off by 10x for rare ones (20 vs 200). **MySQL** gives a JSON expression **no estimate at all** (`filtered = 100`) and estimated a join at **988,105 rows that returned 1,000**; a histogram on a generated column brought `stock < 10` from 33.33% to **2.00%** (exactly right).
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Row estimate | The planner's guess of how many rows pass a filter; drives join method and order |
+| `pg_stats` | PostgreSQL's per-column statistics: most common values (MCV), histogram, `n_distinct` |
+| Default selectivity | The fixed fraction used when there are no statistics: 0.5% for `=`, 33% for a range (PostgreSQL) |
+| `matchingsel` | PostgreSQL's estimator for `@>`, `?`, `@?` on jsonb: applies the operator to the sampled values |
+| Expression statistics | `CREATE STATISTICS name ON (expr) FROM t` (PG 14+), or an expression index: ANALYZE then samples the expression |
+| `filtered` (MySQL) | The percentage of rows the optimizer expects to pass the `WHERE` condition |
+| **✓ / ✗** | Estimate close to / far from the actual row count |
+
+## PostgreSQL
+
+```sql
+SELECT array_length(histogram_bounds::text::text[], 1) AS hb, most_common_vals IS NULL AS no_mcv, n_distinct
+FROM pg_stats WHERE tablename = 'listing' AND attname = 'attrs';
+--  hb  | no_mcv | n_distinct
+-- 101  | t      | -1
+```
+
+The join used below: 1,000,000 `order_line` rows (5 per listing, index on `listing_id`).
+
+```sql
+SELECT sum(o.qty * o.unit_price)
+FROM listing l JOIN order_line o ON o.listing_id = l.id
+WHERE l.attrs->>'brand' = 'b01';
+```
+
+<Flow
+  title="PostgreSQL: where the estimate for a JSON key comes from"
+  height={420}
+  nodes={[
+    { id: 'app', label: 'Brand sales report', sub: 'listing ⋈ order_line', x: 290, y: 20, w: 220 },
+    { id: 'col', label: 'pg_stats: attrs', sub: '101 whole documents', x: 20, y: 160, w: 220 },
+    { id: 'est', label: 'Row estimate', sub: 'for the filter', x: 290, y: 160, w: 220 },
+    { id: 'stx', label: 'Expression statistics', sub: 'per-key MCV list', x: 560, y: 160, w: 220 },
+    { id: 'exec', label: 'Executor', sub: 'actual rows', x: 20, y: 320, w: 220 },
+    { id: 'plan', label: 'Join plan', sub: 'chosen from the estimate', x: 290, y: 320, w: 220 },
+    { id: 'cost', label: 'Cost', sub: 'buffers, time', x: 560, y: 320, w: 220 },
+  ]}
+  edges={[
+    { id: 'app-est', from: 'app', to: 'est' },
+    { id: 'col-est', from: 'col', to: 'est' },
+    { id: 'stx-est', from: 'stx', to: 'est' },
+    { id: 'est-plan', from: 'est', to: 'plan' },
+    { id: 'plan-exec', from: 'plan', to: 'exec' },
+    { id: 'plan-cost', from: 'plan', to: 'cost' },
+  ]}
+  cases={[
+    {
+      title: '->> equality, column statistics only',
+      path: 'pg_stats ✗ nothing per key → estimate 1,000 (0.5%) → nested loop → 80,000 probes, 650,000 buffers',
+      summary: 'A fixed guess, 80x too low, picks the wrong join.',
+      steps: [
+        {
+          title: 'The planner looks for statistics on attrs->>brand',
+          note: 'There are none: pg_stats has the whole attrs column (101 sampled documents), and no operator estimator applies to ->> followed by =. Default selectivity for = is 0.5%.',
+          active: ['app', 'col', 'est'],
+          edges: ['app-est', 'col-est'],
+          subs: { col: '✗ nothing for brand', est: '✗ 1,000 rows (0.5%)' },
+        },
+        {
+          title: 'Plan for 1,000 listings',
+          note: 'Nested Loop: Seq Scan on listing (rows=1000 estimated), then for each listing an Index Scan on order_line_listing (rows=5 each). Estimated join output 5,000.',
+          active: ['est', 'plan'],
+          edges: ['est-plan'],
+          subs: { plan: 'Nested Loop' },
+        },
+        {
+          title: 'Reality: 80,000 listings',
+          note: 'actual rows=80000 on listing, loops=80000 on the index scan, 400,000 rows joined. Buffers: 650,000 shared accesses. 338 ms best of 3 (4.9 s on the first, cold run).',
+          active: ['plan', 'exec', 'cost'],
+          edges: ['plan-exec', 'plan-cost'],
+          subs: { exec: '80,000 rows, 80,000 loops', cost: '✗ 650k buffers, 338 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Containment, estimated from the sample',
+      path: 'pg_stats ✓ b01: 84,848 vs 80,000 → ✗ teal: 20 vs 200',
+      summary: '@> is tested against the 101 sampled documents.',
+      steps: [
+        {
+          title: 'A common value',
+          note: 'matchingsel applies @> to the histogram\'s interior sampled documents (99 of 101): 42 contained b01, and 42/99 of 200,000 = 84,848 (actual 80,000). After another ANALYZE (new sample) 37 matched: 74,747. attrs ? \'size\': 48,485 estimated, 50,001 actual.',
+          code: `EXPLAIN SELECT * FROM listing WHERE attrs @> '{"brand":"b01"}';`,
+          active: ['app', 'col', 'est'],
+          edges: ['app-est', 'col-est'],
+          subs: { col: '101 docs tested', est: '✓ 84,848 (actual 80,000)' },
+        },
+        {
+          title: 'A rare value',
+          note: 'Teal is in 0.1% of rows; no interior sampled document was teal in three ANALYZE runs. Estimate 20 = 0.01% of 200,000, the floor used when nothing in the sample matches; actual 200.',
+          code: `EXPLAIN SELECT * FROM listing WHERE attrs @> '{"color":"teal"}';`,
+          active: ['col', 'est', 'plan'],
+          edges: ['col-est', 'est-plan'],
+          subs: { est: '✗ 20 (actual 200)', plan: 'small-input plan' },
+        },
+      ],
+    },
+    {
+      title: 'Expression statistics added',
+      path: 'expression statistics ✓ MCV for brand → estimate 79,687 → hash join → 17,353 buffers, 188 ms',
+      summary: 'ANALYZE samples the expression like a column.',
+      steps: [
+        {
+          title: 'Give the key its own statistics',
+          note: 'CREATE STATISTICS on the expression, then ANALYZE. (An expression index on (attrs->>\'brand\') does the same: estimate 79,713 when tried, with a 50-value MCV list in pg_stats under the index name.)',
+          code: "CREATE STATISTICS listing_brand_stx ON (attrs->>'brand') FROM listing;\nCREATE STATISTICS listing_stock_stx ON ((attrs->>'stock')::int) FROM listing;\nANALYZE listing;",
+          active: ['stx', 'est'],
+          edges: ['stx-est'],
+          subs: { stx: '✓ MCV: b01 40%, …', est: '✓ 79,687 (actual 80,000)' },
+        },
+        {
+          title: 'Other estimates on the same keys',
+          note: "attrs->>'brand' = 'b27': 2,433 estimated, 2,449 actual. (attrs->>'stock')::int < 10: 3,822 estimated, 4,000 actual (was 66,667).",
+          active: ['app', 'est', 'stx'],
+          edges: ['app-est', 'stx-est'],
+        },
+        {
+          title: 'The plan changes',
+          note: 'Hash Join: Seq Scan on order_line (1,000,000 rows) probing a hash of 80,000 listings. 17,353 buffer accesses, 188 ms best of 3.',
+          active: ['est', 'plan', 'exec', 'cost'],
+          edges: ['est-plan', 'plan-exec', 'plan-cost'],
+          subs: { plan: 'Hash Join', exec: '80,000 rows, 1 pass', cost: '✓ 17,353 buffers, 188 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Filter on `listing` (200,000 rows) | Actual | Estimate, column stats only | Estimate with expression statistics |
+|---|---|---|---|
+| `attrs->>'brand' = 'b01'` | 80,000 | ✗ 1,000 | ✓ 79,687 |
+| `attrs->>'brand' = 'b27'` | 2,449 | ✗ 1,000 | ✓ 2,433 |
+| `(attrs->>'stock')::int < 10` | 4,000 | ✗ 66,667 | ✓ 3,822 |
+| `attrs @> '{"brand":"b01"}'` | 80,000 | ✓ 84,848 (74,747 after a re-ANALYZE) | (not used by `@>`) |
+| `attrs @> '{"color":"teal"}'` | 200 | ✗ 20 | (not used by `@>`) |
+| `attrs ? 'size'` | 50,001 | ✓ 48,485 | (not used by `?`) |
+
+| Brand b01 report | Plan | Buffer accesses | Best of 3 |
+|---|---|---|---|
+| estimate 1,000 | Nested Loop, 80,000 index probes | 650,000 | 338 ms |
+| estimate 79,687 | Hash Join | 17,353 | 188 ms |
+
+The timings varied 2–5x between runs on the shared server (the first nested-loop run took 4.9 s, cold); the buffer counts were the same every run.
+
+## MySQL
+
+<Flow
+  title="MySQL: estimates for a JSON key"
+  height={400}
+  nodes={[
+    { id: 'app', label: 'Listing filter', sub: 'WHERE on a JSON key', x: 290, y: 20, w: 220 },
+    { id: 'none', label: 'JSON expression', sub: 'no index, no histogram', x: 20, y: 150, w: 220 },
+    { id: 'dive', label: 'Index dive', sub: 'idx_brand / idx_color', x: 290, y: 150, w: 220 },
+    { id: 'hist', label: 'Histogram', sub: 'on generated column', x: 560, y: 150, w: 220 },
+    { id: 'nonev', label: 'Estimate', sub: 'no statistics', x: 20, y: 300, w: 220 },
+    { id: 'divev', label: 'Estimate', sub: 'from the index', x: 290, y: 300, w: 220 },
+    { id: 'histv', label: 'Estimate', sub: 'from the histogram', x: 560, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-none', from: 'app', to: 'none' },
+    { id: 'a-dive', from: 'app', to: 'dive' },
+    { id: 'a-hist', from: 'app', to: 'hist' },
+    { id: 'none-v', from: 'none', to: 'nonev' },
+    { id: 'dive-v', from: 'dive', to: 'divev' },
+    { id: 'hist-v', from: 'hist', to: 'histv' },
+  ]}
+  cases={[
+    {
+      title: 'A JSON expression with nothing behind it',
+      path: 'no statistics ✗ filtered 100% → join estimated 988,105 rows, actual 1,000',
+      summary: 'MySQL does not even apply a default fraction to a function of a JSON column.',
+      steps: [
+        {
+          title: 'Filter on color, index ignored',
+          note: 'EXPLAIN: type ALL, rows 195,580, filtered 100.00. 200 rows match.',
+          code: "EXPLAIN ANALYZE SELECT SUM(o.qty * o.unit_price)\nFROM listing l IGNORE INDEX (idx_color) JOIN order_line o ON o.listing_id = l.id\nWHERE l.attrs->>'$.color' = 'teal';",
+          active: ['app', 'none'],
+          edges: ['a-none'],
+        },
+        {
+          title: 'The join estimate inherits it',
+          note: 'Nested loop inner join (rows=988105 estimated), actual rows=1000. Any further join or a GROUP BY above it is planned for a million rows.',
+          active: ['none', 'nonev'],
+          edges: ['none-v'],
+          subs: { nonev: '✗ 988,105 vs 1,000' },
+        },
+      ],
+    },
+    {
+      title: 'An index on the path',
+      path: 'index dive ✓ 2,449 for b27, 200 for teal (exact)',
+      summary: 'With an index, MySQL counts the range in the index at plan time.',
+      steps: [
+        {
+          title: 'Same filters, indexes present',
+          note: "attrs->>'$.brand' = 'b27': rows 2449 (actual 2,449). attrs->>'$.color' = 'teal': rows 200 (actual 200).",
+          active: ['app', 'dive', 'divev'],
+          edges: ['a-dive', 'dive-v'],
+          subs: { divev: '✓ exact: 2,449 and 200' },
+        },
+      ],
+    },
+    {
+      title: 'A histogram on a generated column',
+      path: 'generated column, no histogram ✗ 33.33% → histogram ✓ 2.00% (actual 2.0%)',
+      summary: 'For keys you filter on but do not index.',
+      steps: [
+        {
+          title: 'Generated column without statistics',
+          note: 'stock < 10: filtered 33.33 (the default for a range). The raw JSON expression CAST(attrs->>\'$.stock\' AS SIGNED) < 10: filtered 100.',
+          code: "ALTER TABLE listing ADD COLUMN stock INT GENERATED ALWAYS AS (attrs->>'$.stock') VIRTUAL;\nEXPLAIN SELECT id FROM listing WHERE stock < 10;",
+          active: ['app', 'hist', 'histv'],
+          edges: ['a-hist', 'hist-v'],
+          subs: { histv: '✗ 33.33% (actual 2.0%)' },
+        },
+        {
+          title: 'Build the histogram',
+          note: 'filtered 2.00. 4,000 of 200,000 rows match: exactly 2.0%.',
+          code: 'ANALYZE TABLE listing UPDATE HISTOGRAM ON stock WITH 64 BUCKETS;',
+          active: ['hist', 'histv'],
+          edges: ['hist-v'],
+          subs: { hist: 'histogram, 64 buckets', histv: '✓ 2.00%' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| MySQL filter | Actual | Estimate |
+|---|---|---|
+| `attrs->>'$.color' = 'teal'`, no index | 200 | ✗ filtered 100% (195,580 rows) |
+| join of that to `order_line` | 1,000 | ✗ 988,105 |
+| `attrs->>'$.brand' = 'b27'` with `idx_brand` | 2,449 | ✓ 2,449 |
+| `stock < 10` (generated column), no histogram | 4,000 | ✗ 33.33% |
+| same, histogram with 64 buckets | 4,000 | ✓ 2.00% |
+
+<Pitfall>
+Moving filter columns into JSON removes them from the statistics the planner relies on, and the damage shows up in joins, not in the single-table query you tested. The plan for a JSON filter is chosen from a constant (PostgreSQL 0.5%, MySQL 100%). For every key that appears in `WHERE` or `JOIN` conditions, either promote it to a column, or add expression statistics / an expression index (PostgreSQL) or an index / histogram on a generated column (MySQL), and re-check the join plans.
+</Pitfall>
+
+## Real-world scenario: the slow brand report
+
+A brand manager's dashboard sums revenue for one brand across Shopee, TikTok Shop and Lazada. With 50 small brands it runs fast; the biggest brand (40% of listings) takes seconds, and only for that brand.
+
+| Step | Finding |
+|---|---|
+| `EXPLAIN (ANALYZE, BUFFERS)` for the big brand | Estimate 1,000 listings, actual 80,000; Nested Loop with 80,000 loops |
+| Cause | `attrs->>'brand'` has no statistics, so every brand gets the same 0.5% guess |
+| Fix | `CREATE STATISTICS … ON (attrs->>'brand')`, `ANALYZE` (or promote `brand` to a column) |
+| Result | Hash Join for the big brand; brand b27 (2,449 listings) is now estimated at about 2,400 instead of 1,000 |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Query execution: what ANALYZE stores](/blogs/databases/query-execution/session-2-statistics/concept-1-what-analyze-stores) | MCV lists, histograms and `n_distinct` |
+| [Query execution: estimates for expressions](/blogs/databases/query-execution/session-3-bad-estimates/concept-2-expressions-and-patterns) | The same fixed defaults for any expression without statistics |
+| [Query execution: MySQL dives and histograms](/blogs/databases/query-execution/session-2-statistics/concept-4-mysql-dives-and-histograms) | When MySQL uses dives vs histograms |
+| Concept 5 | The other cost of keeping a hot key inside a document |
+
+## Key takeaways
+
+1. A JSON column has statistics as a whole (PostgreSQL: 101 sampled documents), none per key.
+2. PostgreSQL estimates `->>` equality at a fixed 0.5% and a range at 33%; MySQL applies no fraction at all (100%).
+3. PostgreSQL's `@>` / `?` estimate by testing the sampled documents: fine for common values, poor for rare ones, and they move with each ANALYZE sample.
+4. Wrong estimates show up as wrong joins: 650,000 vs 17,353 buffers for the same result.
+5. Fix per key: expression statistics or an expression index (PostgreSQL), an index or a histogram on a generated column (MySQL), or a real column.
+
+## Check questions
+
+1. Where did the estimate of 1,000 rows for `attrs->>'brand' = 'b01'` come from, and why was it the same for `'b27'`?
+2. Why was `attrs @> '{"brand":"b01"}'` estimated well and `attrs @> '{"color":"teal"}'` badly?
+3. Explain how a 1,000-row estimate turned into 650,000 buffer accesses.
+4. Name two PostgreSQL ways to give `attrs->>'brand'` statistics, and how to verify each worked.
+5. What did MySQL estimate for a JSON filter with no index, and for its join? How do you fix each?
+6. Why might the brand report be fast for small brands and slow for the biggest one?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-3-json-columns/concept-4-no-per-key-statistics/answers">Worked answers to Q1–Q6</DeepDive>
