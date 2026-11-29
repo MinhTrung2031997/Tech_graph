@@ -1,0 +1,327 @@
+---
+title: "Lab and session quiz: Dead letters, TTL, delays and priorities"
+description: "On a single RabbitMQ 4.3 node, trigger all four dead-letter reasons and read x-death, lose a dead letter two ways and keep it with at-least-once, show that TTL is checked at the head, build a retry ladder and compare it with 4.3's native delayed retry, try the delayed-message plugin and 4.4's native delays, and measure priorities, prefetch and the three overflow modes."
+type: "how-to"
+tags: ["rabbitmq", "dead-letter-exchange", "ttl", "retry", "delayed-messages", "priority-queue", "max-length", "lab"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/dlx"
+  - "https://www.rabbitmq.com/docs/ttl"
+  - "https://www.rabbitmq.com/docs/quorum-queues#delayed-retry"
+  - "https://www.rabbitmq.com/docs/quorum-queues#delayed-messages"
+  - "https://www.rabbitmq.com/docs/priority"
+  - "https://www.rabbitmq.com/docs/maxlength"
+---
+
+<Tldr>
+Everything in this session runs on the **single-node** reader setup from the [Session 1 lab](/blogs/message-queues/rabbitmq/session-1-exchanges-and-queues/lab): container `mq-rabbit` (RabbitMQ 4.3.8), AMQP on `localhost:5672`, management UI and HTTP API on `localhost:15672` (guest/guest), and the same Node.js project with `amqplib`. Exercise 3 also starts a short-lived RabbitMQ **4.4.1** container on port 5682. Every script reads `AMQP_URL` (default `amqp://localhost:5672`). The numbers quoted come from the same scripts on one shared laptop: counts and reasons should match exactly, times within a few milliseconds.
+</Tldr>
+
+## Setup
+
+```bash
+docker ps --filter name=mq-rabbit          # running? if not, start it with the Session 1 setup script
+docker exec mq-rabbit rabbitmqctl version   # 4.3.8
+```
+
+Each exercise is one file in your project folder; run it with `node <file>`.
+
+## Exercise 1: the four dead-letter reasons (Concept 1)
+
+**Predict:** for each of rejected, expired (TTL 1 s), maxlen (8 messages into 5) and delivery_limit (limit 3), when does the dead letter arrive, and how many deliveries does the poison message get?
+
+```js
+// ex1-dlx.mjs: trigger every dead-letter reason, print arrival times and x-death; a DLX without bindings.
+import amqp from 'amqplib';
+const URL = process.env.AMQP_URL ?? 'amqp://localhost:5672';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const c = await amqp.connect(URL); const ch = await c.createConfirmChannel();
+const pub = (q, body) => new Promise((r) => ch.sendToQueue(q, Buffer.from(body), { persistent: true }, r));
+await ch.assertExchange('dlx', 'fanout', { durable: true });
+await ch.assertExchange('dlx.unbound', 'fanout', { durable: true });       // exists, but nothing is bound
+await ch.deleteQueue('dead').catch(() => {}); await ch.assertQueue('dead', { durable: true }); await ch.bindQueue('dead', 'dlx', '');
+const dl = { 'x-dead-letter-exchange': 'dlx' };
+const queues = {
+  'work.reject': { ...dl },
+  'work.ttl': { ...dl, 'x-message-ttl': 1000 },
+  'work.maxlen': { ...dl, 'x-max-length': 5 },
+  'work.limit': { ...dl, 'x-queue-type': 'quorum', 'x-delivery-limit': 3 },
+  'work.lost': { 'x-dead-letter-exchange': 'dlx.unbound' },
+};
+for (const [q, args] of Object.entries(queues)) { await ch.deleteQueue(q).catch(() => {}); await ch.assertQueue(q, { durable: true, arguments: args }); }
+const t0 = Date.now(); const arrivals = [];
+const dc = await c.createChannel();
+await dc.consume('dead', (m) => { arrivals.push({ at: Date.now() - t0, body: m.content.toString(), h: m.properties.headers }); dc.ack(m); });
+await pub('work.reject', 'order-1 rejected');
+const w1 = await c.createChannel(); await w1.prefetch(1); await w1.consume('work.reject', (m) => w1.nack(m, false, false));
+await pub('work.ttl', 'order-2 expires');
+for (let i = 0; i < 8; i++) await pub('work.maxlen', `order-3.${i}`);
+let limitDeliveries = 0; await pub('work.limit', 'order-4 poison');
+const w2 = await c.createChannel(); await w2.prefetch(1); await w2.consume('work.limit', (m) => { limitDeliveries++; w2.reject(m, true); });
+await pub('work.lost', 'order-5 nowhere');
+const w3 = await c.createChannel(); await w3.consume('work.lost', (m) => w3.nack(m, false, false));
+await sleep(2500);
+for (const a of arrivals) console.log(`+${a.at} ms ${a.body}  reason=${a.h['x-first-death-reason']}`);
+console.log('x-death of the first:', JSON.stringify(arrivals[0].h['x-death']));
+console.log('poison deliveries before dead-lettering:', limitDeliveries);
+console.log('work.maxlen holds', (await ch.checkQueue('work.maxlen')).messageCount, '| work.lost holds', (await ch.checkQueue('work.lost')).messageCount, '| dead letters', arrivals.length);
+await c.close();
+```
+
+Lab: rejected +3 ms; maxlen `order-3.0`, `3.1`, `3.2` at +5 ms; delivery_limit +22 ms after 4 deliveries; expired +1,006 ms. `work.maxlen` held 5, `work.lost` held 0, and only 6 dead letters arrived: the message dead-lettered to `dlx.unbound` is gone.
+
+Now the at-least-once strategy. The target accepts only one message; the source rejects five.
+
+```js
+// ex1-strategy.mjs: quorum dead-letter strategy when the target refuses messages.
+import amqp from 'amqplib';
+const URL = process.env.AMQP_URL ?? 'amqp://localhost:5672';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const c = await amqp.connect(URL); const ch = await c.createConfirmChannel();
+await ch.assertExchange('dlx.full', 'fanout');
+for (const strategy of ['at-most-once', 'at-least-once']) {
+  await ch.deleteQueue('dead.full').catch(() => {});
+  await ch.assertQueue('dead.full', { durable: true, arguments: { 'x-max-length': 1, 'x-overflow': 'reject-publish' } });
+  await ch.bindQueue('dead.full', 'dlx.full', '');
+  const Q = `src.${strategy}`;
+  await ch.deleteQueue(Q).catch(() => {});
+  await ch.assertQueue(Q, { durable: true, arguments: { 'x-queue-type': 'quorum', 'x-dead-letter-exchange': 'dlx.full',
+    'x-dead-letter-strategy': strategy, 'x-overflow': 'reject-publish' } });
+  for (let i = 0; i < 5; i++) await new Promise((r) => ch.sendToQueue(Q, Buffer.from(`m${i}`), { persistent: true }, r));
+  const w = await c.createChannel(); await w.prefetch(10); await w.consume(Q, (m) => w.nack(m, false, false));
+  await sleep(2000); await w.close();
+  console.log(`${strategy}: dead.full holds ${(await ch.checkQueue('dead.full')).messageCount}`);
+}
+await c.close();
+```
+
+```bash
+node ex1-strategy.mjs
+sleep 6   # management statistics refresh every 5 s
+for s in at-most-once at-least-once; do curl -s -u guest:guest "http://localhost:15672/api/queues/%2F/src.$s" | python3 -c "import json,sys; d=json.load(sys.stdin); print('$s', d['messages'], d['messages_dlx'])"; done
+```
+
+Lab: both targets held 1; the at-most-once source held `0 0` (4 dead letters lost), the at-least-once source `4 4` (`messages`, `messages_dlx`). Purge `dead.full` and check again after one and after four minutes: the retained dead letters are retried on the dead-letter worker's timer, not at once.
+
+## Exercise 2: TTL at the head, a retry ladder, native delayed retry (Concept 2)
+
+**Predict:** A (6 s) is published before B (1 s). When is B dead-lettered?
+
+```js
+// ex2-ttl.mjs: per-message TTL is only checked at the head of the queue; queue TTL; x-expires.
+import amqp from 'amqplib';
+const URL = process.env.AMQP_URL ?? 'amqp://localhost:5672';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const c = await amqp.connect(URL); c.on('error', () => {});   // the checkQueue below closes the channel
+const ch = await c.createConfirmChannel();
+await ch.assertExchange('dlx.ttl', 'fanout');
+await ch.deleteQueue('dead.ttl').catch(() => {}); await ch.assertQueue('dead.ttl'); await ch.bindQueue('dead.ttl', 'dlx.ttl', '');
+const t0 = Date.now(); const dc = await c.createChannel();
+await dc.consume('dead.ttl', (m) => { console.log(`+${Date.now() - t0} ms dead-lettered: ${m.content}`); dc.ack(m); });
+for (const type of ['classic', 'quorum']) {
+  const q = `ttl.${type}`;
+  await ch.deleteQueue(q).catch(() => {}); await ch.assertQueue(q, { durable: true, arguments: { 'x-queue-type': type, 'x-dead-letter-exchange': 'dlx.ttl' } });
+  await new Promise((r) => ch.sendToQueue(q, Buffer.from(`${type} A (6 s)`), { expiration: '6000', persistent: true }, r));
+  await new Promise((r) => ch.sendToQueue(q, Buffer.from(`${type} B (1 s)`), { expiration: '1000', persistent: true }, r));
+}
+await ch.deleteQueue('ttl.queue').catch(() => {}); await ch.assertQueue('ttl.queue', { arguments: { 'x-message-ttl': 2000, 'x-dead-letter-exchange': 'dlx.ttl' } });
+await new Promise((r) => ch.sendToQueue('ttl.queue', Buffer.from('queue TTL 2 s'), {}, r));
+await ch.deleteQueue('tmp.expires').catch(() => {}); await ch.assertQueue('tmp.expires', { arguments: { 'x-expires': 3000 } });
+await sleep(7500);
+await ch.checkQueue('tmp.expires').then(() => console.log('tmp.expires exists'), (e) => console.log('tmp.expires:', e.message.split('message ')[1]));
+await c.close().catch(() => {});
+```
+
+Lab: queue TTL message at +2,037 ms; classic A and B both at +6,010 ms; quorum A and B both at +6,031 ms; `tmp.expires` gone (`NOT_FOUND - no queue 'tmp.expires' in vhost '/'`).
+
+The retry ladder: a worker that always gets HTTP 429 from the marketplace API.
+
+```js
+// ex2-ladder.mjs: retry after 1 s, 3 s, 9 s through TTL queues, then park.
+import amqp from 'amqplib';
+const URL = process.env.AMQP_URL ?? 'amqp://localhost:5672';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const c = await amqp.connect(URL); const ch = await c.createConfirmChannel();
+await ch.assertExchange('orders', 'direct', { durable: true });
+await ch.assertExchange('orders.retry', 'direct', { durable: true });
+const declare = async (q, args, ex, key) => { await ch.deleteQueue(q).catch(() => {}); await ch.assertQueue(q, { durable: true, arguments: args }); await ch.bindQueue(q, ex, key); };
+await declare('orders.work', { 'x-queue-type': 'quorum' }, 'orders', 'work');
+const delays = [1000, 3000, 9000];
+for (const [i, d] of delays.entries())
+  await declare(`orders.retry.${d / 1000}s`, { 'x-queue-type': 'quorum', 'x-message-ttl': d,
+    'x-dead-letter-exchange': 'orders', 'x-dead-letter-routing-key': 'work' }, 'orders.retry', `r${i + 1}`);
+await declare('orders.parking', { 'x-queue-type': 'quorum' }, 'orders.retry', 'park');
+const t0 = Date.now(); let lastAt = 0;
+const w = await c.createConfirmChannel(); await w.prefetch(10);
+await w.consume('orders.work', async (m) => {
+  const attempt = Number(m.properties.headers?.['x-attempt'] ?? 0), at = Date.now() - t0;
+  console.log(`+${at} ms attempt ${attempt + 1}: 429` + (attempt ? ` (waited ${at - lastAt} ms)` : '')); lastAt = at;
+  const key = attempt < delays.length ? `r${attempt + 1}` : 'park';
+  await new Promise((r) => w.publish('orders.retry', key, m.content, { persistent: true, headers: { 'x-attempt': attempt + 1 } }, r));
+  w.ack(m);                                   // only after the retry copy is confirmed
+  if (key === 'park') console.log(`+${Date.now() - t0} ms parked`);
+});
+await new Promise((r) => ch.publish('orders', 'work', Buffer.from('{"order_id":"SHP-240117-0042"}'), { persistent: true }, r));
+await sleep(15000); console.log('parking holds', (await ch.checkQueue('orders.parking')).messageCount); await c.close();
+```
+
+Lab: attempts at +5, +1,008, +4,012 and +13,019 ms (waits 1,004, 3,004, 9,007 ms), parked at +13,022 ms.
+
+Native delayed retry (RabbitMQ 4.3): the same failing worker, once with `reject` and once with `nack`.
+
+```js
+// ex2-native.mjs: quorum queue with delayed retry (min 1 s, max 4 s) and delivery limit 5. Usage: node ex2-native.mjs reject|nack
+import amqp from 'amqplib';
+const URL = process.env.AMQP_URL ?? 'amqp://localhost:5672';
+const how = process.argv[2] || 'reject';
+const c = await amqp.connect(URL); const ch = await c.createConfirmChannel();
+await ch.assertExchange('dlx.retry', 'fanout'); await ch.deleteQueue('dead.retry').catch(() => {}); await ch.assertQueue('dead.retry'); await ch.bindQueue('dead.retry', 'dlx.retry', '');
+await ch.deleteQueue('orders.native').catch(() => {});
+await ch.assertQueue('orders.native', { durable: true, arguments: { 'x-queue-type': 'quorum', 'x-delayed-retry-type': 'all',
+  'x-delayed-retry-min': 1000, 'x-delayed-retry-max': 4000, 'x-delivery-limit': 5, 'x-dead-letter-exchange': 'dlx.retry' } });
+const t0 = Date.now(); let last = 0, n = 0;
+const w = await c.createChannel(); await w.prefetch(1);
+await w.consume('orders.native', (m) => {
+  const at = Date.now() - t0, h = m.properties.headers ?? {}; n++;
+  console.log(`+${at} ms delivery ${n} x-delivery-count=${h['x-delivery-count'] ?? '-'} x-acquired-count=${h['x-acquired-count'] ?? '-'}` + (n > 1 ? ` (waited ${at - last} ms)` : ''));
+  last = at; how === 'reject' ? w.reject(m, true) : w.nack(m, false, true);
+  if (n >= 8) process.exit(0);
+});
+const dc = await c.createChannel(); await dc.consume('dead.retry', (m) => { console.log(`+${Date.now() - t0} ms dead-lettered: ${m.properties.headers['x-first-death-reason']}`); dc.ack(m); });
+await new Promise((r) => ch.sendToQueue('orders.native', Buffer.from('order-42'), { persistent: true }, r));
+setTimeout(() => c.close(), 20000);
+```
+
+Lab: `reject` waits 1,003, 2,004, 3,002, 4,003, 4,002 ms, `x-delivery-count` 1–5, dead-lettered (`delivery_limit`) at +14,022 ms; `nack` waits of about 1,000 ms every time, no `x-delivery-count`, `x-acquired-count` 1–7, never dead-lettered.
+
+## Exercise 3: delayed messages (Concept 3)
+
+**Predict:** will the 4.2.0 delayed-message plugin load on 4.3.8?
+
+```bash
+curl -sL -o dme.ez https://github.com/rabbitmq/rabbitmq-delayed-message-exchange/releases/download/v4.2.0/rabbitmq_delayed_message_exchange-4.2.0.ez
+docker cp dme.ez mq-rabbit:/opt/rabbitmq/plugins/rabbitmq_delayed_message_exchange-4.2.0.ez
+docker exec mq-rabbit rabbitmq-plugins enable rabbitmq_delayed_message_exchange
+```
+
+Lab: `Plugin doesn't support current server version. Actual broker version: "4.3.8", supported by the plugin: ["4.2.0-4.2.x"]`.
+
+Native delays need RabbitMQ 4.4: start a throwaway 4.4.1 node on port 5682 and run the same script against both versions.
+
+```bash
+docker run -d --name mq-rabbit44 --memory 400m -p 5682:5672 rabbitmq:4.4.1-management
+```
+
+```js
+// ex3-delay.mjs: four messages with x-opt-delivery-time (epoch ms); quorum and classic queue.
+import amqp from 'amqplib';
+const URL = process.env.AMQP_URL ?? 'amqp://localhost:5682';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+let c; for (let i = 0; i < 40 && !c; i++) { try { c = await amqp.connect(URL); } catch { await sleep(1000); } }  // wait for the node to boot
+const ch = await c.createConfirmChannel();
+for (const type of ['quorum', 'classic']) {
+  const Q = `delay.${type}`;
+  await ch.deleteQueue(Q).catch(() => {}); await ch.assertQueue(Q, { durable: true, arguments: { 'x-queue-type': type } });
+  const t0 = Date.now();
+  for (const [label, d] of [['in 5 s', 5000], ['in 2 s', 2000], ['no delay', 0], ['in 3.5 s', 3500]]) {
+    const headers = d ? { 'x-opt-delivery-time': { '!': 'long', value: t0 + d } } : {};
+    await new Promise((r) => ch.sendToQueue(Q, Buffer.from(label), { persistent: true, headers }, r));
+  }
+  console.log(`${type}: ready right after publishing = ${(await ch.checkQueue(Q)).messageCount}`);
+  const w = await c.createChannel(); await w.prefetch(10);
+  await w.consume(Q, (m) => { console.log(`  ${type}: "${m.content}" at +${Date.now() - t0} ms`); w.ack(m); });
+  await sleep(6000); await w.close();
+}
+await c.close();
+```
+
+```bash
+node ex3-delay.mjs                                    # RabbitMQ 4.4.1
+AMQP_URL=amqp://localhost:5672 node ex3-delay.mjs     # RabbitMQ 4.3.8
+docker rm -f mq-rabbit44
+```
+
+Lab, 4.4.1 quorum: ready count 1, then "no delay" +16 ms, "in 2 s" +2,004, "in 3.5 s" +3,507, "in 5 s" +5,003; 4.4.1 classic: ready 4, all at +6 ms; 4.3.8 quorum: ready 4, all at +11–12 ms.
+
+## Exercise 4: priorities, prefetch and overflow (Concept 4)
+
+```js
+// ex4-priority.mjs: 1,000 low (priority 1), then 10 urgent (priority 9), then 1 without priority. Where do the urgent ones land?
+import amqp from 'amqplib';
+const URL = process.env.AMQP_URL ?? 'amqp://localhost:5672';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const c = await amqp.connect(URL); const ch = await c.createConfirmChannel();
+async function run(type, args, prefetch, attachFirst) {
+  const Q = `prio.${type}`;
+  await ch.deleteQueue(Q).catch(() => {}); await ch.assertQueue(Q, { durable: true, arguments: { 'x-queue-type': type, ...args } });
+  const order = []; const w = await c.createChannel(); await w.prefetch(prefetch);
+  const consume = () => w.consume(Q, (m) => { order.push(m.properties.priority ?? 'none'); setTimeout(() => w.ack(m), 2); });
+  if (attachFirst) await consume();
+  for (let i = 0; i < 1000; i++) ch.sendToQueue(Q, Buffer.from(`low ${i}`), { priority: 1, persistent: true });
+  for (let i = 0; i < 10; i++) ch.sendToQueue(Q, Buffer.from(`urgent ${i}`), { priority: 9, persistent: true });
+  ch.sendToQueue(Q, Buffer.from('no priority'), { persistent: true });
+  await ch.waitForConfirms();
+  if (!attachFirst) await consume();
+  await sleep(4500); await w.close();
+  const urgent = order.map((p, i) => [p, i + 1]).filter(([p]) => p === 9).map(([, i]) => i);
+  console.log(`${type} ${JSON.stringify(args)} prefetch=${prefetch} ${attachFirst ? 'attached first' : 'attached after'}: urgent ${urgent[0]}..${urgent.at(-1)}, no-priority at ${order.indexOf('none') + 1}`);
+}
+await run('classic', {}, 1, false);
+await run('classic', { 'x-max-priority': 10 }, 1, false);
+await run('classic', { 'x-max-priority': 10 }, 500, false);
+await run('classic', { 'x-max-priority': 10 }, 1, true);
+await run('classic', { 'x-max-priority': 10 }, 500, true);
+await run('quorum', {}, 1, false);
+await c.close();
+```
+
+Lab: classic without the argument 1,001..1,010; with it 1..10 (prefetch 1 or 500, attached after); attached first 4..13 (prefetch 1) and 851..913 (prefetch 500); no-priority message at 1,011 in classic queues; quorum 1..10 with the no-priority message at 11.
+
+```js
+// ex4-overflow.mjs: limit 1,000, publish 1,500 with confirms, for each overflow mode.
+import amqp from 'amqplib';
+const URL = process.env.AMQP_URL ?? 'amqp://localhost:5672';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const c = await amqp.connect(URL); const ch = await c.createConfirmChannel();
+await ch.assertExchange('dlx.len', 'fanout'); await ch.deleteQueue('dead.len').catch(() => {}); await ch.assertQueue('dead.len'); await ch.bindQueue('dead.len', 'dlx.len', '');
+for (const [type, overflow] of [['classic', 'drop-head'], ['classic', 'reject-publish'], ['classic', 'reject-publish-dlx'], ['quorum', 'drop-head'], ['quorum', 'reject-publish']]) {
+  const Q = `len.${type}.${overflow}`;
+  await ch.deleteQueue(Q).catch(() => {}); await ch.purgeQueue('dead.len');
+  await ch.assertQueue(Q, { durable: true, arguments: { 'x-queue-type': type, 'x-max-length': 1000, 'x-overflow': overflow, 'x-dead-letter-exchange': 'dlx.len' } });
+  let acks = 0, nacks = 0;
+  await Promise.all(Array.from({ length: 1500 }, (_, i) => new Promise((r) => ch.sendToQueue(Q, Buffer.from(String(i)), { persistent: true }, (e) => { e ? nacks++ : acks++; r(); }))));
+  await sleep(300);
+  const held = (await ch.checkQueue(Q)).messageCount;
+  const head = await ch.get(Q); if (head) ch.nack(head, false, true);
+  console.log(`${type} ${overflow}: ack=${acks} nack=${nacks} held=${held} head=${head?.content} dead-lettered=${(await ch.checkQueue('dead.len')).messageCount}`);
+}
+await c.close();
+```
+
+Lab: classic drop-head 1,500 / 0, head 500, 500 dead-lettered; reject-publish 1,000 / 500, head 0, 0 dead-lettered; reject-publish-dlx 1,000 / 500, 500 dead-lettered; quorum drop-head as classic; quorum reject-publish 1,200 / 300 (a second run 1,100 / 400).
+
+## Reset
+
+```bash
+for q in dead work.reject work.ttl work.maxlen work.limit work.lost dead.full src.at-most-once src.at-least-once \
+         dead.ttl ttl.classic ttl.quorum ttl.queue orders.work orders.retry.1s orders.retry.3s orders.retry.9s orders.parking \
+         dead.retry orders.native prio.classic prio.quorum dead.len; do
+  docker exec mq-rabbit rabbitmqctl delete_queue "$q" >/dev/null 2>&1
+done
+docker exec mq-rabbit rabbitmq-plugins disable rabbitmq_delayed_message_exchange >/dev/null 2>&1
+```
+
+The overflow queues (`len.*`) can be deleted the same way, or with the management UI's filter.
+
+## Session quiz
+
+1. List the four dead-letter reasons and one trigger for each, with the lab's arrival times.
+2. A dead-letter exchange exists but nothing is bound to it. What happened to the message in the lab, and how do you protect against it?
+3. What did at-least-once dead-lettering do differently when the target refused messages, and what does it require on the source queue?
+4. Why was the 1 s message dead-lettered at 6 s, and how does a retry ladder avoid that problem?
+5. Compare the TTL retry ladder with 4.3's native delayed retry: delay shape, queue types, and how attempts are counted.
+6. Why did `basic.nack` never reach the delivery limit with native delayed retry?
+7. What happened to `x-opt-delivery-time` on 4.4.1 quorum, 4.4.1 classic and 4.3.8 quorum queues?
+8. A priority queue with prefetch 500 delivered urgent messages at positions 851–913, and a length-limited queue confirmed all 1,500 publishes but kept 1,000. Explain both.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-5-failures-and-scheduling/lab/answers">Answers to the session quiz</DeepDive>
