@@ -1,0 +1,83 @@
+---
+title: "Answers: History and audit session quiz"
+description: "Worked answers to the Session 7 quiz, with the lab's measured values."
+companion: "answers"
+tags: ["schema-design", "audit", "history", "lab", "answers"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/indexes-partial.html"
+  - "https://www.postgresql.org/docs/17/ddl-constraints.html#DDL-CONSTRAINTS-EXCLUSION"
+  - "https://dev.mysql.com/doc/refman/8.4/en/truncate-table.html"
+---
+
+<Tldr>
+Every history design moves cost somewhere: soft delete into every query, audit into every write, temporal rules into constraints, ledgers into reads, type 2 into joins. Pick where the cost should land and enforce the rule in the database where you can.
+</Tldr>
+
+## Q1. The SKU that cannot be re-listed
+
+**Question:** a seller cannot re-list a SKU they deleted last month. Explain the cause and give the fix in each of the three engines.
+
+The listing was soft-deleted: `deleted_at` was set, the row stayed, and so did its entry in the unique index on `(marketplace, shop_sku)`. The new listing collides with it (duplicate key in PostgreSQL, ERROR 1062 in MySQL, E11000 in MongoDB). Fixes that keep "one live listing" and allow re-listing:
+
+- PostgreSQL: `CREATE UNIQUE INDEX … (marketplace, shop_sku) WHERE deleted_at IS NULL` (8,344 kB instead of 12 MB).
+- MySQL: generated column `live = IF(deleted_at IS NULL, 1, NULL)` and `UNIQUE (marketplace, shop_sku, live)`.
+- MongoDB: `createIndex({ marketplace: 1, shop_sku: 1 }, { unique: true, partialFilterExpression: { deleted_at: null } })`.
+
+> **Common mistake:** dropping the unique constraint "because of soft deletes". The duplicate listings it then allows cause oversells.
+
+## Q2. deleted_at in the key
+
+**Question:** why is `UNIQUE (marketplace, shop_sku, deleted_at)` wrong, and which PostgreSQL option makes that exact constraint work?
+
+Live rows all have `deleted_at = NULL`, and by default a unique index treats NULLs as distinct, so any number of live copies are accepted; the lab reproduced it in PostgreSQL and MySQL. PostgreSQL 15+ `UNIQUE NULLS NOT DISTINCT (marketplace, shop_sku, deleted_at)` treats the NULLs as equal: the second live copy failed, and a re-list after a soft delete still worked. It still indexes deleted rows, unlike the partial index.
+
+> **Common mistake:** testing only "delete then re-list". Test "insert the same live row twice" too.
+
+## Q3. Ranking the trigger variants
+
+**Question:** a pricing job updates 100,000 listings. Rank the four PostgreSQL variants from the lab by time and explain the order.
+
+Medians of 9: no trigger 290 ms, statement trigger with transition tables 571 ms, row trigger with typed history 630 ms, row trigger with jsonb audit 1,031 ms. Every variant with history writes 100,000 extra rows, so all of them roughly double the work or more. The statement trigger does it in one set-based `INSERT … SELECT`; the row trigger calls a function and executes an `INSERT` 100,000 times; the jsonb audit also builds two JSON documents per row and writes 434 bytes instead of 107.
+
+> **Common mistake:** reading the 571 vs 630 ms difference as the main lesson. The big costs are writing history at all (about 2×) and writing it as whole-row JSON (about 3.6×).
+
+## Q4. Bypassing an audit trigger
+
+**Question:** name two ways a row-level audit trigger can be bypassed and one protection for each.
+
+`SET session_replication_role = replica` disables ordinary triggers for the session (the lab's second update wrote no history): keep the application off superuser. `TRUNCATE` fires no row triggers (and in MySQL no triggers at all): add a `BEFORE TRUNCATE` statement trigger in PostgreSQL, and revoke `TRUNCATE` (PostgreSQL) or `DROP` (MySQL) from the application user. A third: anyone who can UPDATE the audit table can rewrite it; make it append-only for the application role.
+
+> **Common mistake:** treating the audit table as evidence while the application user owns it.
+
+## Q5. Why writer B waited
+
+**Question:** why did the PostgreSQL exclusion constraint make writer B wait, and what would an application-level "check, then insert" have done instead?
+
+B's insert found A's overlapping row in the GiST index, but A had not committed. PostgreSQL cannot know yet whether that row will exist, so B waits for A; after A committed, B failed (3,180 ms). An application check runs `SELECT … WHERE overlaps` under a snapshot: B's snapshot does not include A's uncommitted row, so B sees no overlap and inserts; both commit and the listing has two prices at the same moment. MySQL's trigger was safe only because a SELECT inside an INSERT is a locking read; the same SELECT issued by the application is not.
+
+> **Common mistake:** adding a retry loop to the application check. Retrying does not help when both writers see "no overlap".
+
+## Q6. 1,905 buffers for one listing
+
+**Question:** a `btree_gist` lookup reads 1,905 buffers for one listing. What is the likely cause, and how do you confirm it from the plan?
+
+The listing id is compared with a value of a different type, typically an `integer` literal or parameter against a `bigint` column. `btree_gist` has no cross-type operators, so the key column cannot be used in the index. The plan shows it: `Index Cond: (valid @> …)` only, then `Filter: (listing_id = 77)` with `Rows Removed by Filter: 1999`. With `77::bigint` the Index Cond lists both columns and the lookup reads 4 buffers.
+
+> **Common mistake:** rebuilding or `VACUUM`ing the index. The index is fine; the query cannot use one of its columns.
+
+## Q7. Ledger versus balance table under concurrency
+
+**Question:** why can an append-only ledger take two sales of the same SKU concurrently while a balance table cannot, and when is the balance table still worth it?
+
+A ledger insert writes a new row; two inserts never touch the same row, so neither waits (2.7 ms). A balance table has one row per SKU and warehouse; every sale updates it and holds its lock until commit, so the second sale waited 2,028 ms for the first transaction. The balance table is worth it when stock is read far more often than it is written per SKU (every product page view) and reads must be cheap; keep transactions short, or update the balance asynchronously and let reservation use a conditional update.
+
+> **Common mistake:** keeping only the balance table and losing the ledger. Then the stock number has no explanation (Concept 4's scenario).
+
+## Q8. January changed in April
+
+**Question:** finance reruns January's report in April and gets different category totals. What design caused it, and what two designs prevent it?
+
+A type 1 dimension: the report joins January sales to the product's current category, and some categories changed after January (in the lab, February's Beauty total dropped by 361,485,000 VND after a March change). Prevent it with a type 2 dimension (version rows with validity periods, and the version key stored on each sale), or by snapshotting the category into the order line at write time (Session 5's immutable order snapshot). Either way, a closed month's numbers are fixed.
+
+> **Common mistake:** fixing it by exporting reports to spreadsheets each month. The database still cannot reproduce them, and every downstream system disagrees.

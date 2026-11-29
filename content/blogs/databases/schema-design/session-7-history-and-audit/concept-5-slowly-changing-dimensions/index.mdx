@@ -1,0 +1,296 @@
+---
+title: "Concept 5: Slowly changing dimensions and document versions"
+description: "When a product moves category, does last month's report change? Type 1 overwrites: February's Beauty revenue fell from 1,835,490,000 to 1,474,005,000 VND after 800 products moved to Health. Type 2 adds a version row and points sales at the version: February stayed the same, at the cost of 800 extra rows. The same SQL gave identical numbers in MySQL, where a unique key on a generated is_current column rejected a new version opened before the old one was closed. MongoDB's document-versioning pattern kept old versions in a history collection and rejected a stale writer, at about 3 times the cost of a plain update."
+type: "concept"
+tags: ["schema-design", "scd", "versioning", "reporting", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.kimballgroup.com/data-warehouse-business-intelligence-resources/kimball-techniques/dimensional-modeling-techniques/type-2/"
+  - "https://www.mongodb.com/docs/manual/data-modeling/design-patterns/data-versioning/document-versioning/"
+  - "https://www.postgresql.org/docs/17/indexes-partial.html"
+---
+
+<Tldr>
+Reports group facts (order lines) by attributes of a **dimension** (product category, seller tier, warehouse region). When an attribute changes, you choose what history means. **Type 1** overwrites the attribute: reports always use today's category, so past numbers move. In the lab, 800 products moved from Beauty to Health on 1 March, and **February's** Beauty revenue dropped from **1,835,490,000 to 1,474,005,000 VND** after the fact. **Type 2** closes the old version row (`valid_to`, `is_current = false`) and inserts a new one; each sale points to the version that was current when it happened, so **February did not change**. It cost **800 extra rows** (20,800 versions for 20,000 products) and a rule that only one version per product is current: a partial unique index in PostgreSQL, and in MySQL a unique key on a generated `is_current` column, which rejected a new version opened before the old one was closed (`Duplicate entry '5-1'`). MySQL produced identical numbers. MongoDB's **document versioning** pattern keeps the current document in `products` and every superseded version in `products_history`, and updates with `{ _id, version: n }` so a stale writer matches nothing; 5,000 versioned updates took **5,724 ms against 1,713 ms** plain (medians of 5).
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Fact | A measured event, such as an order line with its amount |
+| Dimension | Descriptive attributes facts are grouped by: product (category, brand), seller, warehouse |
+| SCD type 1 | Overwrite the attribute; no history |
+| SCD type 2 | New row per version with `valid_from`, `valid_to`, `is_current`; facts reference the version key |
+| SCD type 3 (for completeness) | Keep the previous value in an extra column (`previous_category`): one step of history |
+| Version key | Surrogate key of one version row (`version_key`), different from the product id |
+| **✓ Unchanged** / **✗ Rewritten** | A past report gives the same numbers after the change / different numbers |
+
+The lab has 20,000 products in five categories and 200,000 sales lines from 1 January to 31 March 2026 (seed in the [lab](/blogs/databases/schema-design/session-7-history-and-audit/lab)). On 1 March, the marketplace moves 800 Beauty products (ids up to 4,000) to Health. The report is February revenue by category.
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: February report after a category change"
+  height={300}
+  nodes={[
+    { id: 'rep', label: 'February report', sub: 'revenue by category', x: 20, y: 20, w: 190 },
+    { id: 'sales', label: 'sales', sub: '200,000 lines', x: 290, y: 20, w: 200 },
+    { id: 'dim', label: 'Product dimension', sub: 'type 1 or type 2', x: 570, y: 20, w: 210 },
+    { id: 'rej', label: '✗ Rejected', sub: 'two current versions', x: 240, y: 200, w: 180 },
+    { id: 'same', label: '✓ Unchanged', sub: 'Beauty 1,835,490,000', x: 440, y: 200, w: 170 },
+    { id: 'moved', label: '✗ Rewritten', sub: 'Beauty 1,474,005,000', x: 630, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'rep-sales', from: 'rep', to: 'sales', label: 'scan Feb' },
+    { id: 'sales-dim', from: 'sales', to: 'dim', label: 'join' },
+    { id: 'dim-same', from: 'dim', to: 'same' },
+    { id: 'dim-moved', from: 'dim', to: 'moved' },
+    { id: 'dim-rej', from: 'dim', to: 'rej' },
+  ]}
+  cases={[
+    {
+      title: 'Type 1: overwrite',
+      path: 'UPDATE products_t1 SET category = Health (800 rows) → February report joins today\'s category ✗ Beauty −361,485,000',
+      summary: 'History is whatever the dimension says today.',
+      steps: [
+        {
+          title: 'Before the change',
+          note: 'February revenue: Beauty 1,835,490,000; Health 1,711,250,000; Home 1,897,710,000; Fashion 1,773,475,000; Electronics 1,960,025,000 VND.',
+          code: "SELECT p.category, sum(s.amount_vnd) FROM sales s JOIN products_t1 p USING (product_id)\nWHERE s.sold_at >= '2026-02-01' AND s.sold_at < '2026-03-01' GROUP BY 1;",
+          active: ['rep', 'sales', 'dim', 'same'],
+          edges: ['rep-sales', 'sales-dim', 'dim-same'],
+          subs: { dim: 'products_t1' },
+        },
+        {
+          title: 'After the overwrite',
+          note: 'UPDATE 800. The same February query now says Beauty 1,474,005,000 and Health 2,072,735,000: 361,485,000 VND of February sales moved category in March. A report exported in February no longer matches the database.',
+          code: "UPDATE products_t1 SET category = 'Health' WHERE category = 'Beauty' AND product_id <= 4000;",
+          active: ['rep', 'sales', 'dim', 'moved'],
+          edges: ['rep-sales', 'sales-dim', 'dim-moved'],
+          subs: { dim: 'products_t1' },
+        },
+      ],
+    },
+    {
+      title: 'Type 2: new version row',
+      path: 'close 800 versions (valid_to = 1 Mar) + insert 800 new → sales join on version_key → February ✓ unchanged',
+      summary: 'Each sale keeps the category it was sold under.',
+      steps: [
+        {
+          title: 'The version table',
+          note: 'One row per version. A partial unique index allows exactly one current version per product. Each sales row stores the version_key current at the time of sale.',
+          code: "CREATE TABLE product_versions (\n  version_key bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,\n  product_id  int NOT NULL, category text NOT NULL,\n  valid_from  timestamptz NOT NULL,\n  valid_to    timestamptz NOT NULL DEFAULT 'infinity',\n  is_current  boolean NOT NULL DEFAULT true);\nCREATE UNIQUE INDEX product_versions_current ON product_versions (product_id) WHERE is_current;",
+          active: ['sales', 'dim'],
+          edges: ['sales-dim'],
+          subs: { dim: 'product_versions' },
+        },
+        {
+          title: 'Close and open, in one statement',
+          note: 'The UPDATE closes the current Beauty version; its RETURNING feeds the INSERT of the Health version. Product 5 now has version 5 (Beauty, 2025-01-01 to 2026-03-01) and version 20001 (Health, from 2026-03-01, current). Total 20,800 versions.',
+          code: "WITH closed AS (\n  UPDATE product_versions SET valid_to = '2026-03-01', is_current = false\n  WHERE is_current AND category = 'Beauty' AND product_id <= 4000\n  RETURNING product_id)\nINSERT INTO product_versions (product_id, category, valid_from)\nSELECT product_id, 'Health', '2026-03-01' FROM closed;",
+          active: ['dim'],
+          edges: [],
+          subs: { dim: '20,800 versions' },
+        },
+        {
+          title: 'A second current version: rejected',
+          note: 'Opening a new version for product 6 without closing the current one: ERROR: duplicate key value violates unique constraint "product_versions_current". DETAIL: Key (product_id)=(6) already exists.',
+          code: "INSERT INTO product_versions (product_id, category, valid_from) VALUES (6, 'Beauty', '2026-04-01');",
+          active: ['dim', 'rej'],
+          edges: ['dim-rej'],
+          subs: { rej: 'product 6 already current' },
+        },
+        {
+          title: 'February is unchanged',
+          note: 'Joining sales to product_versions on version_key: Beauty 1,835,490,000 and Health 1,711,250,000, exactly as before. March sales will use the new version keys.',
+          code: "SELECT v.category, sum(s.amount_vnd) FROM sales s JOIN product_versions v USING (version_key)\nWHERE s.sold_at >= '2026-02-01' AND s.sold_at < '2026-03-01' GROUP BY 1;",
+          active: ['rep', 'sales', 'dim', 'same'],
+          edges: ['rep-sales', 'sales-dim', 'dim-same'],
+          subs: { dim: 'product_versions' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MySQL InnoDB
+
+<Flow
+  title="MySQL: the same dimension, with a generated is_current"
+  height={300}
+  nodes={[
+    { id: 'rep', label: 'February report', sub: 'revenue by category', x: 20, y: 20, w: 190 },
+    { id: 'sales', label: 'sales', sub: '200,000 lines', x: 290, y: 20, w: 200 },
+    { id: 'dim', label: 'product_versions', sub: 'UNIQUE (product_id, is_current)', x: 560, y: 20, w: 230 },
+    { id: 'rej', label: '✗ Duplicate', sub: "entry '5-1'", x: 240, y: 200, w: 180 },
+    { id: 'same', label: '✓ Unchanged', sub: 'type 2: 1,835,490,000', x: 440, y: 200, w: 170 },
+    { id: 'moved', label: '✗ Rewritten', sub: 'type 1: 1,474,005,000', x: 630, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'rep-sales', from: 'rep', to: 'sales', label: 'scan Feb' },
+    { id: 'sales-dim', from: 'sales', to: 'dim', label: 'join' },
+    { id: 'dim-same', from: 'dim', to: 'same' },
+    { id: 'dim-moved', from: 'dim', to: 'moved' },
+    { id: 'dim-rej', from: 'dim', to: 'rej' },
+  ]}
+  cases={[
+    {
+      title: 'One current version per product',
+      path: 'is_current = IF(valid_to = 9999-12-31, 1, NULL) STORED → INSERT new version before closing the old ✗ duplicate',
+      summary: 'The 1-or-NULL trick from Concept 1, used for "one current version".',
+      steps: [
+        {
+          title: 'Open before closing: rejected',
+          note: "Inserting the Health versions while the Beauty versions were still current: ERROR 1062 (23000): Duplicate entry '5-1' for key 'product_versions.one_current'. The order matters: close first, then open, in one transaction.",
+          code: "is_current TINYINT AS (IF(valid_to = '9999-12-31 00:00:00', 1, NULL)) STORED,\nUNIQUE KEY one_current (product_id, is_current)",
+          active: ['dim', 'rej'],
+          edges: ['dim-rej'],
+          subs: { rej: "entry '5-1'" },
+        },
+        {
+          title: 'Close, then open',
+          note: 'UPDATE sets valid_to = 2026-03-01 on the 800 current Beauty versions, then INSERT … SELECT adds the Health versions for those products. 20,800 versions, 20,000 current.',
+          code: "START TRANSACTION;\nUPDATE product_versions SET valid_to = '2026-03-01'\nWHERE is_current = 1 AND category = 'Beauty' AND product_id <= 4000;\nINSERT INTO product_versions (product_id, category, valid_from)\nSELECT product_id, 'Health', '2026-03-01' FROM product_versions\nWHERE valid_to = '2026-03-01' AND category = 'Beauty' AND product_id <= 4000;\nCOMMIT;",
+          active: ['dim'],
+          edges: [],
+          subs: { dim: '20,800 versions, 20,000 current' },
+        },
+      ],
+    },
+    {
+      title: 'Type 1 vs type 2 report',
+      path: 'Same data, same queries as PostgreSQL → type 1 ✗ Beauty 1,474,005,000; type 2 ✓ Beauty 1,835,490,000',
+      summary: 'Identical numbers to PostgreSQL.',
+      steps: [
+        {
+          title: 'February after the change',
+          note: 'Type 1 (join products_t1): Beauty 1,474,005,000, Health 2,072,735,000. Type 2 (join product_versions on version_key): Beauty 1,835,490,000, Health 1,711,250,000.',
+          active: ['rep', 'sales', 'dim', 'same', 'moved'],
+          edges: ['rep-sales', 'sales-dim', 'dim-same', 'dim-moved'],
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB: document versioning
+
+MongoDB documents usually embed the attributes a report needs ([Session 5's order snapshot](/blogs/databases/schema-design/session-5-orders-and-money/concept-4-order-snapshots) copies category and price into each line), which is type 2 behaviour for free: the line keeps what was true when it was written. For the product document itself, the **document versioning** pattern keeps the current version in one collection and older versions in another.
+
+<Flow
+  title="MongoDB: current document plus history collection"
+  height={300}
+  nodes={[
+    { id: 'ed', label: 'Two editors', sub: 'both read version 1', x: 20, y: 20, w: 190 },
+    { id: 'cur', label: 'products', sub: 'current, version n', x: 290, y: 20, w: 200 },
+    { id: 'hist', label: 'products_history', sub: 'superseded versions', x: 570, y: 20, w: 210 },
+    { id: 'stale', label: '✗ No match', sub: 'stale version', x: 240, y: 200, w: 180 },
+    { id: 'ok', label: '✓ New version', sub: 'version n + 1', x: 460, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'ed-cur', from: 'ed', to: 'cur', label: 'update' },
+    { id: 'cur-hist', from: 'cur', to: 'hist', label: 'copy old' },
+    { id: 'cur-ok', from: 'cur', to: 'ok' },
+    { id: 'cur-stale', from: 'cur', to: 'stale' },
+  ]}
+  cases={[
+    {
+      title: 'Versioned update with a stale writer',
+      path: 'A: copy v1 to history ✓, update { _id: 5, version: 1 } ✓ v2 → B: update { _id: 5, version: 1 } ✗ matched 0',
+      summary: 'The version number is both the history key and an optimistic lock.',
+      steps: [
+        {
+          title: 'A saves',
+          note: 'A copies version 1 (Beauty) into products_history (upsert on product_id + version, unique), then updates with filter { _id: 5, version: 1 } and $inc version. Result: category Health, version 2.',
+          code: "db.products_history.updateOne({ product_id: 5, version: 1 },\n  { $setOnInsert: { product_id: 5, ...oldFields } }, { upsert: true });\ndb.products.updateOne({ _id: 5, version: 1 },\n  { $set: { category: 'Health', updated_at: new Date() }, $inc: { version: 1 } });",
+          active: ['ed', 'cur', 'hist', 'ok'],
+          edges: ['ed-cur', 'cur-hist', 'cur-ok'],
+          subs: { ok: 'v2, Health' },
+        },
+        {
+          title: 'B saves with the old version',
+          note: 'B read version 1 before A saved. Its update { _id: 5, version: 1 } matched 0 documents, so B\'s price change did not overwrite A\'s category change. B must re-read version 2 and retry. History holds exactly one superseded version: v1, Beauty, 150,000.',
+          code: "db.products.updateOne({ _id: 5, version: 1 },\n  { $set: { price_vnd: 120000 }, $inc: { version: 1 } })   // matchedCount 0",
+          active: ['ed', 'cur', 'stale'],
+          edges: ['ed-cur', 'cur-stale'],
+          subs: { stale: 'matchedCount 0' },
+        },
+      ],
+    },
+    {
+      title: 'Cost of versioning',
+      path: '5,000 plain updateOne ✓ 1,713 ms → 5,000 versioned (read + history upsert + guarded update) ✓ 5,724 ms',
+      summary: 'Three round trips per change instead of one.',
+      steps: [
+        {
+          title: 'Timing',
+          note: 'Medians of 5 interleaved runs: plain 1,713 ms (best 681), versioned 5,724 ms (best 3,444). History documents averaged 130 bytes. On a standalone server the history write and the update are not one transaction; if the update fails after the history upsert, the history holds the still-current version, which the upsert key makes harmless.',
+          active: ['ed', 'cur', 'hist', 'ok'],
+          edges: ['ed-cur', 'cur-hist', 'cur-ok'],
+          subs: { hist: '130 B per version' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Type 1 (overwrite) | past reports rewritten | past reports rewritten | `$set` on the document |
+| Type 2 (versions) | version table + partial unique index | version table + generated 1-or-NULL key | history collection + `version` field, or snapshot in the fact |
+| "One current version" enforced by | `UNIQUE (product_id) WHERE is_current` | `UNIQUE (product_id, is_current)` | `{ _id }` of the current document |
+| Concurrent edits | needs a version check or row lock | needs a version check or row lock | `{ _id, version }` filter: matched 0 |
+| Cost measured | 800 rows for 800 changes | same | 5,724 vs 1,713 ms per 5,000 updates |
+
+## Which type for which attribute
+
+| Attribute | Type | Why |
+|---|---|---|
+| Product name typo fix | 1 | Nobody wants last month's report to show the typo |
+| Product category, seller tier, warehouse region | 2 | Reports by category must not change after the fact |
+| Price | Not a dimension attribute | Store it on the fact (order line) or as temporal periods (Concept 3) |
+| Seller's bank account | 2 or audit table | Payouts must show which account was used at the time |
+
+<Pitfall>
+Type 2 only works if each fact records **which version** it belongs to, at write time (or if every query joins on the time range, `sold_at` between `valid_from` and `valid_to`, which is slower and easy to get wrong at the boundaries). A type 2 dimension joined to facts by `product_id` alone returns every version of the product and multiplies the revenue: in the lab, February's total came to 9,539,435,000 VND instead of 9,177,950,000: the 800 moved products' February sales (361,485,000) were counted twice.
+</Pitfall>
+
+## Real-world scenario: the brand review that changed its own numbers
+
+A brand partner reviews February sales by category on 5 March. The commercial team re-categorises products for the new season on 1 March in the product table. On 10 March, finance reruns February for the invoice and gets a different Beauty total; the brand disputes the commission.
+
+| Fix | Effect |
+|---|---|
+| Category as a type 2 attribute, version key on every order line | February's numbers are fixed once February is over |
+| Category copied into the order-line snapshot ([Session 5](/blogs/databases/schema-design/session-5-orders-and-money/concept-4-order-snapshots)) | Same effect without a join, at the cost of duplicated text |
+| Type 1 only for corrections (typos), with an audit row | Corrections are allowed and traceable |
+| Report header shows "as of" date and dimension version | Two reports can be compared knowingly |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 3 | Validity periods and how to keep them from overlapping |
+| [Transactions Session 7, Concept 2](/blogs/databases/transactions/session-7-application-patterns/concept-2-optimistic-vs-pessimistic) | The version check as optimistic concurrency control |
+| Concept 2 | Audit tables answer "who changed it"; type 2 answers "what was it then" |
+
+## Key takeaways
+
+1. Type 1 overwrites: every past report silently changes (February Beauty −361,485,000 VND in the lab).
+2. Type 2 adds a version row per change and stores the version key on each fact: past reports stay fixed.
+3. Enforce one current version per key: partial unique index (PostgreSQL), unique key on a 1-or-NULL generated column (MySQL); close the old version before opening the new one.
+4. MongoDB's document versioning keeps old versions in a history collection; the `version` field doubles as an optimistic lock.
+5. Snapshotting the attribute into the fact (order line) is the simplest type 2 for reporting.
+
+## Check questions
+
+1. Why did February's Beauty revenue change after a March reclassification under type 1, and not under type 2?
+2. In MySQL, why did inserting the new version before closing the old one fail, and why is that failure useful?
+3. What goes wrong if a type 2 dimension is joined to sales by `product_id` instead of `version_key`?
+4. In the MongoDB pattern, what does the filter `{ _id: 5, version: 1 }` protect against, and what must writer B do next?
+5. Choose type 1 or type 2 for: a seller's shop name, a product's brand after a brand acquisition, a typo in a category name. Explain.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-7-history-and-audit/concept-5-slowly-changing-dimensions/answers">Worked answers to Q1–Q5</DeepDive>

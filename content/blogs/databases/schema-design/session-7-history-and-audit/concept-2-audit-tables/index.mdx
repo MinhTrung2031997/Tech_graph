@@ -1,0 +1,358 @@
+---
+title: "Concept 2: History and audit tables"
+description: "Copy every change into a history table with a trigger and the write pays for it. Updating 100,000 listings took 290 ms without a trigger, 630 ms with a row trigger writing price history, 1,031 ms with a generic jsonb audit trigger and 571 ms with a statement trigger over transition tables (PostgreSQL, medians of 9). MySQL: 408, 1,405 and 2,294 ms. MongoDB has no triggers, and change streams failed on a standalone server; writing history from the application doubled the time of 5,000 updates. Neither MySQL nor PostgreSQL has system-versioned tables."
+type: "concept"
+tags: ["schema-design", "audit", "history", "triggers", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/plpgsql-trigger.html"
+  - "https://www.postgresql.org/docs/17/sql-createtrigger.html"
+  - "https://www.postgresql.org/docs/17/runtime-config-client.html#GUC-SESSION-REPLICATION-ROLE"
+  - "https://dev.mysql.com/doc/refman/8.4/en/trigger-syntax.html"
+  - "https://mariadb.com/kb/en/system-versioned-tables/"
+  - "https://www.mongodb.com/docs/manual/changeStreams/"
+---
+
+<Tldr>
+A history (audit) table receives a copy of every change, so "what was the price of this listing last Tuesday, and who changed it?" has an answer. A trigger writes it in the same transaction as the change, which is reliable and costs write time. Updating **100,000 listings** in PostgreSQL took **290 ms** without a trigger, **630 ms** with a row-level trigger writing one price-history row per change, **1,031 ms** with a generic trigger storing the old and new row as `jsonb`, and **571 ms** with a statement-level trigger reading transition tables (medians of 9 interleaved runs). The generic audit row was **434 bytes** against **107 bytes** for the narrow history row. MySQL, which has row triggers only: **408 → 1,405 ms** (history) and **2,294 ms** (JSON audit). MongoDB has no triggers; change streams returned "only supported on replica sets" on the standalone lab server, and writing the history document from the application took **2,621 ms** instead of **1,305 ms** for 5,000 updates. `WITH SYSTEM VERSIONING` is a syntax error in both MySQL 8.4 and PostgreSQL 17; only MariaDB (and SQL Server, Oracle, Db2) have it, from the documentation. Triggers can be bypassed: `TRUNCATE` and `session_replication_role = replica` wrote no history.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| History table | One table per audited table, typed columns (`listing_id, old_price, new_price, changed_at, changed_by`) |
+| Generic audit log | One table for everything, the old and new row as JSON |
+| Row-level trigger | Runs once per changed row (`FOR EACH ROW`) |
+| Statement-level trigger | Runs once per statement; in PostgreSQL it can read all changed rows through transition tables (`REFERENCING OLD TABLE … NEW TABLE`) |
+| System-versioned table | The engine keeps old row versions itself (`FOR SYSTEM_TIME AS OF`); not available in MySQL or PostgreSQL |
+| **✓ Fired** / **✗ Not fired** | The trigger ran and wrote history / the change happened without history |
+
+The measurement in every engine: `UPDATE … SET price_vnd = price_vnd + 1` on 100,000 listings, repeated on identical copies of the table with different triggers, interleaved so that load from other users of the shared server hits all variants alike.
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: price change with an audit trigger"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Pricing job', sub: 'UPDATE 100,000 rows', x: 20, y: 20, w: 190 },
+    { id: 'tbl', label: 'listings copy', sub: '100,000 rows', x: 290, y: 20, w: 200 },
+    { id: 'trg', label: 'AFTER UPDATE trigger', sub: 'per row or per statement', x: 570, y: 20, w: 210 },
+    { id: 'skip', label: '✗ Not fired', sub: 'no history', x: 240, y: 200, w: 180 },
+    { id: 'hist', label: '✓ price history', sub: '107 B per row', x: 460, y: 200, w: 150 },
+    { id: 'audit', label: '✓ audit_log', sub: '434 B per row', x: 630, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'app-tbl', from: 'app', to: 'tbl', label: 'UPDATE' },
+    { id: 'tbl-trg', from: 'tbl', to: 'trg', label: 'fires' },
+    { id: 'trg-hist', from: 'trg', to: 'hist' },
+    { id: 'trg-audit', from: 'trg', to: 'audit' },
+    { id: 'tbl-skip', from: 'tbl', to: 'skip' },
+  ]}
+  cases={[
+    {
+      title: 'No trigger',
+      path: 'UPDATE 100,000 rows ✓ → no trigger ✗ → 290 ms median (best 252 ms)',
+      summary: 'The baseline: fast, and no record of the old price.',
+      steps: [
+        {
+          title: 'Plain update',
+          note: 'Median 290 ms, best 252 ms over 9 runs. The old prices are gone once VACUUM removes the old row versions.',
+          code: 'UPDATE l_none SET price_vnd = price_vnd + 1;',
+          active: ['app', 'tbl', 'skip'],
+          edges: ['app-tbl', 'tbl-skip'],
+          subs: { skip: '290 ms, no history' },
+        },
+      ],
+    },
+    {
+      title: 'Row trigger: typed price history',
+      path: 'UPDATE ✓ → row trigger ✓ fired 100,000 times → listing_price_history +100,000 rows → 630 ms',
+      summary: 'One narrow INSERT per changed row: about 3.4 µs extra per row.',
+      steps: [
+        {
+          title: 'The trigger',
+          note: 'It writes only when the price really changed, and records who and when through column defaults (now(), current_user).',
+          code: "CREATE FUNCTION trg_price_history() RETURNS trigger LANGUAGE plpgsql AS $$\nBEGIN\n  IF NEW.price_vnd IS DISTINCT FROM OLD.price_vnd THEN\n    INSERT INTO listing_price_history (listing_id, old_price, new_price)\n    VALUES (OLD.id, OLD.price_vnd, NEW.price_vnd);\n  END IF;\n  RETURN NULL;\nEND $$;\nCREATE TRIGGER t_hist AFTER UPDATE ON l_row_hist\n  FOR EACH ROW EXECUTE FUNCTION trg_price_history();",
+          active: ['tbl', 'trg'],
+          edges: ['tbl-trg'],
+          subs: { trg: 'FOR EACH ROW' },
+        },
+        {
+          title: 'Cost',
+          note: 'Median 630 ms (best 518 ms): 2.2 times the plain update. The history table grew by 107 bytes per changed row, heap plus primary key.',
+          active: ['app', 'tbl', 'trg', 'hist'],
+          edges: ['app-tbl', 'tbl-trg', 'trg-hist'],
+          subs: { hist: '+100k rows, 630 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Row trigger: generic jsonb audit',
+      path: 'UPDATE ✓ → row trigger ✓ to_jsonb(OLD), to_jsonb(NEW) → audit_log +100,000 rows → 1,031 ms',
+      summary: 'One trigger for every table, at 3.6 times the cost and 4 times the bytes.',
+      steps: [
+        {
+          title: 'Whole rows as JSON',
+          note: 'Median 1,031 ms (best 924 ms). Each audit row was 434 bytes: two jsonb copies of the row plus table name, operation and time.',
+          code: "INSERT INTO audit_log (table_name, op, row_id, old_row, new_row)\nVALUES (TG_TABLE_NAME, TG_OP, COALESCE(NEW.id, OLD.id),\n        CASE WHEN TG_OP <> 'INSERT' THEN to_jsonb(OLD) END,\n        CASE WHEN TG_OP <> 'DELETE' THEN to_jsonb(NEW) END);",
+          active: ['app', 'tbl', 'trg', 'audit'],
+          edges: ['app-tbl', 'tbl-trg', 'trg-audit'],
+          subs: { audit: '+100k rows, 1,031 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Statement trigger with transition tables',
+      path: 'UPDATE ✓ → statement trigger ✓ fired once → INSERT … SELECT from old_rows JOIN new_rows → 571 ms',
+      summary: 'One set-based INSERT instead of 100,000 single-row INSERTs.',
+      steps: [
+        {
+          title: 'Fire once per statement',
+          note: 'Median 571 ms (best 489 ms), slightly faster than the row trigger (630 ms) here. The gain is larger for bulk updates and disappears for single-row updates, where both run once.',
+          code: "CREATE TRIGGER t_stmt AFTER UPDATE ON l_stmt_hist\n  REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows\n  FOR EACH STATEMENT EXECUTE FUNCTION trg_price_history_stmt();\n-- body: INSERT INTO listing_price_history (listing_id, old_price, new_price)\n--       SELECT o.id, o.price_vnd, n.price_vnd FROM old_rows o JOIN new_rows n USING (id)\n--       WHERE o.price_vnd IS DISTINCT FROM n.price_vnd;",
+          active: ['app', 'tbl', 'trg', 'hist'],
+          edges: ['app-tbl', 'tbl-trg', 'trg-hist'],
+          subs: { trg: 'FOR EACH STATEMENT', hist: '+100k rows, 571 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Changes that write no history',
+      path: 'session_replication_role = replica → trigger ✗ not fired; TRUNCATE → row trigger ✗ not fired',
+      summary: 'A trigger is a default, not a guarantee against a privileged user.',
+      steps: [
+        {
+          title: 'Two updates, one history row',
+          note: 'The first UPDATE wrote a history row. After SET session_replication_role = replica (a superuser session setting used by replication tools), the second UPDATE changed the price and wrote nothing. TRUNCATE of the audited table also left no audit row: row triggers do not fire on TRUNCATE.',
+          code: "UPDATE l_row_hist SET price_vnd = price_vnd + 1 WHERE id = 31;   -- history +1\nSET session_replication_role = replica;\nUPDATE l_row_hist SET price_vnd = price_vnd + 1 WHERE id = 31;   -- history +0",
+          active: ['app', 'tbl', 'skip'],
+          edges: ['app-tbl', 'tbl-skip'],
+          subs: { skip: '1 history row of 2' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MySQL InnoDB
+
+MySQL triggers are row-level only (`FOR EACH ROW`); there is no statement-level form and no transition table.
+
+<Flow
+  title="MySQL: price change with an audit trigger"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Pricing job', sub: 'UPDATE 100,000 rows', x: 20, y: 20, w: 190 },
+    { id: 'tbl', label: 'listings copy', sub: '100,000 rows', x: 290, y: 20, w: 200 },
+    { id: 'trg', label: 'AFTER UPDATE trigger', sub: 'FOR EACH ROW only', x: 570, y: 20, w: 210 },
+    { id: 'skip', label: '✗ Not fired', sub: 'no history', x: 240, y: 200, w: 180 },
+    { id: 'hist', label: '✓ price history', sub: 'about 80 B per row', x: 460, y: 200, w: 150 },
+    { id: 'audit', label: '✓ audit_log', sub: 'about 343 B per row', x: 630, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'app-tbl', from: 'app', to: 'tbl', label: 'UPDATE' },
+    { id: 'tbl-trg', from: 'tbl', to: 'trg', label: 'fires' },
+    { id: 'trg-hist', from: 'trg', to: 'hist' },
+    { id: 'trg-audit', from: 'trg', to: 'audit' },
+    { id: 'tbl-skip', from: 'tbl', to: 'skip' },
+  ]}
+  cases={[
+    {
+      title: 'No trigger',
+      path: 'UPDATE 100,000 rows ✓ → no trigger ✗ → 408 ms median (best 278 ms)',
+      summary: 'Baseline.',
+      steps: [
+        {
+          title: 'Plain update',
+          note: 'Median 408 ms, best 278 ms over 7 interleaved runs.',
+          code: 'UPDATE l_none SET price_vnd = price_vnd + 1;',
+          active: ['app', 'tbl', 'skip'],
+          edges: ['app-tbl', 'tbl-skip'],
+          subs: { skip: '408 ms, no history' },
+        },
+      ],
+    },
+    {
+      title: 'Typed price history',
+      path: 'UPDATE ✓ → row trigger ✓ 100,000 times → listing_price_history +100,000 rows → 1,405 ms',
+      summary: 'About 3.4 times the plain update.',
+      steps: [
+        {
+          title: 'The trigger',
+          note: 'Median 1,405 ms, best 1,005 ms. <=> is the NULL-safe comparison, the MySQL spelling of IS NOT DISTINCT FROM.',
+          code: "CREATE TRIGGER t_hist AFTER UPDATE ON l_row_hist FOR EACH ROW\nBEGIN\n  IF NOT (NEW.price_vnd <=> OLD.price_vnd) THEN\n    INSERT INTO listing_price_history (listing_id, old_price, new_price, changed_by)\n    VALUES (OLD.id, OLD.price_vnd, NEW.price_vnd, CURRENT_USER());\n  END IF;\nEND",
+          active: ['app', 'tbl', 'trg', 'hist'],
+          edges: ['app-tbl', 'tbl-trg', 'trg-hist'],
+          subs: { hist: '+100k rows, 1,405 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Generic JSON audit',
+      path: 'UPDATE ✓ → row trigger ✓ JSON_OBJECT(OLD…), JSON_OBJECT(NEW…) → audit_log → 2,294 ms',
+      summary: 'MySQL has no to_jsonb(OLD): every column must be listed by name.',
+      steps: [
+        {
+          title: 'Whole rows as JSON',
+          note: 'Median 2,294 ms, best 1,693 ms: 5.6 times the plain update. Each new column of the table has to be added to the trigger by hand, or the audit silently misses it.',
+          code: "INSERT INTO audit_log (table_name, op, row_id, old_row, new_row) VALUES ('l_row_audit', 'UPDATE', OLD.id,\n  JSON_OBJECT('id', OLD.id, 'shop_sku', OLD.shop_sku, 'price_vnd', OLD.price_vnd /* … */),\n  JSON_OBJECT('id', NEW.id, 'shop_sku', NEW.shop_sku, 'price_vnd', NEW.price_vnd /* … */));",
+          active: ['app', 'tbl', 'trg', 'audit'],
+          edges: ['app-tbl', 'tbl-trg', 'trg-audit'],
+          subs: { audit: '+100k rows, 2,294 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Built-in system versioning',
+      path: 'CREATE TABLE … WITH SYSTEM VERSIONING → ✗ ERROR 1064 syntax error',
+      summary: 'MySQL has no system-versioned tables; MariaDB does.',
+      steps: [
+        {
+          title: 'Try the MariaDB syntax',
+          note: "ERROR 1064 (42000): You have an error in your SQL syntax; … near 'SYSTEM VERSIONING' at line 1. PostgreSQL 17 also rejected it: syntax error at or near \"SYSTEM\". MariaDB 10.3+ supports it, with queries like FOR SYSTEM_TIME AS OF (from the documentation).",
+          code: 'CREATE TABLE price_sv (id INT PRIMARY KEY, price_vnd BIGINT) WITH SYSTEM VERSIONING;',
+          active: ['app', 'tbl', 'skip'],
+          edges: ['app-tbl', 'tbl-skip'],
+          subs: { skip: 'ERROR 1064' },
+        },
+      ],
+    },
+  ]}
+/>
+
+The byte figures for MySQL come from `information_schema.tables` (`data_length + index_length` divided by 700,000 rows after 7 runs), which InnoDB estimates; treat them as approximate.
+
+## MongoDB
+
+<Flow
+  title="MongoDB: price change with a history document"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Pricing job', sub: '5,000 single updates', x: 20, y: 20, w: 190 },
+    { id: 'coll', label: 'listings', sub: 'updateOne per listing', x: 290, y: 20, w: 200 },
+    { id: 'cs', label: 'Change stream', sub: 'needs a replica set', x: 570, y: 20, w: 210 },
+    { id: 'err', label: '✗ Not available', sub: 'standalone server', x: 630, y: 200, w: 150 },
+    { id: 'hist', label: '✓ price history', sub: '88 B per document', x: 400, y: 200, w: 180 },
+    { id: 'none', label: '✗ No history', sub: 'plain update', x: 20, y: 200, w: 180 },
+  ]}
+  edges={[
+    { id: 'app-coll', from: 'app', to: 'coll', label: 'update' },
+    { id: 'coll-cs', from: 'coll', to: 'cs', label: 'watch' },
+    { id: 'cs-err', from: 'cs', to: 'err' },
+    { id: 'app-hist', from: 'app', to: 'hist', quiet: true },
+    { id: 'app-none', from: 'app', to: 'none' },
+  ]}
+  cases={[
+    {
+      title: 'Database-side capture',
+      path: 'listings.watch() → change stream ✗ "$changeStream stage is only supported on replica sets"',
+      summary: 'MongoDB has no triggers; the database-side hook is a change stream, which needs a replica set or sharded cluster.',
+      steps: [
+        {
+          title: 'Open a change stream on the lab server',
+          note: 'Error Location40573: The $changeStream stage is only supported on replica sets. On a replica set, a change stream consumer can write history after the fact (asynchronously, outside the original write); Replication Session 7 shows it.',
+          code: 'db.listings.watch().tryNext()',
+          active: ['app', 'coll', 'cs', 'err'],
+          edges: ['app-coll', 'coll-cs', 'cs-err'],
+          subs: { err: 'Location40573' },
+        },
+      ],
+    },
+    {
+      title: 'Plain update',
+      path: 'updateOne × 5,000 ✓ → no history ✗ → 1,305 ms median',
+      summary: 'Baseline.',
+      steps: [
+        {
+          title: '5,000 updates',
+          note: 'Median 1,305 ms, best 940 ms (7 interleaved runs).',
+          code: "db.listings.updateOne({ _id: id }, { $inc: { price_vnd: 1 } })",
+          active: ['app', 'coll', 'none'],
+          edges: ['app-coll', 'app-none'],
+          subs: { none: '1,305 ms' },
+        },
+      ],
+    },
+    {
+      title: 'History written by the application',
+      path: 'findOneAndUpdate (returns before image) ✓ → insertOne into listing_price_history ✓ → 2,621 ms',
+      summary: 'Two round trips per change, and not atomic together on a standalone server.',
+      steps: [
+        {
+          title: 'Before image, then history',
+          note: 'Median 2,621 ms, best 2,487 ms: twice the plain update. If the process dies between the two calls, the price changed and no history exists; on a replica set, a multi-document transaction would close that gap at extra cost.',
+          code: "const before = db.listings.findOneAndUpdate({ _id: id }, { $inc: { price_vnd: 1 } },\n  { projection: { price_vnd: 1 }, returnDocument: 'before' });\ndb.listing_price_history.insertOne({ listing_id: id, old_price: before.price_vnd,\n  new_price: before.price_vnd + 1, changed_at: new Date() });",
+          active: ['app', 'coll', 'hist'],
+          edges: ['app-coll', 'app-hist'],
+          subs: { hist: '2,621 ms, 88 B each' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Baseline (100,000-row UPDATE; Mongo: 5,000 updates) | 290 ms | 408 ms | 1,305 ms |
+| Typed history | 630 ms (row) / 571 ms (statement) | 1,405 ms | 2,621 ms (application) |
+| Generic JSON audit | 1,031 ms | 2,294 ms | — |
+| Bytes per history row (typed / JSON) | 107 / 434 | about 80 / 343 | 88 / — |
+| Same transaction as the change | yes | yes | no (two writes) |
+| System-versioned tables | no (syntax error) | no (error 1064) | no |
+
+## Choosing what to record
+
+| Design | Good for | Watch out |
+|---|---|---|
+| Typed history table per audited table | Price and stock history that reports query by column | One trigger and table per audited table |
+| Generic JSON audit log | Compliance ("who changed what"), many tables, rarely queried | 4 times the bytes; schema changes make old JSON differ from new |
+| Statement trigger with transition tables (PostgreSQL) | Bulk jobs that change many rows per statement | No gain for single-row OLTP updates |
+| Change data capture to another store | Very high write rates, analytics | Asynchronous: history lags and is not in the same transaction |
+
+Record **who** in the history row. `current_user` is the database role, which for a web application is the same pool user for every request. Pass the application user into the transaction (PostgreSQL: `SET LOCAL app.user_id = '…'` and read it with `current_setting('app.user_id', true)` in the trigger) or write it as a column on the audited table.
+
+<Pitfall>
+An audit trigger is not tamper-proof. In the lab, `session_replication_role = replica` and `TRUNCATE` changed data without writing history, and anyone who can write to the audit table can rewrite it. If the audit is evidence (payments, refunds, price changes during a promotion), make the audit table append-only for the application role (Concept 4), add a `BEFORE TRUNCATE` trigger or revoke TRUNCATE, and ship the audit stream to a store the application cannot modify.
+</Pitfall>
+
+## Real-world scenario: "the price was 99,000 when I ordered"
+
+A buyer on TikTok Shop disputes an order: the listing showed 99,000 VND during a live stream, the order was charged 149,000 VND. The listing table holds only the current price. With a typed price-history table the answer is one query: the history row whose `changed_at` brackets the order time, and `changed_by` shows that the pricing job, not a seller, changed the price two minutes before the order.
+
+| Need | Design |
+|---|---|
+| Answer price disputes | Typed `listing_price_history`, indexed on `(listing_id, changed_at)` |
+| Know who changed it | Application user passed into the transaction, recorded by the trigger |
+| Reconstruct the price at any moment | Temporal validity (Concept 3) instead of a list of changes |
+| Survive a malicious admin | Audit rows shipped to a separate append-only store |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Replication Session 7, Concept 4](/blogs/databases/replication/session-7-logical-replication-cdc/concept-4-mongodb-change-streams) | MongoDB change streams on a replica set |
+| [Replication Session 7, Concept 5](/blogs/databases/replication/session-7-logical-replication-cdc/concept-5-delivery-and-outbox) | Delivering change events reliably (outbox) |
+| Concept 3 | Turning a list of changes into periods that answer "what was true at time T" |
+
+## Key takeaways
+
+1. A trigger writes history in the same transaction as the change; the write pays for it (2.2 times in PostgreSQL, 3.4 times in MySQL for a narrow history row).
+2. Generic JSON audit costs about 4 times the bytes of a typed history row and more time; use it for compliance, not for reporting.
+3. PostgreSQL statement triggers with transition tables turn 100,000 INSERTs into one; MySQL has row triggers only.
+4. MongoDB has no triggers; change streams need a replica set and are asynchronous, and application-written history is two writes.
+5. Neither MySQL nor PostgreSQL has system-versioned tables; MariaDB does.
+6. Triggers can be bypassed (`TRUNCATE`, `session_replication_role`): protect the audit if it is evidence.
+
+## Check questions
+
+1. Why was the generic jsonb audit slower and 4 times larger than the typed price history?
+2. When does a statement-level trigger with transition tables beat a row-level trigger, and when does it make no difference?
+3. What does `current_user` record in a web application, and how do you record the real user?
+4. Why is history written by the application (MongoDB, two calls) weaker than a trigger, and what closes the gap?
+5. List two ways the lab changed data without writing history, and a protection for each.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-7-history-and-audit/concept-2-audit-tables/answers">Worked answers to Q1–Q5</DeepDive>

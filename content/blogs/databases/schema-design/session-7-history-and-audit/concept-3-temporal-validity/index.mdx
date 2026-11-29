@@ -1,0 +1,331 @@
+---
+title: "Concept 3: Temporal validity"
+description: "Store each price with the period it was valid for, and let the database refuse overlapping periods. PostgreSQL's exclusion constraint with btree_gist rejected an overlapping flash-sale price and made a concurrent writer wait 3.18 s and then fail, at 5 times the load cost of a plain B-tree (1,953 vs 373 ms for 200,000 rows). A lookup written with an integer literal could not use the listing_id column of the GiST index: 1,905 buffers instead of 4. MySQL accepted overlaps until a trigger checked them; MongoDB kept periods correct with a guarded $push on one document."
+type: "concept"
+tags: ["schema-design", "temporal", "exclusion-constraint", "btree-gist", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/rangetypes.html"
+  - "https://www.postgresql.org/docs/17/ddl-constraints.html#DDL-CONSTRAINTS-EXCLUSION"
+  - "https://www.postgresql.org/docs/17/btree-gist.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-locks-set.html"
+  - "https://www.mongodb.com/docs/manual/reference/operator/query/elemMatch/"
+---
+
+<Tldr>
+A history table lists changes; a **temporal** table stores facts with the period they were true: price 831,000 VND for listing 31 from 14 Feb 00:00 to 15 Feb 00:00. The question "what was the price when the order was placed" becomes a lookup, and the rule that **periods of one listing never overlap** can be enforced. In PostgreSQL an **exclusion constraint** `EXCLUDE USING gist (listing_id WITH =, valid WITH &&)` (with the `btree_gist` extension) rejected an overlapping flash-sale price, and a **second writer** inserting an overlapping period at the same time **waited 3.18 s** for the first to commit and then failed. It costs on writes: loading 200,000 periods took **1,953 ms against 373 ms** with a plain B-tree (best of 3), and the GiST index was twice the size (16 MB vs 7.9 MB). One trap: `listing_id = 77` (an integer literal against a `bigint` column) could not use the GiST index's first column: **1,905 buffers and 5.2 ms**, against **4 buffers and 0.018 ms** with `77::bigint`. MySQL has no exclusion constraints and accepted the overlap; a `BEFORE INSERT` trigger rejected it and, because its read inside an INSERT took shared locks, also stopped the concurrent writer. MongoDB stores the periods in one document per listing and pushes a new one only if no element overlaps: two processes racing on 1,000 listings each won 500 and **never both**.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Validity period | `[valid_from, valid_to)`: half-open, includes the start, excludes the end, so consecutive periods touch without overlapping |
+| `tstzrange` | PostgreSQL range of `timestamptz`; `&&` overlaps, `@>` contains |
+| Exclusion constraint | No two rows may satisfy all listed operators at once (`=` on listing and `&&` on period) |
+| `btree_gist` | Extension that lets a GiST index handle scalar columns such as `bigint` with `=` |
+| Open-ended period | Upper bound NULL (PostgreSQL) or `9999-12-31` (MySQL): "valid until further notice" |
+| **✓ Accepted** / **✗ Rejected** | The new period goes in / the constraint, trigger or guard refuses it |
+
+The lab table holds 2,000 listings with 100 consecutive daily prices each (1 Jan to 11 Apr 2026), 200,000 rows. The change in every engine is a flash-sale price for listing 31 from 1 Mar 20:00 to 2 Mar 02:00, which overlaps two daily periods.
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: periods guarded by an exclusion constraint"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Pricing service', sub: 'new period', x: 20, y: 20, w: 190 },
+    { id: 'tbl', label: 'listing_prices', sub: '200,000 periods', x: 290, y: 20, w: 200 },
+    { id: 'gist', label: 'GiST exclusion index', sub: '(listing_id =, valid &&)', x: 570, y: 20, w: 210 },
+    { id: 'wait', label: 'Waits for writer A', sub: 'uncommitted overlap', x: 240, y: 200, w: 180 },
+    { id: 'ok', label: '✓ Accepted', sub: 'no overlap', x: 460, y: 200, w: 150 },
+    { id: 'rej', label: '✗ Rejected', sub: 'conflicting key', x: 630, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'app-tbl', from: 'app', to: 'tbl', label: 'INSERT' },
+    { id: 'tbl-gist', from: 'tbl', to: 'gist', label: 'check' },
+    { id: 'gist-ok', from: 'gist', to: 'ok' },
+    { id: 'gist-rej', from: 'gist', to: 'rej' },
+    { id: 'gist-wait', from: 'gist', to: 'wait' },
+  ]}
+  cases={[
+    {
+      title: 'An overlapping period',
+      path: 'INSERT flash-sale period → GiST index finds 1 Mar–2 Mar period ✗ rejected',
+      summary: 'The rule is in the schema, not in every writer.',
+      steps: [
+        {
+          title: 'The table',
+          note: 'Half-open ranges; NULL upper bound means open-ended. Loading the 200,000 rows took 1,953 ms (best of 3) against 373 ms for the same rows with only a unique B-tree on (listing_id, lower(valid)). Index: 16 MB GiST vs 7,872 kB B-tree.',
+          code: "CREATE EXTENSION btree_gist;\nCREATE TABLE listing_prices (\n  listing_id bigint    NOT NULL,\n  price_vnd  bigint    NOT NULL,\n  valid      tstzrange NOT NULL,\n  EXCLUDE USING gist (listing_id WITH =, valid WITH &&)\n);",
+          active: ['tbl', 'gist'],
+          edges: ['tbl-gist'],
+          subs: { gist: '16 MB' },
+        },
+        {
+          title: 'The flash sale',
+          note: 'ERROR: conflicting key value violates exclusion constraint "listing_prices_listing_id_valid_excl". DETAIL: Key (listing_id, valid)=(31, ["2026-03-01 20:00:00+00","2026-03-02 02:00:00+00")) conflicts with existing key (listing_id, valid)=(31, ["2026-03-01 00:00:00+00","2026-03-02 00:00:00+00")).',
+          code: "INSERT INTO listing_prices\nVALUES (31, 99000, tstzrange('2026-03-01 20:00+00', '2026-03-02 02:00+00'));",
+          active: ['app', 'tbl', 'gist', 'rej'],
+          edges: ['app-tbl', 'tbl-gist', 'gist-rej'],
+          subs: { rej: 'overlaps 1 Mar period' },
+        },
+        {
+          title: 'The correct change',
+          note: 'Shorten the current period and open a new one, in one transaction. Listing 31 now ends with ["2026-04-10 00:00","2026-04-10 12:00") at 536,000 and ["2026-04-10 12:00",) at 149,000, open-ended.',
+          code: "BEGIN;\nUPDATE listing_prices SET valid = tstzrange(lower(valid), '2026-04-10 12:00+00')\nWHERE listing_id = 31 AND valid @> timestamptz '2026-04-10 12:00+00';\nINSERT INTO listing_prices VALUES (31, 149000, tstzrange('2026-04-10 12:00+00', NULL));\nCOMMIT;",
+          active: ['app', 'tbl', 'gist', 'ok'],
+          edges: ['app-tbl', 'tbl-gist', 'gist-ok'],
+          subs: { ok: 'open-ended 149,000' },
+        },
+      ],
+    },
+    {
+      title: 'Two writers at once',
+      path: 'A inserts 1–2 May (not committed) → B inserts 1 May 12:00–3 May → B waits → A commits → B ✗ rejected after 3.18 s',
+      summary: 'The constraint also holds under concurrency, which an application check cannot do on its own.',
+      steps: [
+        {
+          title: 'B waits for A',
+          note: 'Writer A holds an uncommitted row for listing 32. B\'s check finds it in the index and must wait to see whether A commits.',
+          code: "-- A\nBEGIN; INSERT INTO listing_prices VALUES (32, 120000, tstzrange('2026-05-01', '2026-05-02')); SELECT pg_sleep(4); COMMIT;\n-- B, 1 s later\nINSERT INTO listing_prices VALUES (32, 125000, tstzrange('2026-05-01 12:00', '2026-05-03'));",
+          active: ['app', 'tbl', 'gist', 'wait'],
+          edges: ['app-tbl', 'tbl-gist', 'gist-wait'],
+          subs: { wait: 'A not committed' },
+        },
+        {
+          title: 'A commits, B fails',
+          note: 'B returned after 3,180 ms with conflicting key value violates exclusion constraint. If A had rolled back, B would have been accepted.',
+          active: ['gist', 'rej'],
+          edges: ['gist-rej'],
+          subs: { rej: 'after 3.18 s' },
+        },
+      ],
+    },
+    {
+      title: 'The price at a moment',
+      path: 'listing_id = 77::bigint AND valid @> t → GiST on both columns ✓ 4 buffers; listing_id = 77 (integer) → GiST on valid only ✗ 1,905 buffers',
+      summary: 'btree_gist has no integer-to-bigint operators, so the literal type decides the plan.',
+      steps: [
+        {
+          title: 'Typed literal',
+          note: 'Index Cond: ((listing_id = 77::bigint) AND (valid @> ...)): 4 buffers, 0.018 ms (best of 3). Result for listing 31 on 14 Feb 09:30: 831,000.',
+          code: "SELECT price_vnd FROM listing_prices\nWHERE listing_id = 77::bigint AND valid @> timestamptz '2026-02-14 09:30+00';",
+          active: ['app', 'gist', 'ok'],
+          edges: ['gist-ok'],
+          subs: { ok: '4 buffers, 0.018 ms' },
+        },
+        {
+          title: 'Integer literal',
+          note: 'Index Cond: (valid @> ...) only, Filter: (listing_id = 77), Rows Removed by Filter: 1999. The index returned every listing\'s period for that day: 1,905 buffers, 5.2 ms (best of 3; 254 ms on the first, cold run). A B-tree on (listing_id, lower(valid)) answered the same question in 4 buffers either way.',
+          code: "SELECT price_vnd FROM listing_prices\nWHERE listing_id = 77 AND valid @> timestamptz '2026-02-14 09:30+00';",
+          active: ['app', 'tbl', 'gist', 'wait'],
+          edges: ['tbl-gist', 'gist-wait'],
+          subs: { wait: '1,905 buffers, 5.2 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+Pricing 10,000 order lines at their order time took 36 ms as a hash join on the constrained table and 21 ms through a B-tree `LATERAL … ORDER BY lower(valid) DESC LIMIT 1` on the plain copy; both returned the same total (5,514,421,000 VND). The exclusion constraint is for correctness; reads work with either index.
+
+## MySQL InnoDB
+
+<Flow
+  title="MySQL: periods without exclusion constraints"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Pricing service', sub: 'new period', x: 20, y: 20, w: 190 },
+    { id: 'tbl', label: 'listing_prices', sub: 'PK (listing_id, valid_from)', x: 290, y: 20, w: 200 },
+    { id: 'trg', label: 'BEFORE INSERT trigger', sub: 'overlap check', x: 570, y: 20, w: 210 },
+    { id: 'wait', label: 'Waits for writer A', sub: 'S lock on A\'s row', x: 240, y: 200, w: 180 },
+    { id: 'ok', label: '✓ Accepted', sub: 'row inserted', x: 460, y: 200, w: 150 },
+    { id: 'rej', label: '✗ Rejected', sub: 'SQLSTATE 45000', x: 630, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'app-tbl', from: 'app', to: 'tbl', label: 'INSERT' },
+    { id: 'tbl-trg', from: 'tbl', to: 'trg', label: 'fires' },
+    { id: 'trg-ok', from: 'trg', to: 'ok' },
+    { id: 'trg-rej', from: 'trg', to: 'rej' },
+    { id: 'trg-wait', from: 'trg', to: 'wait' },
+    { id: 'tbl-ok', from: 'tbl', to: 'ok', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'No guard',
+      path: 'INSERT flash-sale period → primary key (different valid_from) ✓ accepted → two prices at 21:00',
+      summary: 'A primary key on (listing_id, valid_from) only stops identical start times.',
+      steps: [
+        {
+          title: 'The overlap goes in',
+          note: 'The price "at 1 Mar 21:00" now returns two rows: 996,000 and 99,000. Which one an order gets depends on the query.',
+          code: "INSERT INTO listing_prices VALUES (31, 99000, '2026-03-01 20:00:00', '2026-03-02 02:00:00');\nSELECT price_vnd FROM listing_prices\nWHERE listing_id = 31 AND valid_from <= '2026-03-01 21:00:00' AND valid_to > '2026-03-01 21:00:00';",
+          active: ['app', 'tbl', 'ok'],
+          edges: ['app-tbl', 'tbl-ok'],
+          subs: { ok: '2 prices at 21:00' },
+        },
+      ],
+    },
+    {
+      title: 'Trigger guard',
+      path: 'INSERT → trigger finds an overlapping row ✗ SIGNAL 45000 "overlapping price period"',
+      summary: 'The overlap test is the same two comparisons as &&.',
+      steps: [
+        {
+          title: 'The trigger',
+          note: 'ERROR 1644 (45000): overlapping price period. An UPDATE that stretches a period needs the same check in a BEFORE UPDATE trigger (excluding the row itself).',
+          code: "CREATE TRIGGER lp_no_overlap BEFORE INSERT ON listing_prices FOR EACH ROW\nBEGIN\n  IF EXISTS (SELECT 1 FROM listing_prices\n             WHERE listing_id = NEW.listing_id\n               AND valid_from < NEW.valid_to AND valid_to > NEW.valid_from) THEN\n    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'overlapping price period';\n  END IF;\nEND",
+          active: ['app', 'tbl', 'trg', 'rej'],
+          edges: ['app-tbl', 'tbl-trg', 'trg-rej'],
+          subs: { rej: 'ERROR 1644' },
+        },
+        {
+          title: 'A free period: accepted',
+          note: 'Listing 32 for 1 May to 2 May overlaps nothing (its daily periods end on 11 Apr): the trigger finds no row and the INSERT succeeds.',
+          code: "INSERT INTO listing_prices VALUES (32, 120000, '2026-05-01 00:00:00', '2026-05-02 00:00:00');",
+          active: ['app', 'tbl', 'trg', 'ok'],
+          edges: ['app-tbl', 'tbl-trg', 'trg-ok'],
+          subs: { ok: '1 row' },
+        },
+      ],
+    },
+    {
+      title: 'Two writers at once',
+      path: 'A inserts 1–2 May (not committed, trigger S-locked 101 rows) → B\'s trigger read waits → A commits → B ✗ rejected',
+      summary: 'Inside an INSERT, the trigger\'s SELECT is a locking read, so it waits instead of reading a stale snapshot.',
+      steps: [
+        {
+          title: 'A\'s locks',
+          note: 'performance_schema.data_locks for A: an X lock on its new row and 101 S locks plus 1 S,GAP lock on listing 32\'s existing periods, taken by the trigger\'s SELECT.',
+          active: ['app', 'tbl', 'trg'],
+          edges: ['app-tbl', 'tbl-trg'],
+          subs: { trg: '101 S + 1 gap lock' },
+        },
+        {
+          title: 'B waits, then fails',
+          note: 'B\'s trigger scanned listing 32\'s periods, reached A\'s uncommitted row and waited. After A committed it saw the row and signalled: ERROR 1644 after about 2.6 s, in REPEATABLE READ and in READ COMMITTED. Only A\'s row was stored.',
+          active: ['trg', 'wait', 'rej'],
+          edges: ['trg-wait', 'trg-rej'],
+          subs: { rej: 'after about 2.6 s' },
+        },
+      ],
+    },
+  ]}
+/>
+
+The trigger is correct because its range scan always covers the competing row: two periods overlap only if each starts before the other ends, so B's scan of `valid_from < NEW.valid_to` reaches A's row. The price is the locks: each insert share-locks every earlier period of that listing, and inserts for the same listing serialise.
+
+## MongoDB
+
+<Flow
+  title="MongoDB: periods in one document per listing"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Pricing service', sub: 'new period', x: 20, y: 20, w: 190 },
+    { id: 'doc', label: 'listing_prices doc', sub: '_id 31, 100 periods', x: 290, y: 20, w: 200 },
+    { id: 'guard', label: 'Filter guard', sub: 'no element overlaps', x: 570, y: 20, w: 210 },
+    { id: 'ok', label: '✓ Pushed', sub: 'modifiedCount 1', x: 460, y: 200, w: 150 },
+    { id: 'rej', label: '✗ No match', sub: 'matchedCount 0', x: 630, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'app-doc', from: 'app', to: 'doc', label: 'update' },
+    { id: 'doc-guard', from: 'doc', to: 'guard', label: 'match' },
+    { id: 'guard-ok', from: 'guard', to: 'ok' },
+    { id: 'guard-rej', from: 'guard', to: 'rej' },
+  ]}
+  cases={[
+    {
+      title: 'Guarded $push',
+      path: 'updateOne({ _id, prices: { $not: { $elemMatch: overlap } } }, { $push }) → overlap ✗ matchedCount 0; free slot ✓ 1',
+      summary: 'The check and the write are one atomic single-document update.',
+      steps: [
+        {
+          title: 'The flash sale',
+          note: 'The filter matches the document only if no element satisfies from < new.to AND to > new.from. The flash sale overlaps: matchedCount 0, modifiedCount 0. The application reads 0 as "rejected".',
+          code: "db.listing_prices.updateOne(\n  { _id: 31, prices: { $not: { $elemMatch: { from: { $lt: to }, to: { $gt: from } } } } },\n  { $push: { prices: { price_vnd: 99000, from, to } } })",
+          active: ['app', 'doc', 'guard', 'rej'],
+          edges: ['app-doc', 'doc-guard', 'guard-rej'],
+          subs: { rej: 'matched 0' },
+        },
+        {
+          title: 'A free slot',
+          note: '1 May to 1 Jun overlaps nothing: matchedCount 1, modifiedCount 1. The price at 14 Feb 09:30 comes back with an $elemMatch projection: 831,000, the same as PostgreSQL.',
+          active: ['app', 'doc', 'guard', 'ok'],
+          edges: ['app-doc', 'doc-guard', 'guard-ok'],
+          subs: { ok: 'matched 1' },
+        },
+      ],
+    },
+    {
+      title: 'Two writers at once',
+      path: 'A pushes 10–11 Jun, B pushes 10 Jun 12:00–12 Jun, both on 1,000 listings in parallel → A won 500, B won 500, both 0',
+      summary: 'A single-document update is atomic, so the guard cannot be raced.',
+      steps: [
+        {
+          title: 'Race on 1,000 documents',
+          note: 'Two mongosh processes ran the guarded update on listings 1001–2000 at the same time. A modified 500 documents, B the other 500; no document received both periods.',
+          active: ['app', 'doc', 'guard', 'ok', 'rej'],
+          edges: ['app-doc', 'doc-guard', 'guard-ok', 'guard-rej'],
+          subs: { ok: '500 + 500', rej: 'both: 0 documents' },
+        },
+      ],
+    },
+  ]}
+/>
+
+The embedded design grows the document with every price change: 100 periods made a 5,017-byte document. A listing that changes price several times a day needs the bucket pattern (one document per listing per month, [Session 2, Concept 4](/blogs/databases/schema-design/session-2-embed-or-reference/concept-4-unbounded-arrays)) or a separate collection, and a separate collection loses the single-document atomicity.
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Overlap rejected by | exclusion constraint | trigger (INSERT and UPDATE) | filter guard in the update |
+| Flash-sale overlap | ✗ conflicting key | accepted without trigger; ✗ 45000 with it | ✗ matchedCount 0 |
+| Concurrent overlapping writer | waited 3.18 s, rejected | waited about 2.6 s, rejected | 500 / 500, never both |
+| Write cost | 1,953 vs 373 ms per 200,000 rows | S locks on every earlier period | document grows per period |
+| Point lookup | 4 buffers with a `bigint` literal | PK range scan | one document |
+
+<Pitfall>
+Check literal and parameter types against a `btree_gist` index. `bigint = integer` has a cross-type operator in a B-tree, so a B-tree is used either way; the `btree_gist` operator class has no such operators, so `listing_id = 77` silently drops to a scan of every listing's periods for that moment (1,905 buffers instead of 4). Drivers that send parameters as `int4` hit the same trap. Cast to the column type, or declare the column `int` if the values fit.
+</Pitfall>
+
+## Real-world scenario: two prices for one order
+
+During 11.11 the pricing service writes a flash-sale price for 3,000 Shopee listings while a seller's spreadsheet import adds next week's prices for some of the same listings. Both check "no overlapping period" in the application, both see none, both insert. For about two hundred listings, two prices are valid at 20:00. The checkout query takes the first row it finds; the invoice job takes the latest `valid_from`. Buyers are charged one price and invoiced another.
+
+| Fix | Effect |
+|---|---|
+| PostgreSQL exclusion constraint | The second writer waits and fails; the import retries with corrected periods |
+| MySQL trigger on INSERT and UPDATE | Same result through locking reads; inserts for one listing serialise |
+| MongoDB periods in the listing document with a guarded update | Atomic per listing, no transaction needed |
+| Half-open periods everywhere | 20:00 belongs to exactly one period |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Indexing Session 7, Concept 4](/blogs/databases/indexing/session-7-specialist-indexes/concept-4-gist-trigram) | How GiST indexes are built and searched |
+| [Transactions Session 2, Concept 5](/blogs/databases/transactions/session-2-anomalies/concept-5-write-skew) | Why "check, then insert" in the application fails under concurrency |
+| [Session 4, Concept 4](/blogs/databases/schema-design/session-4-products-and-skus/concept-4-prices-and-history) | Prices per marketplace with history in the product model |
+| Concept 5 | Slowly changing dimensions use the same periods for reporting |
+
+## Key takeaways
+
+1. Store facts with half-open validity periods; "value at time T" becomes `valid @> T`.
+2. PostgreSQL enforces "no overlap per key" with `EXCLUDE USING gist (key WITH =, valid WITH &&)` and `btree_gist`, including under concurrency.
+3. The constraint costs writes: 5 times the load time and twice the index size of a plain B-tree in the lab.
+4. With `btree_gist`, a literal of the wrong integer type disables the first index column: cast to the column type.
+5. MySQL needs triggers (on INSERT and UPDATE); their locking reads make them safe but serialise inserts per listing.
+6. MongoDB can keep periods in one document and guard the `$push` with `$not` + `$elemMatch`; the update is atomic.
+
+## Check questions
+
+1. Why are periods stored half-open, and what goes wrong at 20:00 with closed periods?
+2. Why did writer B wait 3.18 s instead of failing immediately, and what would have happened if A had rolled back?
+3. Why did `listing_id = 77` read 1,905 buffers while `listing_id = 77::bigint` read 4?
+4. The MySQL trigger turned out to be safe under concurrency. Which property of the trigger's SELECT made it safe, and what does that cost?
+5. When would you move MongoDB price periods out of the listing document, and what do you lose?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-7-history-and-audit/concept-3-temporal-validity/answers">Worked answers to Q1–Q5</DeepDive>

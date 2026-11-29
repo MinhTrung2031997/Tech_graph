@@ -1,0 +1,347 @@
+---
+title: "Concept 4: Event tables and append-only ledgers"
+description: "Record every stock movement as an immutable row and derive the balance from it. Over 1,000,000 movements, one SKU's stock was a 0.022 ms index-only SUM in PostgreSQL, 0.18 ms in MySQL and 1 ms in MongoDB; the full stock report took 56, 599 and 180 ms. A balance table maintained by a row trigger made inserts 8 times slower in PostgreSQL (2,041 vs 267 ms per 100,000) and made a second sale of the same SKU wait 2,028 ms for the first; a statement trigger cost nothing extra. Triggers rejected UPDATE and DELETE on the ledger, but MySQL's TRUNCATE went straight through."
+type: "concept"
+tags: ["schema-design", "ledger", "event-table", "append-only", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/sql-createtrigger.html"
+  - "https://www.postgresql.org/docs/17/indexes-index-only-scans.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/truncate-table.html"
+  - "https://www.mongodb.com/docs/manual/reference/built-in-roles/"
+---
+
+<Tldr>
+An **append-only ledger** never updates or deletes: every receipt, sale, return and correction is a new row, and the current state (stock on hand) is the **sum** of the rows. History is free and exact, corrections are visible (a wrong receipt of 50 is reversed with −50 and re-recorded as +40, on hand 874 → 864), and inserts never fight over a shared row. The cost is reading: over **1,000,000 movements** (2,000 SKUs × 2 warehouses), one SKU's stock took **0.022 ms** as an index-only SUM in PostgreSQL, **0.18 ms** in MySQL and **1 ms** in MongoDB (covering indexes), and the full 4,000-row stock report took **56 / 599 / 180 ms**. Keeping a **balance table** next to the ledger makes reads instant but brings the shared row back: with a row trigger, inserting 100,000 movements took **2,041 ms instead of 267 ms** in PostgreSQL (median of 5) and **1,361 ms instead of 443 ms** in MySQL, and a second sale of the same SKU **waited 2,028 ms** for the first transaction to commit. A PostgreSQL statement trigger kept the balance at no measurable extra cost (328 ms). Immutability needs enforcement: `BEFORE UPDATE OR DELETE` triggers rejected both in PostgreSQL and MySQL and a `BEFORE TRUNCATE` trigger stopped `TRUNCATE` in PostgreSQL, but MySQL's `TRUNCATE` bypassed the `DELETE` trigger and emptied the table.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Event (movement) | An immutable fact: "SKU 42 in HCMC, −2, sale, order 981, at 10:31" |
+| Ledger | The append-only table of events; the source of truth |
+| Balance (projection) | State derived from the events, such as stock on hand per SKU and warehouse |
+| Reversal | A new event that cancels an earlier one (same quantity, opposite sign), instead of editing it |
+| Snapshot | A stored balance as of a time, so a read sums only the events after it |
+| **✓ Written** / **✗ Rejected** | The event or balance update is stored / the append-only guard refuses the change |
+
+The lab ledger, `stock_movements(id, sku_id, warehouse_id, qty, reason, ref, created_at)`, has 1,000,000 rows: 250 per SKU and warehouse, a mix of receipts (+50), sales (−1 to −3) and returns (+1). Every balance lands between 874 and 876. Index: `(sku_id, warehouse_id) INCLUDE (qty)` in PostgreSQL, `(sku_id, warehouse_id, qty)` in MySQL and MongoDB, so the SUM reads the index only.
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: stock ledger with and without a balance table"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Order service', sub: 'sale of SKU 42', x: 20, y: 20, w: 190 },
+    { id: 'led', label: 'stock_movements', sub: '1,000,000 rows', x: 290, y: 20, w: 200 },
+    { id: 'lvl', label: 'stock_levels', sub: '1 row per SKU and WH', x: 570, y: 20, w: 210 },
+    { id: 'wait', label: 'Waits on row lock', sub: 'same SKU, open txn', x: 240, y: 200, w: 180 },
+    { id: 'ok', label: '✓ Written / read', sub: 'event or balance', x: 460, y: 200, w: 150 },
+    { id: 'rej', label: '✗ Rejected', sub: 'append-only', x: 630, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'app-led', from: 'app', to: 'led', label: 'INSERT' },
+    { id: 'led-lvl', from: 'led', to: 'lvl', label: 'trigger' },
+    { id: 'led-ok', from: 'led', to: 'ok' },
+    { id: 'led-rej', from: 'led', to: 'rej' },
+    { id: 'lvl-wait', from: 'lvl', to: 'wait' },
+    { id: 'lvl-ok', from: 'lvl', to: 'ok', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Ledger only: read by summing',
+      path: 'INSERT movement ✓ → stock = SUM(qty) over 250 index entries ✓ 0.022 ms; whole report ✓ 56 ms',
+      summary: 'Writes touch only new rows; reads add up the history.',
+      steps: [
+        {
+          title: 'Record a sale',
+          note: 'One INSERT. No existing row is modified, so two sales of the same SKU never wait for each other: the second insert took 2.7 ms while the first was still uncommitted.',
+          code: "INSERT INTO stock_movements (sku_id, warehouse_id, qty, reason, ref, created_at)\nVALUES (42, 1, -2, 'sale', 'ORD-981', now());",
+          active: ['app', 'led', 'ok'],
+          edges: ['app-led', 'led-ok'],
+          subs: { ok: 'no shared row' },
+        },
+        {
+          title: 'Stock of one SKU',
+          note: 'Index Only Scan, 250 entries, Heap Fetches: 0, 5 buffers, 0.022 ms (best of 3). An insert-only table stays all-visible after VACUUM, which is what makes index-only scans work.',
+          code: 'SELECT sum(qty) FROM stock_movements WHERE sku_id = 42 AND warehouse_id = 1;   -- 876',
+          active: ['app', 'led', 'ok'],
+          edges: ['led-ok'],
+          subs: { ok: '876, 0.022 ms' },
+        },
+        {
+          title: 'The full stock report',
+          note: 'GROUP BY over 1,000,000 rows, parallel seq scan of 9,346 pages: 56 ms (best of 3) for 4,000 balances. It grows with the ledger, which is why long-lived ledgers add snapshots.',
+          code: 'SELECT sku_id, warehouse_id, sum(qty) FROM stock_movements GROUP BY 1, 2;',
+          active: ['led', 'ok'],
+          edges: ['led-ok'],
+          subs: { ok: '4,000 rows, 56 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Balance table kept by a trigger',
+      path: 'INSERT movement → trigger upserts stock_levels ✓ → 100,000 inserts: row trigger 2,041 ms, statement trigger 328 ms, none 267 ms',
+      summary: 'Reads become one row; every write now also updates a shared row.',
+      steps: [
+        {
+          title: 'Row-level trigger',
+          note: 'Each movement upserts its balance row: INSERT … ON CONFLICT DO UPDATE SET on_hand = on_hand + EXCLUDED.on_hand. 100,000 movements: median 2,041 ms (best 1,793) against 267 ms (best 222) without a trigger, 7.6 times slower.',
+          code: "INSERT INTO stock_levels VALUES (NEW.sku_id, NEW.warehouse_id, NEW.qty)\nON CONFLICT (sku_id, warehouse_id)\nDO UPDATE SET on_hand = stock_levels.on_hand + EXCLUDED.on_hand;",
+          active: ['app', 'led', 'lvl', 'ok'],
+          edges: ['app-led', 'led-lvl', 'lvl-ok'],
+          subs: { lvl: '100,000 upserts' },
+        },
+        {
+          title: 'Statement-level trigger',
+          note: 'One upsert of SUM(qty) GROUP BY sku_id, warehouse_id from the NEW TABLE transition table: median 328 ms (best 208), within noise of no trigger. It helps bulk inserts; a single sale still upserts one row.',
+          code: "INSERT INTO stock_levels\nSELECT sku_id, warehouse_id, sum(qty) FROM new_rows GROUP BY 1, 2\nON CONFLICT (sku_id, warehouse_id) DO UPDATE SET on_hand = stock_levels.on_hand + EXCLUDED.on_hand;",
+          active: ['app', 'led', 'lvl', 'ok'],
+          edges: ['app-led', 'led-lvl', 'lvl-ok'],
+          subs: { lvl: '4,000 upserts' },
+        },
+      ],
+    },
+    {
+      title: 'Hot SKU: two concurrent sales',
+      path: 'Sale A (open transaction) locks stock_levels row of SKU 7 → sale B for SKU 7 → waits 2,028 ms',
+      summary: 'The balance row is a single point of contention for a popular SKU.',
+      steps: [
+        {
+          title: 'B waits for A',
+          note: 'A inserted a sale of SKU 7 and kept its transaction open for 3 s. B\'s insert of another SKU 7 sale took 2,028 ms with the balance trigger and 2.7 ms on the plain ledger. During a flash sale, every order for the hit SKU queues on that one row.',
+          code: "-- A: BEGIN; INSERT INTO sm_row (...) VALUES (7, 1, -1, 'sale', 'ORD-A', now()); SELECT pg_sleep(3); COMMIT;\n-- B: INSERT INTO sm_row (...) VALUES (7, 1, -2, 'sale', 'ORD-B', now());   -- 2,028 ms",
+          active: ['app', 'led', 'lvl', 'wait'],
+          edges: ['app-led', 'led-lvl', 'lvl-wait'],
+          subs: { wait: '2,028 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Edit history: rejected',
+      path: 'UPDATE / DELETE / TRUNCATE stock_movements → BEFORE trigger ✗ "append-only" → correction as reversal ✓',
+      summary: 'The only way to change the balance is a new event.',
+      steps: [
+        {
+          title: 'The guard',
+          note: 'UPDATE and DELETE fail with ERROR: stock_movements is append-only: UPDATE rejected (HINT: Insert a reversal movement instead); TRUNCATE fails through the statement-level BEFORE TRUNCATE trigger.',
+          code: "CREATE TRIGGER t_append_only BEFORE UPDATE OR DELETE ON stock_movements\n  FOR EACH ROW EXECUTE FUNCTION trg_append_only();\nCREATE TRIGGER t_append_only_trunc BEFORE TRUNCATE ON stock_movements\n  FOR EACH STATEMENT EXECUTE FUNCTION trg_append_only();",
+          active: ['app', 'led', 'rej'],
+          edges: ['app-led', 'led-rej'],
+          subs: { rej: 'all three rejected' },
+        },
+        {
+          title: 'Correct by reversal',
+          note: 'Movement 1 recorded 50 units received; 40 arrived. Two new rows: −50 "reverses #1" and +40 "receipt". On hand went from 874 to 864, and the ledger shows what happened and when.',
+          code: "INSERT INTO stock_movements (sku_id, warehouse_id, qty, reason, ref, created_at)\nSELECT sku_id, warehouse_id, -qty, 'reversal', 'reverses #' || id, now() FROM stock_movements WHERE id = 1;\nINSERT INTO stock_movements (sku_id, warehouse_id, qty, reason, ref, created_at)\nSELECT sku_id, warehouse_id, 40, 'receipt', ref, now() FROM stock_movements WHERE id = 1;",
+          active: ['app', 'led', 'ok'],
+          edges: ['app-led', 'led-ok'],
+          subs: { ok: '874 → 864' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MySQL InnoDB
+
+<Flow
+  title="MySQL: stock ledger with and without a balance table"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Order service', sub: 'sale of SKU 42', x: 20, y: 20, w: 190 },
+    { id: 'led', label: 'stock_movements', sub: '1,000,000 rows', x: 290, y: 20, w: 200 },
+    { id: 'lvl', label: 'stock_levels', sub: 'row trigger only', x: 570, y: 20, w: 210 },
+    { id: 'gone', label: '✗ Table emptied', sub: 'TRUNCATE bypass', x: 240, y: 200, w: 180 },
+    { id: 'ok', label: '✓ Written / read', sub: 'event or balance', x: 460, y: 200, w: 150 },
+    { id: 'rej', label: '✗ Rejected', sub: 'SQLSTATE 45000', x: 630, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'app-led', from: 'app', to: 'led', label: 'INSERT' },
+    { id: 'led-lvl', from: 'led', to: 'lvl', label: 'trigger' },
+    { id: 'led-ok', from: 'led', to: 'ok' },
+    { id: 'led-rej', from: 'led', to: 'rej' },
+    { id: 'led-gone', from: 'led', to: 'gone' },
+    { id: 'lvl-ok', from: 'lvl', to: 'ok', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Ledger only: read by summing',
+      path: 'SUM over the covering index (sku_id, warehouse_id, qty) ✓ 0.18 ms; whole report ✓ 599 ms',
+      summary: 'Same design, slower full aggregation.',
+      steps: [
+        {
+          title: 'One SKU and the full report',
+          note: 'Covering index lookup, 250 rows: 0.18 ms (best of 3; 13.9 ms on the first, cold run). The full GROUP BY over 1,000,000 rows: 599 ms (best of 3), about 10 times PostgreSQL\'s parallel scan.',
+          code: 'SELECT SUM(qty) FROM stock_movements WHERE sku_id = 42 AND warehouse_id = 1;   -- 876',
+          active: ['app', 'led', 'ok'],
+          edges: ['app-led', 'led-ok'],
+          subs: { ok: '0.18 ms / 599 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Balance table kept by a trigger',
+      path: 'INSERT movement → row trigger upserts stock_levels ✓ → 100,000 inserts 1,361 ms vs 443 ms',
+      summary: 'MySQL has no statement triggers, so the per-row cost cannot be batched.',
+      steps: [
+        {
+          title: 'Row trigger',
+          note: 'Median 1,361 ms (best 953) against 443 ms (best 400) without the trigger, 3.1 times slower.',
+          code: "CREATE TRIGGER sm_row_level AFTER INSERT ON sm_row FOR EACH ROW\n  INSERT INTO stock_levels VALUES (NEW.sku_id, NEW.warehouse_id, NEW.qty) AS n\n  ON DUPLICATE KEY UPDATE on_hand = stock_levels.on_hand + n.on_hand;",
+          active: ['app', 'led', 'lvl', 'ok'],
+          edges: ['app-led', 'led-lvl', 'lvl-ok'],
+          subs: { lvl: '100,000 upserts' },
+        },
+      ],
+    },
+    {
+      title: 'Edit history',
+      path: 'UPDATE / DELETE → BEFORE trigger ✗ SIGNAL 45000; TRUNCATE → no trigger fires → table emptied',
+      summary: 'TRUNCATE is DDL in MySQL and fires no triggers.',
+      steps: [
+        {
+          title: 'UPDATE and DELETE rejected',
+          note: 'ERROR 1644 (45000): stock_movements is append-only: UPDATE rejected (and DELETE rejected).',
+          code: "CREATE TRIGGER sm_no_update BEFORE UPDATE ON stock_movements FOR EACH ROW\n  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'stock_movements is append-only: UPDATE rejected';",
+          active: ['app', 'led', 'rej'],
+          edges: ['app-led', 'led-rej'],
+          subs: { rej: 'ERROR 1644' },
+        },
+        {
+          title: 'TRUNCATE goes through',
+          note: 'On a 10-row copy with the same DELETE trigger: DELETE was rejected, TRUNCATE succeeded and left 0 rows. Only privileges stop it: TRUNCATE needs the DROP privilege (from the documentation).',
+          code: 'DELETE FROM sm_trunc_test;   -- ERROR 1644\nTRUNCATE sm_trunc_test;      -- OK, 0 rows left',
+          active: ['app', 'led', 'gone'],
+          edges: ['app-led', 'led-gone'],
+          subs: { gone: '0 rows left' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB
+
+<Flow
+  title="MongoDB: stock ledger collection"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Order service', sub: 'sale of SKU 42', x: 20, y: 20, w: 190 },
+    { id: 'led', label: 'stock_movements', sub: '1,000,000 documents', x: 290, y: 20, w: 200 },
+    { id: 'idx', label: 'Index', sub: '{ sku_id, warehouse_id, qty }', x: 570, y: 20, w: 210 },
+    { id: 'open', label: '✗ Not enforced', sub: 'no triggers', x: 240, y: 200, w: 180 },
+    { id: 'ok', label: '✓ Balance', sub: 'covered $group', x: 460, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'app-led', from: 'app', to: 'led', label: 'insert' },
+    { id: 'led-idx', from: 'led', to: 'idx', label: 'keys' },
+    { id: 'idx-ok', from: 'idx', to: 'ok' },
+    { id: 'led-open', from: 'led', to: 'open' },
+  ]}
+  cases={[
+    {
+      title: 'Read by summing',
+      path: '$match sku + warehouse → IXSCAN + PROJECTION_COVERED (250 keys, 0 documents) ✓ 1 ms; full $group ✓ 180 ms',
+      summary: 'A covered aggregation never fetches the documents.',
+      steps: [
+        {
+          title: 'One SKU',
+          note: 'totalKeysExamined 250, totalDocsExamined 0, 1 ms (best of 3). Result 876, the same as PostgreSQL and MySQL.',
+          code: "db.stock_movements.aggregate([\n  { $match: { sku_id: 42, warehouse_id: 1 } },\n  { $group: { _id: null, on_hand: { $sum: '$qty' } } }])",
+          active: ['app', 'led', 'idx', 'ok'],
+          edges: ['app-led', 'led-idx', 'idx-ok'],
+          subs: { ok: '876, 1 ms' },
+        },
+        {
+          title: 'Full report',
+          note: '$group by sku_id and warehouse_id over 1,000,000 documents: 180 ms (best of 3) for 4,000 balances.',
+          active: ['led', 'idx', 'ok'],
+          edges: ['led-idx', 'idx-ok'],
+          subs: { ok: '4,000 rows, 180 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Immutability',
+      path: 'updateOne / deleteOne on the ledger → no trigger to stop it ✗ → only roles can',
+      summary: 'Append-only is enforced by privileges, not by the schema.',
+      steps: [
+        {
+          title: 'No guard in the database',
+          note: 'MongoDB has no triggers, and a $jsonSchema validator checks the shape of a document, not whether a change is allowed. A custom role with only find and insert on stock_movements makes the collection append-only for the application (from the documentation; the lab server runs without authentication, so roles are not enforced there).',
+          code: "db.createRole({ role: 'ledgerWriter',\n  privileges: [{ resource: { db: 'sd', collection: 'stock_movements' }, actions: ['find', 'insert'] }],\n  roles: [] })",
+          active: ['app', 'led', 'open'],
+          edges: ['app-led', 'led-open'],
+          subs: { open: 'roles only' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Stock of one SKU (250 events) | 0.022 ms, index-only | 0.18 ms, covering index | 1 ms, covered |
+| Full report (1,000,000 events) | 56 ms | 599 ms | 180 ms |
+| 100,000 inserts, no balance table | 267 ms | 443 ms | — |
+| … with row-trigger balance | 2,041 ms | 1,361 ms | — |
+| … with statement-trigger balance | 328 ms | not available | — |
+| UPDATE / DELETE blocked | ✓ trigger | ✓ trigger | roles only |
+| TRUNCATE blocked | ✓ BEFORE TRUNCATE trigger | ✗ bypasses triggers | — |
+
+## When to keep a balance table
+
+| Option | Read | Write | Use when |
+|---|---|---|---|
+| Ledger only | SUM per read (fast per SKU, slow per report) | Insert only, no contention | Moderate history per key; reports run off-peak |
+| Ledger + trigger-maintained balance | One row | Upsert per event, hot-row waits | Stock checks on every page view, low concurrency per SKU |
+| Ledger + periodic snapshot | Snapshot + SUM of events after it | Insert only; a job writes snapshots | Long histories; balances needed fast but not to the millisecond |
+| Ledger + balance updated by a consumer | One row, slightly stale | Insert only | High write rates; reads tolerate seconds of lag |
+
+Order status works the same way: an `order_events` table (created, paid, packed, shipped, delivered, returned) is the history, and the current status is the latest event per order, or a `status` column updated in the same transaction as the event.
+
+<Pitfall>
+A balance row kept in the same transaction as the event is a lock that every sale of that SKU must take. In the lab, the second sale waited 2,028 ms because the first transaction stayed open for 3 s. In production the open time is your whole checkout transaction (payment call included, if it is inside), multiplied by every buyer of the flash-sale SKU. Keep the transaction short, update the balance last, or derive the balance asynchronously and check stock with a conditional update at reservation time.
+</Pitfall>
+
+## Real-world scenario: the stock count nobody can explain
+
+A seller's warehouse team edits `stock_levels.on_hand` directly after each cycle count. Three weeks later Lazada shows 40 units of a SKU that has 12 on the shelf. Nobody knows which edit, sale or return drifted, because the table only holds the current number.
+
+| Change | Effect |
+|---|---|
+| Every change is a `stock_movements` row with reason and reference | The 28-unit gap is traced to a return recorded twice |
+| Cycle-count corrections are `adjustment` events | Corrections are visible and reportable per warehouse |
+| UPDATE, DELETE and TRUNCATE blocked on the ledger | History cannot be rewritten to hide a mistake |
+| Monthly snapshot per SKU and warehouse | The report sums one month of events, not three years |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Transactions Session 7, Concept 1](/blogs/databases/transactions/session-7-application-patterns/concept-1-atomic-updates) | Conditional atomic updates for stock reservation |
+| [Transactions Session 5, Concept 1](/blogs/databases/transactions/session-5-locks-and-indexes/concept-1-row-and-table-locks) | Why the second sale waits on the balance row |
+| [Partitioning Session 4, Concept 1](/blogs/databases/partitioning-sharding/session-4-partition-lifecycle/concept-1-drop-vs-delete) | Archiving old ledger partitions without DELETE |
+
+## Key takeaways
+
+1. An append-only ledger stores events; current state is derived (SUM, latest event).
+2. With a covering index, one key's balance over 250 events is sub-millisecond in all three engines; full reports grow with the ledger.
+3. A balance table maintained per row costs write time (7.6 times in PostgreSQL, 3.1 times in MySQL) and creates a hot row; a PostgreSQL statement trigger removes the per-row cost for bulk inserts.
+4. Corrections are reversal events, never edits.
+5. Enforce append-only: triggers in PostgreSQL (including TRUNCATE), triggers plus privileges in MySQL (TRUNCATE bypasses triggers), roles in MongoDB.
+
+## Check questions
+
+1. Why did the second sale wait 2,028 ms with the balance trigger and 2.7 ms without it?
+2. Why was the PostgreSQL statement trigger almost free for 100,000 inserts, and would it help a single checkout?
+3. How do you correct a receipt recorded as 50 units when 40 arrived, and why not UPDATE it?
+4. Why did MySQL's TRUNCATE empty a table whose DELETE trigger rejects every delete, and how do you stop it?
+5. The full stock report takes 56 ms today. What happens after three years, and what would you add?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-7-history-and-audit/concept-4-append-only-ledgers/answers">Worked answers to Q1–Q5</DeepDive>
