@@ -1,0 +1,212 @@
+---
+title: "Concept 1: A delayed job is a score in a sorted set"
+description: "A delayed BullMQ job waits in the bull:<queue>:delayed sorted set with the score (timestamp + delay) × 4096, and a marker key tells idle workers when the next one is due. Measured on Redis 8.8.4: an idle worker started delayed jobs 51–56 ms late at the median and up to 101 ms late, because Redis wakes blocked clients 10 times a second (hz 10); with hz 100 the median fell to 6–10 ms. 2,000 jobs that came due while no worker ran were all processed 323 ms after a worker started."
+type: "concept"
+tags: ["bullmq", "redis", "delayed-jobs", "sorted-set", "scheduling"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/jobs/delayed"
+  - "https://redis.io/docs/latest/commands/bzpopmin/"
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/config-file/"
+---
+
+<Tldr>
+`queue.add(name, data, { delay: 5000 })` does not start a timer anywhere. The add script puts the job id into the sorted set `bull:<queue>:delayed` with the score **(timestamp + delay) × 4096** (the low 12 bits keep jobs due in the same millisecond in insertion order) and writes the earliest due time into the marker key `bull:<queue>:marker`. An idle worker blocks on that marker with `BZPOPMIN`, at most until the next due time and never longer than 10 s. When it wakes, its `moveToActive` script moves every due job (up to 1,000 per call) from `delayed` to `wait` and takes one. Measured: delayed jobs started **51–56 ms late at the median, 101 ms at worst**, because Redis checks blocked-client timeouts on its `hz 10` timer. With `hz 100` the median fell to **6–10 ms**. A job is never early, and nothing is lost when no worker runs: **2,000** jobs that came due during a 5 s outage were all processed **323 ms** after a worker started.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `bull:labels:delayed` | Sorted set of delayed job ids. Score = (timestamp + delay) × 4096 + a 12-bit counter |
+| `bull:labels:marker` | Sorted set used only to wake workers. Member `1` with score = the next due time in ms; member `0` with score 0 = a job is ready now |
+| `bull:labels:wait` | List of ready job ids (FIFO: added with `LPUSH`, taken with `RPOPLPUSH`) |
+| `BZPOPMIN` | Blocking pop on the marker. The worker's timeout is the time left until the next due job, capped at 10 s |
+| `moveToActive` | Lua script every fetch runs: promote due delayed jobs (max 1,000), then take one job from `wait` or `prioritized` |
+| `hz` | How many times a second Redis runs its timers, including timeouts of blocked clients. Default 10 |
+| **✓ / ✗** | The job is due (score ≤ now × 4096) / not due yet |
+
+The add script stores the job and its score in one step. Three jobs added a few milliseconds apart, two with `delay: 60000` and one with `delay: 5000`:
+
+```text
+ZRANGE bull:delays:delayed 0 -1 WITHSCORES
+3   7356060292587520     # 1795913157370 × 4096 + 0  -> due at timestamp + 5000
+1   7356060517859328     # delay 60000
+2   7356060517863424     # 1 ms later: score + 4096
+ZRANGE bull:delays:marker 0 -1 WITHSCORES
+1   1795913157370        # next due time in ms (job 3)
+```
+
+The job hash keeps `delay` and `timestamp`; the wait list stays empty (`LLEN` 0) until a worker promotes the job.
+
+## The path of one delayed job
+
+<Flow
+  title="BullMQ: a delayed job from add to active"
+  height={470}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'add(…, { delay })', x: 20, y: 20, w: 180 },
+    { id: 'delayed', label: 'labels:delayed', sub: 'zset, score = due × 4096', x: 300, y: 20, w: 210 },
+    { id: 'marker', label: 'labels:marker', sub: 'next due time', x: 600, y: 20, w: 180 },
+    { id: 'script', label: 'moveToActive', sub: 'Lua: promote due jobs', x: 300, y: 160, w: 210 },
+    { id: 'worker', label: 'Worker', sub: 'BZPOPMIN marker', x: 600, y: 160, w: 180 },
+    { id: 'due', label: '✓ Due', sub: 'ZREM, LPUSH wait', x: 180, y: 290, w: 180 },
+    { id: 'notdue', label: '✗ Not due yet', sub: 'return next due time', x: 430, y: 290, w: 190 },
+    { id: 'wait', label: 'labels:wait', sub: 'list of ready ids', x: 20, y: 410, w: 180 },
+    { id: 'active', label: 'labels:active', sub: 'list + job lock', x: 300, y: 410, w: 210 },
+  ]}
+  edges={[
+    { id: 'p-d', from: 'producer', to: 'delayed', label: 'ZADD' },
+    { id: 'd-m', from: 'delayed', to: 'marker', label: 'earliest' },
+    { id: 'w-m', from: 'worker', to: 'marker', label: 'block' },
+    { id: 'w-s', from: 'worker', to: 'script', label: 'EVALSHA' },
+    { id: 'd-s', from: 'delayed', to: 'script' },
+    { id: 's-due', from: 'script', to: 'due' },
+    { id: 's-nd', from: 'script', to: 'notdue' },
+    { id: 'nd-w', from: 'notdue', to: 'worker' },
+    { id: 'due-wait', from: 'due', to: 'wait' },
+    { id: 'wait-active', from: 'wait', to: 'active', label: 'RPOPLPUSH' },
+  ]}
+  cases={[
+    {
+      title: 'Idle worker: the job comes due',
+      path: 'add → delayed ✓ → marker = due time → worker blocks until then → moveToActive: ✓ due → wait → active',
+      summary: 'The worker sleeps on the marker until the due time, then promotes and takes the job.',
+      subs: { marker: 'empty', worker: 'idle, blocking' },
+      steps: [
+        {
+          title: 'Add with delay 5000',
+          note: 'The addDelayedJob script stores the job hash, ZADDs id 3 with score 1795913157370 × 4096 = 7356060292587520, emits a "delayed" event and writes the earliest due time into the marker: member "1", score 1795913157370. LLEN wait stays 0.',
+          code: "await queue.add('label', { order: 'SP-1003' }, { delay: 5000 });",
+          active: ['producer', 'delayed', 'marker'],
+          edges: ['p-d', 'd-m'],
+          subs: { delayed: 'job 3 due in 5 s', marker: '1 → due time' },
+        },
+        {
+          title: 'The worker blocks on the marker',
+          note: 'The worker\'s BZPOPMIN timeout is the time left until the due time read from the marker, capped at 10 s. No polling: the Redis connection is parked.',
+          active: ['worker', 'marker'],
+          edges: ['w-m'],
+          subs: { worker: 'BZPOPMIN ≤ 5 s' },
+        },
+        {
+          title: 'Timeout fires, moveToActive runs',
+          note: 'Redis notices the expired block on its next timer tick. With the default hz 10 that is up to 100 ms after the due time: measured lateness 51–56 ms at the median and 98–101 ms at worst (3 runs × 20 jobs). With CONFIG SET hz 100: median 6–10 ms, worst 11–19 ms.',
+          active: ['worker', 'script', 'delayed'],
+          edges: ['w-s', 'd-s'],
+          subs: { worker: 'woke ~50 ms late' },
+        },
+        {
+          title: '✓ Due: promoted and taken',
+          note: 'The script\'s ZRANGEBYSCORE delayed 0 (now + 1) × 4096 − 1 finds job 3, ZREMs it, LPUSHes it to wait and emits "waiting" (prev: delayed). In the same script, RPOPLPUSH moves it to active and sets its lock. The job is never started early.',
+          active: ['script', 'due', 'wait', 'active'],
+          edges: ['s-due', 'due-wait', 'wait-active'],
+          subs: { delayed: 'empty', wait: 'moved through', active: 'job 3, lock set' },
+        },
+      ],
+    },
+    {
+      title: 'Worker asks before the due time',
+      path: 'worker woken by other work → moveToActive: ✗ not due → returns next due time → BZPOPMIN until then',
+      summary: 'A fetch that finds nothing due returns the next due time instead of a job.',
+      subs: { delayed: 'job 1 due in 60 s', marker: '1 → due in 60 s' },
+      steps: [
+        {
+          title: 'A fetch with nothing due',
+          note: 'The worker finishes another job and calls moveToActive. ZRANGEBYSCORE finds nothing at or below now × 4096, wait and prioritized are empty.',
+          active: ['worker', 'script', 'delayed'],
+          edges: ['w-s', 'd-s'],
+        },
+        {
+          title: '✗ Not due: the script returns the next due time',
+          note: 'The script returns {0, 0, 0, nextTimestamp}, read from the first entry of the delayed set divided by 4096. The worker sets its block timeout to that time minus now, capped at 10 s, so a 60 s delay costs six 10 s waits.',
+          active: ['script', 'notdue', 'worker'],
+          edges: ['s-nd', 'nd-w'],
+          subs: { notdue: 'next due in 60 s', worker: 'BZPOPMIN 10 s' },
+        },
+        {
+          title: 'Back to blocking',
+          note: 'If a producer adds a job that is ready now, its script ZADDs member "0" with score 0 to the marker, which wakes the worker immediately instead of after the timeout.',
+          active: ['worker', 'marker'],
+          edges: ['w-m'],
+        },
+      ],
+    },
+    {
+      title: 'No worker while jobs come due',
+      path: '2,000 jobs due → no worker for 5 s → worker starts → moveToActive: ✓ promotes ≤ 1,000 per call → all done in 323 ms',
+      summary: 'Due jobs wait in the delayed set; the first fetch after the outage promotes them in batches.',
+      subs: { worker: '✗ not running' },
+      steps: [
+        {
+          title: '2,000 jobs with delay 1 s, no worker',
+          note: 'addBulk of 2,000 jobs with delay 1000. Six seconds later: ZCARD delayed 2000, LLEN wait 0. Nothing moves them: promotion only happens inside a worker\'s fetch.',
+          active: ['producer', 'delayed'],
+          edges: ['p-d'],
+          subs: { delayed: '2,000 overdue', wait: 'empty' },
+        },
+        {
+          title: 'A worker starts (concurrency 50)',
+          note: 'Its first moveToActive promotes the first 1,000 overdue jobs (LIMIT 0 1000 in promoteDelayedJobs), the next fetch the rest. First job started 28 ms after the worker was created; 300 ms later ZCARD delayed was 0.',
+          active: ['worker', 'script', 'due', 'wait'],
+          edges: ['w-s', 'd-s', 's-due', 'due-wait'],
+          subs: { worker: 'started', delayed: 'empty', wait: 'promoted' },
+        },
+        {
+          title: 'All processed',
+          note: 'All 2,000 jobs completed 323 ms after the worker started. The overdue jobs ran late by the length of the outage, but none was lost or skipped, and they ran in due-time order.',
+          active: ['wait', 'active'],
+          edges: ['wait-active'],
+          subs: { active: '2,000 done in 323 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+| Property | Consequence |
+|---|---|
+| Due time is a score, not a timer | Delays survive worker restarts and deploys; they are as durable as the Redis data (Session 6) |
+| Promotion runs inside a worker's fetch | No worker, no promotion: overdue jobs wait, then arrive as a burst |
+| Wake-up through a blocked `BZPOPMIN` | Expect up to `1000 / hz` ms of lateness (100 ms at the default `hz 10`); jobs are never early |
+| Block capped at 10 s | An idle worker re-polls at least every 10 s even with only far-future jobs |
+| 12-bit counter in the score | Jobs due in the same millisecond keep insertion order, up to 4,096 of them |
+| `changeDelay`, `promote()` | Move a job's score or force it to `wait` now, without re-adding it |
+
+<Pitfall>
+A delay is a lower bound, not an appointment. A worker that is busy (all concurrency slots taken) or down starts the job later, possibly much later, and a burst of overdue jobs lands at once when the workers come back. If "send the review request 3 days after delivery" must not all fire in the same second after an outage, add jitter to the delay or a rate limit (Concept 4).
+</Pitfall>
+
+## Real-world scenario: cancel window before printing labels
+
+A brand on TikTok Shop lets customers cancel within 30 minutes of ordering. The label job is added at order time with `delay: 30 * 60_000` and a custom job id `label:<orderId>`. A cancellation webhook calls `queue.remove('label:<orderId>')` while the job is still in `delayed`, so no label is printed. If the customer changes the address, `job.changeDelay(…)` restarts the window. After an 11.11 deploy that stopped workers for 4 minutes, the jobs that came due in those 4 minutes ran in the first second after the restart, in due-time order: the carrier API's rate limit, not BullMQ, decided how fast they went out.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [BullMQ Session 1 lab](/blogs/message-queues/bullmq/session-1-jobs-in-redis/lab) | The other keys of a queue and the job hash the delay lives in |
+| Concept 2 | Promoted jobs with a priority go to `prioritized`, not `wait` |
+| Concept 3 | A job scheduler is a chain of delayed jobs, one at a time |
+| [Kafka Session 7 lab](/blogs/message-queues/kafka/session-7-kafka-as-a-queue/lab) | Kafka has no per-message delay; this is one of the gaps |
+
+## Key takeaways
+
+1. A delayed job is an id in `bull:<queue>:delayed` with score (timestamp + delay) × 4096; nothing ticks until a worker fetches.
+2. Workers learn the next due time from the marker key and block with `BZPOPMIN`, never longer than 10 s.
+3. Measured lateness with an idle worker: 51–56 ms median, about 100 ms worst, set by Redis `hz 10`; `hz 100` cut it to 6–10 ms.
+4. Promotion happens in `moveToActive`, up to 1,000 jobs per call: overdue jobs survive an outage and arrive as a burst (2,000 in 323 ms).
+5. Jobs due in the same millisecond keep their order (12-bit counter).
+
+## Check questions
+
+1. Job 3 has the score 7356060292587520. When is it due, and what are the low 12 bits for?
+2. Why did delayed jobs start up to about 100 ms late, and what change brought the median down to 6–10 ms?
+3. A queue holds only one job, delayed by 60 s. How many times does an idle worker wake up before it starts the job, and why?
+4. No worker runs while 2,000 delayed jobs come due. Where are they during the outage, and what happens when a worker starts?
+5. Which keys does `moveToActive` touch when it promotes a job with no priority, in order?
+6. A product manager wants "exactly at 09:00:00" pushes. What can a delayed job promise, and what would you add?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-4-delays-priorities-schedules/concept-1-delayed-jobs/answers">Worked answers to Q1–Q6</DeepDive>

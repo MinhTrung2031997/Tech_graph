@@ -1,0 +1,76 @@
+---
+title: "Answers: A delayed job is a score in a sorted set"
+description: "Worked answers to the Session 4 Concept 1 check questions."
+companion: "answers"
+tags: ["bullmq", "redis", "delayed-jobs", "answers"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/jobs/delayed"
+  - "https://redis.io/docs/latest/commands/bzpopmin/"
+---
+
+<Tldr>
+The delay lives in data (a score), the wake-up comes from a blocked connection, and promotion happens only when a worker fetches. Every timing property of delayed jobs follows from those three facts.
+</Tldr>
+
+## Q1. Reading a score
+
+**Question:** job 3 has the score 7356060292587520. When is it due, and what are the low 12 bits for?
+
+Divide by 4096 (2^12): 7356060292587520 / 4096 = 1795913157370 exactly, so the low 12 bits are 0 and the job is due at epoch millisecond 1795913157370, which is its `timestamp` (1795913152370) plus the 5,000 ms delay. The low 12 bits are a per-millisecond counter: the add script looks up the highest score already used for that millisecond and adds 1, so up to 4,096 jobs due in the same millisecond keep the order they were added in. Jobs 1 and 2 (both `delay: 60000`) had scores 4,096 apart because they were added 1 ms apart.
+
+| Score | ÷ 4096 | Low 12 bits |
+|---|---|---|
+| 7356060292587520 | 1795913157370 (due ms) | 0 |
+| 7356060517859328 | 1795913212370 | 0 |
+| 7356060517863424 | 1795913212371 | 0 |
+
+> **Common mistake:** reading the score as a timestamp directly. It is the due time shifted left by 12 bits; divide by 4096 first.
+
+## Q2. Where 100 ms of lateness comes from
+
+**Question:** why did delayed jobs start up to about 100 ms late, and what change brought the median down to 6–10 ms?
+
+The idle worker blocks in `BZPOPMIN bull:<queue>:marker <timeout>` with a timeout equal to the time left until the due job. Redis does not use a precise timer per blocked client: it checks expired blocking timeouts in its event loop, which runs at least `hz` times per second when idle. With the default `hz 10` the check happens every 100 ms, so the wake-up lands 0–100 ms after the due time: measured 51–56 ms median and 98–101 ms worst in three runs of 20 jobs. `CONFIG SET hz 100` made the loop run every 10 ms: median 6–10 ms, worst 11–19 ms. The cost of a higher `hz` is more idle CPU in Redis; for most queues 100 ms is fine.
+
+> **Common mistake:** blaming the Node.js event loop or the network. Both added under 2 ms here; the 100 ms step came from Redis's timer.
+
+## Q3. A 60-second delay and the 10-second cap
+
+**Question:** a queue holds only one job, delayed by 60 s. How many times does an idle worker wake up before it starts the job, and why?
+
+The block timeout is capped at 10 s (`maximumBlockTimeout`: a `BZPOPMIN` blocked longer risks a stuck connection after a reconnect). So the worker blocks 10 s, wakes, runs `moveToActive`, gets ✗ not due with the next due time, and blocks again: about six times for 60 s (five full 10 s blocks plus a final shorter one that ends at the due time). Each wake-up is one cheap Lua call. Any new ready job wakes it earlier, because its add script writes member `0` (score 0) into the marker.
+
+> **Common mistake:** thinking an idle worker polls continuously, or that it sleeps for the whole delay. It does neither: it blocks in steps of at most 10 s.
+
+## Q4. Jobs that come due during an outage
+
+**Question:** no worker runs while 2,000 delayed jobs come due. Where are they during the outage, and what happens when a worker starts?
+
+They stay in `bull:<queue>:delayed` with their scores; nothing moves them, because promotion is part of a worker's fetch script. Measured six seconds after they were due: ZCARD delayed 2000, LLEN wait 0. When a worker started, its first `moveToActive` promoted up to 1,000 jobs (`ZRANGEBYSCORE … LIMIT 0 1000`), the next fetch the rest; the first job started 28 ms after the worker was created, the delayed set was empty after 300 ms and all 2,000 had completed after 323 ms, in due-time order.
+
+> **Common mistake:** expecting overdue jobs to be dropped or skipped. Delayed jobs are never skipped; only job scheduler iterations behave that way (Concept 3).
+
+## Q5. The keys touched by a promotion
+
+**Question:** which keys does `moveToActive` touch when it promotes a job with no priority, in order?
+
+1. `bull:<queue>:meta` (paused? rate limit settings?).
+2. `bull:<queue>:delayed`: `ZRANGEBYSCORE` for due jobs, then `ZREM`.
+3. The job hash `bull:<queue>:<id>`: `HGET priority` (0 here), later `HSET delay 0`.
+4. `bull:<queue>:wait`: `LPUSH`.
+5. `bull:<queue>:events`: `XADD event waiting prev delayed`.
+6. `bull:<queue>:marker`: `ZADD 0 "0"` (a job is ready).
+7. `bull:<queue>:limiter` (only if a rate limit is set), then `RPOPLPUSH wait active`, `SET <job>:lock` with the lock duration, `XADD event active`.
+
+All of it runs in one Lua script, so no other client sees a half-promoted job.
+
+> **Common mistake:** thinking promotion is a background process inside Redis. Redis has no scheduler for this; the worker's script does it.
+
+## Q6. "Exactly at 09:00:00"
+
+**Question:** a product manager wants "exactly at 09:00:00" pushes. What can a delayed job promise, and what would you add?
+
+A delayed job promises "not before 09:00:00" and, with an idle worker, "usually within about 100 ms after" (measured worst 101 ms at `hz 10`). It cannot promise an upper bound when workers are busy or down. For a campaign push to 200,000 customers, the real limit is throughput, not the timer: add the jobs with the same due time, size the worker concurrency and the push provider's rate limit (Concept 4) for the burst, and monitor the age of the oldest waiting job. If 10 ms precision matters, `hz 100` helps; if seconds matter, nothing extra is needed.
+
+> **Common mistake:** promising wall-clock precision from a queue. A queue guarantees order and eventual execution, not punctuality under load.

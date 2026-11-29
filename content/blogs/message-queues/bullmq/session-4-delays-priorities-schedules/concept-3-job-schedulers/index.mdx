@@ -1,0 +1,215 @@
+---
+title: "Concept 3: A job scheduler is one delayed job at a time"
+description: "upsertJobScheduler stores a scheduler in bull:<queue>:repeat and keeps exactly one pending iteration job, repeat:<id>:<due ms>. The next iteration is created when a worker picks up the current one. Measured on Redis 8.8.4: after 31 s with no worker, an every-5-s scheduler still had one job (missed runs are skipped, not queued); a 5-s job on an every-2-s schedule started every 5.0 s and never overlapped; calling upsert twice left one scheduler."
+type: "concept"
+tags: ["bullmq", "redis", "job-scheduler", "cron", "repeatable-jobs"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/job-schedulers"
+  - "https://docs.bullmq.io/guide/job-schedulers/repeat-strategies"
+---
+
+<Tldr>
+`queue.upsertJobScheduler('stock-sync', { every: 5000 }, template)` writes the scheduler into the sorted set `bull:<queue>:repeat` (member = scheduler id, score = next run in ms) and the hash `bull:<queue>:repeat:stock-sync` (`every`, `offset`, `data`, iteration count `ic`), and adds **one** job with the id `repeat:stock-sync:<due ms>`. There is never a backlog of future runs: the next iteration is created by the **worker** when it fetches the current one, as an ordinary delayed job aligned to the 5 s grid. Measured: after **31 s with no worker** the queue still held **one** job; when a worker came back, runs resumed on the grid (+0.1 s, +4.1 s, +9.1 s, +14.1 s). A **5 s job on a 2 s schedule** started at 0, 5.0, 10.0 and 15.0 s: no overlap, no pile-up. `upsert` is idempotent: running it at every deploy leaves one scheduler.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `bull:sched:repeat` | Sorted set: member = scheduler id, score = the next run time in ms |
+| `bull:sched:repeat:stock-sync` | Hash of the scheduler: `name`, `every` or `pattern`/`tz`, `offset`, `data` (template), `ic` (iteration count) |
+| Iteration job | A normal job with id `repeat:<schedulerId>:<due ms>`, its hash at `bull:sched:repeat:stock-sync:<due ms>` |
+| `every` | Fixed interval in ms, aligned to a grid (`offset` = time of creation modulo `every`) |
+| `pattern` | Cron expression; 6 fields means seconds first. `tz` sets the time zone |
+| Fetch-time scheduling | When a worker fetches an iteration, it calls `upsertJobScheduler` again, which adds the next iteration as a delayed job |
+| **✓ / ✗** | A worker fetched the iteration, so the next one is created / no worker fetches, so nothing new is created |
+
+After one `upsertJobScheduler('stock-sync', { every: 5000 }, …)` (run twice; `getJobSchedulersCount()` returned 1):
+
+```text
+ZRANGE bull:sched:repeat 0 -1 WITHSCORES   ->  stock-sync  1795913267395
+HGETALL bull:sched:repeat:stock-sync       ->  name sync-stock  every 5000  offset 2395
+                                               data {"shop":"tiktok-123"}  ic 1
+LRANGE bull:sched:wait 0 -1                ->  repeat:stock-sync:1795913267395   (first run: now)
+KEYS bull:sched:*   ->  events id marker meta repeat repeat:stock-sync
+                        repeat:stock-sync:1795913267395 wait
+```
+
+## The path of a scheduled run
+
+<Flow
+  title="BullMQ: a job scheduler keeps exactly one pending iteration"
+  height={400}
+  nodes={[
+    { id: 'app', label: 'App at deploy', sub: 'upsertJobScheduler', x: 20, y: 20, w: 180 },
+    { id: 'repeat', label: 'sched:repeat', sub: 'zset: id → next ms', x: 300, y: 20, w: 200 },
+    { id: 'hash', label: 'repeat:stock-sync', sub: 'every 5000, ic', x: 600, y: 20, w: 180 },
+    { id: 'wait', label: 'sched:wait', sub: 'ready iteration', x: 20, y: 160, w: 180 },
+    { id: 'delayed', label: 'sched:delayed', sub: 'next iteration', x: 300, y: 160, w: 200 },
+    { id: 'worker', label: 'Worker', sub: 'fetches iterations', x: 600, y: 160, w: 180 },
+    { id: 'active', label: 'sched:active', sub: 'running iteration', x: 20, y: 310, w: 180 },
+    { id: 'fetched', label: '✓ Fetched', sub: 'create next iteration', x: 380, y: 310, w: 190 },
+    { id: 'noworker', label: '✗ No worker', sub: 'nothing new created', x: 610, y: 310, w: 170 },
+  ]}
+  edges={[
+    { id: 'a-r', from: 'app', to: 'repeat', label: 'ZADD' },
+    { id: 'r-h', from: 'repeat', to: 'hash' },
+    { id: 'a-w', from: 'app', to: 'wait', label: '1st run' },
+    { id: 'd-w', from: 'delayed', to: 'wait', label: 'due' },
+    { id: 'w-a', from: 'wait', to: 'active' },
+    { id: 'wk-f', from: 'worker', to: 'fetched' },
+    { id: 'wk-n', from: 'worker', to: 'noworker' },
+    { id: 'f-d', from: 'fetched', to: 'delayed', label: 'ZADD' },
+  ]}
+  cases={[
+    {
+      title: 'Create the scheduler (twice)',
+      path: 'upsert → repeat zset ✓ + scheduler hash ✓ → first iteration straight to wait → second upsert: same id, no new job',
+      summary: 'One scheduler, one pending job, however often the deploy runs upsert.',
+      steps: [
+        {
+          title: 'upsertJobScheduler with every 5000',
+          note: 'addJobScheduler ZADDs member "stock-sync" with the next run time 1795913267395 and writes the hash: every 5000, offset 2395 (creation time modulo 5000), data, ic 1.',
+          code: "await queue.upsertJobScheduler('stock-sync', { every: 5000 },\n  { name: 'sync-stock', data: { shop: 'tiktok-123' } });",
+          active: ['app', 'repeat', 'hash'],
+          edges: ['a-r', 'r-h'],
+          subs: { repeat: 'stock-sync → …67395', hash: 'every 5000, ic 1' },
+        },
+        {
+          title: 'The first iteration is ready at once',
+          note: 'With "every", the first run is due now, so the job repeat:stock-sync:1795913267395 goes straight to the wait list; ZCARD delayed is 0.',
+          active: ['app', 'wait'],
+          edges: ['a-w'],
+          subs: { wait: 'repeat:stock-sync:…67395' },
+        },
+        {
+          title: 'Upsert again: still one',
+          note: 'The same call at the next deploy finds the same scheduler id and the same pending iteration id, so nothing is added. getJobSchedulersCount() = 1.',
+          active: ['app', 'repeat'],
+          edges: ['a-r'],
+        },
+      ],
+    },
+    {
+      title: 'Steady state: each fetch creates the next run',
+      path: 'worker fetches iteration ✓ → updateJobScheduler: next = next grid slot → ZADD delayed → due → wait → fetch …',
+      summary: 'The schedule advances one iteration per fetch.',
+      subs: { wait: 'repeat:…02395' },
+      steps: [
+        {
+          title: 'The worker fetches the iteration',
+          note: 'The job moves wait → active as usual. Its repeatJobKey says it belongs to scheduler stock-sync, so the worker calls upsertJobScheduler(…, { override: false }) before running it.',
+          active: ['worker', 'wait', 'active', 'fetched'],
+          edges: ['w-a', 'wk-f'],
+          subs: { active: 'repeat:…02395' },
+        },
+        {
+          title: '✓ The next iteration is a delayed job',
+          note: 'updateJobScheduler computes the next slot on the 5 s grid (offset 2395) and ZADDs repeat:stock-sync:1795913307395 into the delayed set; the repeat zset score moves to the same time.',
+          active: ['fetched', 'delayed', 'repeat'],
+          edges: ['f-d'],
+          subs: { delayed: 'repeat:…07395', repeat: 'stock-sync → …07395' },
+        },
+        {
+          title: 'Due, fetched, repeat',
+          note: 'Measured start times after the worker started: +118 ms, +4,083 ms, +9,102 ms, +14,066 ms: every 5 s on the grid, each about 60–100 ms after its due time (Concept 1).',
+          active: ['delayed', 'wait', 'worker'],
+          edges: ['d-w'],
+          subs: { worker: 'every 5.0 s' },
+        },
+      ],
+    },
+    {
+      title: 'No worker for 31 seconds',
+      path: 'iteration waits ✓ → no worker ✗ → no fetch, no next iteration → 31 s later still 1 job → worker returns: back on the grid',
+      summary: 'Missed runs are skipped, not queued.',
+      subs: { wait: 'repeat:…67395', worker: 'stopped' },
+      steps: [
+        {
+          title: '✗ Nobody fetches',
+          note: 'The only iteration sits in the wait list. Because the next iteration is created at fetch time, no further jobs appear. After 31 s (six missed runs): wait = [repeat:stock-sync:1795913267395], delayed = [].',
+          active: ['worker', 'noworker', 'wait'],
+          edges: ['wk-n'],
+          subs: { noworker: '6 runs skipped' },
+        },
+        {
+          title: 'The worker comes back',
+          note: 'It runs the old iteration at once (+118 ms) and schedules the next one on the next free grid slot (…302395, +4,083 ms), not six catch-up runs.',
+          active: ['worker', 'wait', 'active', 'fetched', 'delayed'],
+          edges: ['w-a', 'wk-f', 'f-d'],
+          subs: { active: '1 run, not 7' },
+        },
+      ],
+    },
+    {
+      title: 'Job slower than the interval',
+      path: 'every 2 s, job takes 5 s, concurrency 1 → next iteration waits ✓ in delayed → starts when the slot frees → every 5 s',
+      summary: 'Runs never overlap on one worker slot and never pile up.',
+      subs: { hash: 'every 2000' },
+      steps: [
+        {
+          title: 'A 5 s job on a 2 s schedule',
+          note: 'At fetch, the next iteration is added for 2 s later. It becomes due while the only slot is still busy, so it waits in the wait list; there is still only one pending iteration.',
+          active: ['worker', 'active', 'fetched', 'delayed'],
+          edges: ['wk-f', 'f-d'],
+          subs: { active: 'running 5 s' },
+        },
+        {
+          title: 'Starts every 5 s',
+          note: 'Measured starts: 17 ms, 5,020 ms, 10,026 ms, 15,030 ms. At the end: wait 0, delayed 1. With concurrency > 1 or several workers the next iteration could start while the previous one still runs: make the job safe to overlap or keep concurrency 1 for it.',
+          active: ['delayed', 'wait', 'active'],
+          edges: ['d-w', 'w-a'],
+          subs: { active: 'every 5.0 s' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+| Property | Consequence |
+|---|---|
+| One pending iteration | No backlog after an outage: missed runs are skipped. Good for "sync stock every minute", wrong for "one invoice per day, no gaps" |
+| Next run created at fetch | A schedule only advances while workers fetch; monitor that the iteration job is not stuck in wait |
+| Idempotent `upsert` | Call it at every start-up; changing `every` or `pattern` replaces the pending iteration |
+| Grid alignment (`offset`) | Runs stay on a fixed grid instead of drifting by the job duration |
+| `pattern` with 6 fields | Seconds are the first field; `'0 */10 * * * *'` with `tz: 'Asia/Ho_Chi_Minh'` gave the next run at 00:50:00 UTC when it was 00:48:34 |
+| Iterations are normal jobs | Retries, priorities, rate limits and events apply to them unchanged |
+
+<Pitfall>
+Do not use a scheduler for work that must happen once per period with no gaps, such as "settle yesterday's marketplace payouts". If the workers are down at 01:00, that run is skipped, not delayed. For such jobs, have the scheduled job check what has not been done yet (all unsettled days) instead of assuming "yesterday", so that a skipped run is caught up by the next one.
+</Pitfall>
+
+## Real-world scenario: stock sync to three marketplaces
+
+A brand syncs warehouse stock to Shopee, TikTok Shop and Lazada every 60 s, one scheduler per marketplace (`stock-sync:shopee`, …), created with `upsertJobScheduler` when the worker service starts. During a 10-minute Redis maintenance window, nine runs per marketplace were skipped; after it, each scheduler ran once and returned to its grid. Because the job reads the current stock and pushes all of it, a skipped run costs nothing. Before 11.11 the team checked one thing: the sync job took 20 s per marketplace, well under the 60 s interval, so runs would not queue up behind each other on a slot.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Each next iteration is a delayed job in the same sorted set |
+| Concept 4 | A rate limit on the queue also slows scheduled iterations |
+| [Kafka Session 7 lab](/blogs/message-queues/kafka/session-7-kafka-as-a-queue/lab) | Kafka has no built-in schedules: they live outside the broker |
+| [BullMQ Session 3 lab](/blogs/message-queues/bullmq/session-3-retries-and-failures/lab) | A failed iteration retries with backoff like any other job |
+
+## Key takeaways
+
+1. A job scheduler is a member of `bull:<queue>:repeat` plus a hash, and exactly one pending iteration job `repeat:<id>:<due ms>`.
+2. The next iteration is created when a worker fetches the current one: no worker, no new runs.
+3. Missed runs are skipped: 31 s without a worker left one job, not seven.
+4. A job longer than its interval does not overlap on one slot: a 5 s job on a 2 s schedule ran every 5 s.
+5. `upsertJobScheduler` is idempotent; call it at start-up.
+
+## Check questions
+
+1. After `upsertJobScheduler('stock-sync', { every: 5000 })`, which three Redis keys describe the scheduler and its pending run?
+2. Why did the queue hold one job, not seven, after 31 s without a worker?
+3. When the worker came back, the runs started at +118 ms and then +4,083 ms. Why not +5,118 ms?
+4. A 5 s job on a 2 s schedule started every 5 s. What would change with `concurrency: 3`?
+5. Which kinds of periodic work are fine with skipped runs, and which are not? Give one marketplace example of each.
+6. Why is it safe to call `upsertJobScheduler` at every deploy, and what happens if the new call has a different `every`?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-4-delays-priorities-schedules/concept-3-job-schedulers/answers">Worked answers to Q1–Q6</DeepDive>
