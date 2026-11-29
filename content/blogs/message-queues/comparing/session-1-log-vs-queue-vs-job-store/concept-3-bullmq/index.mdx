@@ -1,0 +1,197 @@
+---
+title: "Concept 3: BullMQ keeps a record per job, in Redis memory"
+description: "100,000 order jobs of 1 KB added Redis memory of 161,969,240 bytes: 1,620 bytes per job, each job a hash of about 1,691 bytes plus its id in the wait list. Two workers split them 49,898 / 50,102, each job processed once. By default every completed job stays in the completed set with its result: 195 MB for 100,000. With removeOnComplete the same run left 586 KB."
+type: "concept"
+tags: ["bullmq", "redis", "job-queue", "job-states", "memory"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/architecture"
+  - "https://docs.bullmq.io/guide/queues/auto-removal-of-jobs"
+  - "https://docs.bullmq.io/guide/workers/concurrency"
+  - "https://redis.io/docs/latest/commands/memory-usage/"
+---
+
+<Tldr>
+BullMQ is a library that stores **one Redis hash per job** plus a few lists and sorted sets that say which state each job is in. Adding 100,000 orders of 1,024 bytes grew Redis memory by **161,969,240 bytes** (**1,620 bytes per job**): the job hash (`MEMORY USAGE` **1,691 bytes**, of which the `data` field is 1,024) and the job id in `bull:orders:wait`. Two workers took jobs from the same queue and split them **49,898 / 50,102**: every job ran **once**, on one worker. After completion the job is **not deleted by default**: it moves to the `bull:orders:completed` sorted set with its result and timestamps, and memory reached **+195,097,768 bytes** (1,951 per job). With `removeOnComplete: true` the same run ended at **+586,032 bytes**, with only 4 keys left. Everything lives in RAM (with an AOF copy on disk), so the job store is sized in memory, not in disk.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Job | One unit of work: a Redis hash `bull:<queue>:<id>` with `data`, `opts`, timestamps, attempts, result or error |
+| `bull:orders:id` | A counter: `INCR` gives each new job its id |
+| `bull:orders:wait` | A Redis list of job ids ready to run |
+| `bull:orders:active` | A list of job ids a worker is running now, each with a lock key `bull:orders:<id>:lock` |
+| `bull:orders:completed` / `failed` | Sorted sets of finished job ids, scored by finish time |
+| `bull:orders:events` | A Redis stream of job events, trimmed to about 10,000 entries |
+| Worker | A process that moves a job from wait to active (atomically, in a Lua script), runs your function, then moves it to completed or failed |
+| `removeOnComplete` | Delete the job hash when it completes (`true`, a count to keep, or an age) |
+| **✓ / ✗** | Happens / does not happen |
+
+After processing all 100,000 with the defaults:
+
+```text
+$ redis-cli HKEYS bull:orders:1
+name priority processedOn opts timestamp atm delay returnvalue ats finishedOn data
+$ redis-cli MEMORY USAGE bull:orders:1
+2039
+$ redis-cli ZCARD bull:orders:completed
+100000
+$ redis-cli XLEN bull:orders:events
+10032
+```
+
+## The life of 100,000 jobs
+
+<Flow
+  title="BullMQ: where a job lives in Redis"
+  height={450}
+  nodes={[
+    { id: 'add', label: 'Queue.addBulk', sub: '1,000 jobs per call', x: 20, y: 20, w: 190 },
+    { id: 'idk', label: 'bull:orders:id', sub: 'counter: 0', x: 280, y: 20, w: 180 },
+    { id: 'wait', label: 'bull:orders:wait', sub: 'list: empty', x: 20, y: 140, w: 200 },
+    { id: 'hash', label: 'bull:orders:1', sub: 'job hash', x: 300, y: 140, w: 200 },
+    { id: 'ev', label: 'bull:orders:events', sub: 'stream', x: 580, y: 140, w: 200 },
+    { id: 'active', label: 'bull:orders:active', sub: 'list: empty', x: 20, y: 260, w: 200 },
+    { id: 'workers', label: 'Workers w1, w2', sub: 'concurrency 50 each', x: 300, y: 260, w: 200 },
+    { id: 'done', label: 'bull:orders:completed', sub: 'zset: empty', x: 20, y: 380, w: 200 },
+    { id: 'gone', label: 'Job hash removed', sub: 'removeOnComplete', x: 300, y: 380, w: 200 },
+  ]}
+  edges={[
+    { id: 'add-idk', from: 'add', to: 'idk', label: 'INCR' },
+    { id: 'add-wait', from: 'add', to: 'wait', label: 'LPUSH' },
+    { id: 'add-hash', from: 'add', to: 'hash', quiet: true },
+    { id: 'add-ev', from: 'add', to: 'ev', quiet: true },
+    { id: 'wait-active', from: 'wait', to: 'active', label: 'move' },
+    { id: 'active-workers', from: 'active', to: 'workers', label: 'lock' },
+    { id: 'workers-hash', from: 'workers', to: 'hash', label: 'read' },
+    { id: 'active-done', from: 'active', to: 'done', label: 'finish' },
+    { id: 'workers-gone', from: 'workers', to: 'gone', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Add 100,000 jobs',
+      path: 'INCR id ✓ → HSET job hash ✓ (1,691 B) → LPUSH id onto wait ✓ → XADD "waiting" event ✓ → +1,620 B per job',
+      summary: 'Each job becomes a hash plus an id in the wait list, all in memory.',
+      steps: [
+        {
+          title: 'An id per job',
+          note: 'For every job, one Lua script call increments bull:orders:id. After 100,000 adds the counter is 100000; job ids are 1 to 100000.',
+          active: ['add', 'idk'],
+          edges: ['add-idk'],
+          subs: { idk: 'counter: 100000' },
+        },
+        {
+          title: 'The job hash',
+          note: 'bull:orders:1 holds name "order.paid", data (the 1,024-byte order JSON), opts, timestamp, delay, priority. MEMORY USAGE: 1,691 bytes.',
+          active: ['add', 'hash'],
+          edges: ['add-hash'],
+          subs: { hash: '✓ 1,691 B, data 1,024 B' },
+        },
+        {
+          title: 'Into the wait list, plus an event',
+          note: 'The id is pushed onto bull:orders:wait and a "waiting" event is added to the events stream. 100,000 adds grew used_memory by 161,969,240 bytes: 1,620 per job.',
+          active: ['add', 'wait', 'ev'],
+          edges: ['add-wait', 'add-ev'],
+          subs: { wait: '✓ 100,000 ids', ev: '✓ trimmed ~10,000' },
+        },
+      ],
+    },
+    {
+      title: 'Two workers, default options',
+      path: 'move wait → active + lock ✓ → one worker runs it ✓ (other worker ✗ never sees it) → completed zset ✓ → job hash kept ✓',
+      summary: 'Each job runs once, then stays in Redis with its result.',
+      subs: { idk: 'counter: 100000', wait: '100,000 ids', hash: '1,691 B, data 1,024 B' },
+      steps: [
+        {
+          title: 'Take a job atomically',
+          note: 'A worker runs a Lua script that moves one id from wait to active and sets bull:orders:<id>:lock with its token. Because the move is one atomic script, two workers can never take the same job.',
+          active: ['wait', 'active', 'workers'],
+          edges: ['wait-active', 'active-workers'],
+          subs: { active: 'up to 100 ids', workers: 'w1 + w2 running' },
+        },
+        {
+          title: 'Run the function',
+          note: 'The worker reads the job hash and calls your processor with job.data. w1 ran 49,898 jobs, w2 50,102: the work is split, not duplicated.',
+          active: ['workers', 'hash'],
+          edges: ['workers-hash'],
+          subs: { workers: '✓ 49,898 + 50,102' },
+        },
+        {
+          title: 'Completed, and kept',
+          note: 'On success the id moves to the completed sorted set and the hash gains processedOn, finishedOn, returnvalue, atm: 2,039 bytes. With all 100,000 completed, used_memory was 195,097,768 bytes above the start.',
+          active: ['active', 'done', 'hash'],
+          edges: ['active-done'],
+          subs: { done: '✓ 100,000 ids', hash: '✓ kept, 2,039 B', active: 'empty' },
+        },
+      ],
+    },
+    {
+      title: 'removeOnComplete: true',
+      path: 'same processing ✓ → on completion job hash deleted ✓ → completed zset ✗ not filled → +586,032 B left',
+      summary: 'Finished jobs disappear, like acked RabbitMQ messages.',
+      subs: { idk: 'counter: 100000', wait: '100,000 ids', hash: '1,715 B, data 1,024 B' },
+      steps: [
+        {
+          title: 'Same take and run',
+          note: 'Same 100,000 jobs, same two workers (50,231 / 49,769). Adding them grew memory by 164,040,552 bytes, as before.',
+          active: ['wait', 'active', 'workers'],
+          edges: ['wait-active', 'active-workers'],
+        },
+        {
+          title: 'Delete on completion',
+          note: 'The completion script deletes the job hash instead of adding the id to the completed set. Afterwards: DBSIZE 4 (id, meta, events, stalled-check) and used_memory only 586,032 bytes above the start.',
+          active: ['workers', 'gone', 'done'],
+          edges: ['workers-gone'],
+          subs: { gone: '✓ 100,000 deleted', done: '✗ empty' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+| Question | BullMQ's answer | Measured |
+|---|---|---|
+| Memory per waiting job | Job hash + list entry | 1,620 B for a 1,024 B payload |
+| Memory per completed job (default) | Hash with result and timestamps, id in a zset | 1,951 B; 195 MB for 100,000 |
+| A second, independent reader | Not possible: workers compete for jobs | 49,898 / 50,102 split |
+| Replay | No: you add new jobs, or retry failed ones | — |
+| Per-job state | Yes: waiting, active, completed, failed, delayed, with attempts and error | `HKEYS` above |
+| Where it lives | Redis RAM, persisted by AOF/RDB | AOF base 42.7 MB + incr 20.1 MB at that point |
+
+Keep the defaults in mind: a queue that processes 2 million marketplace orders a day without `removeOnComplete` or `removeOnFail` grows by about 3.9 GB of Redis memory per day at these sizes (2,000,000 × 1,951 B), until Redis hits `maxmemory`. With `noeviction` (which BullMQ requires) Redis then **refuses new writes**, and adding jobs fails. Production queues set both options, usually to an age or a count (`{ age: 86400 }`, `{ count: 1000 }`). The [BullMQ course, Session 1](/blogs/message-queues/bullmq/session-1-jobs-in-redis/lab) goes through every key.
+
+## Real-world scenario: generating shipping labels after 11.11
+
+Every paid Shopee order needs a shipping label PDF from the logistics partner. Each label is a job: it must run once, it can fail (the partner API returns 429 or 503), and support wants to see **which** order failed and why. BullMQ fits: the failed set lists the job, its `failedReason` and `attemptsMade`, and a retry button re-runs exactly that job. What it does not do: hand the same orders to the analytics team. Analytics reads orders from Kafka or the database, not from the label queue.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Kafka keeps no per-message state but lets any number of groups read |
+| Concept 2 | RabbitMQ deletes on ack, like `removeOnComplete` |
+| Concept 4 | The three side by side with the same 100,000 orders |
+| [Session 2](/blogs/message-queues/comparing/session-2-delivery-under-consumer-crash/lab) | What happens to an active job when its worker is killed |
+
+## Key takeaways
+
+1. A BullMQ job is a Redis hash; its state is which list or sorted set holds its id.
+2. 100,000 waiting 1 KB jobs used 162 MB of RAM: about 1.6 KB per job.
+3. Workers compete: each job runs once, on one worker.
+4. Completed jobs are kept by default (195 MB for 100,000); set `removeOnComplete` and `removeOnFail`.
+5. BullMQ knows the state of every job, but it is not a log: there is no reading the same jobs again.
+
+## Check questions
+
+1. The job's `data` field was 1,024 bytes but the hash used 1,691 bytes. What else is in it?
+2. Why can two workers never run the same job at the same time, even though both read the same Redis list?
+3. Memory grew from +162 MB to +195 MB while the jobs were processed, although nothing was added. Why?
+4. A queue receives 2 million jobs a day and keeps completed jobs by default. What happens with `maxmemory 4gb` and `noeviction`, and when?
+5. Analytics wants every order that went through the label queue. Why can it not attach a second worker, and what should it do instead?
+6. Name one thing BullMQ can tell you about a single job that Kafka cannot.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-1-log-vs-queue-vs-job-store/concept-3-bullmq/answers">Worked answers to Q1–Q6</DeepDive>

@@ -1,0 +1,293 @@
+---
+title: "Concept 4: Log, queue and job store, measured"
+description: "The same 100,000 orders of 1 KB: Kafka 104.1 MB on disk (1,041 B each), untouched after two groups read them all; RabbitMQ 124.0 MB on disk (1,240 B each), 33 bytes after one consumer acked them, with a full extra copy per independent reader; BullMQ 162 MB of Redis RAM (1,620 B each), split between competing workers and kept as 195 MB of completed jobs unless removed. Only Kafka (and RabbitMQ streams) can replay; only BullMQ knows each job's state."
+type: "concept"
+tags: ["kafka", "rabbitmq", "bullmq", "comparison", "log", "queue", "job-queue"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#design_filesystem"
+  - "https://www.rabbitmq.com/docs/classic-queues"
+  - "https://www.rabbitmq.com/docs/streams"
+  - "https://docs.bullmq.io/guide/architecture"
+---
+
+<Tldr>
+Three systems, three answers to "what happens to a message after it is read?". **Kafka** is a **log**: it appended 100,000 orders as **104.1 MB** of segment files, two consumer groups each read all of them, and the files did not change; replay is moving an offset. **RabbitMQ** is a **queue**: 100,000 persistent orders took **124.0 MB** on disk, and after one consumer acked them the directory held **33 bytes**; a second reader needs its own queue and its own copy (**+124.6 MB**). Its **stream** queue type is a log (110.0 MB, read twice). **BullMQ** is a **job store**: **162 MB of Redis RAM** for 100,000 waiting jobs, each job run once by one of the competing workers, then kept with its result (**195 MB**) unless `removeOnComplete` deletes it (**0.6 MB** left). Kafka can serve many readers and replay but knows nothing about one message; BullMQ knows everything about one job but serves one consumer pool and cannot replay.
+</Tldr>
+
+## The numbers
+
+Same workload everywhere: 100,000 order JSON documents of exactly 1,024 bytes (20 shops, keyed by `shop_id` where a key exists), one host, the containers from the [lab](/blogs/message-queues/comparing/session-1-log-vs-queue-vs-job-store/lab).
+
+| | Kafka topic (3 partitions) | RabbitMQ classic queue | RabbitMQ stream | BullMQ queue |
+|---|---|---|---|---|
+| Where it lives | Segment files on disk | Segment files on disk | Segment files on disk | Redis memory (+ AOF on disk) |
+| Bytes per 1 KB order | 1,041 | 1,240 | 1,100 | 1,620 waiting, 1,951 completed |
+| 100,000 orders | 104,099,000 B | 124,003,233 B disk, 2.9 MB RAM | 109,983,277 B | +161,969,240 B RAM |
+| After one reader processed all | Unchanged | 33 B (deleted on ack) | Unchanged | +195,097,768 B (kept); +586,032 B with `removeOnComplete` |
+| Second independent reader | New group: all 100,000 ✓ | Same queue: 0 ✗; own queue: a full copy (+124.6 MB) | Own offset: all 100,000 ✓ | ✗ workers compete (49,898 / 50,102) |
+| Replay | Reset offsets: 15,000 re-read in 66 ms ✓ | ✗ | From `first`, offset or time ✓ | ✗ (retry a failed job only) |
+| Per-message state | ✗ only a group offset per partition | Ready / unacked until the ack | ✗ only a reader offset | ✓ waiting, active, completed, failed, attempts, error |
+| What removes data | Retention (default 7 days) | The ack | Retention | `removeOnComplete` / `removeOnFail` / clean |
+
+| Term | Meaning |
+|---|---|
+| Log | Messages are appended and kept; readers move a position. Kafka topics, RabbitMQ streams |
+| Queue | Messages wait until one consumer acknowledges them, then disappear. RabbitMQ classic and quorum queues |
+| Job store | Each unit of work is a record with a state machine; workers compete for records. BullMQ |
+| **✓ / ✗** | Possible or happens / not possible or does not happen |
+
+## Kafka: append, read twice, keep
+
+<Flow
+  title="Kafka: the same 100,000 orders, two readers"
+  height={300}
+  nodes={[
+    { id: 'p', label: 'Producer', sub: '100,000 × 1 KB', x: 20, y: 20, w: 170 },
+    { id: 'log', label: 'Topic orders', sub: '3 partitions', x: 300, y: 20, w: 200 },
+    { id: 'ga', label: 'Group billing', sub: 'offset: none', x: 20, y: 160, w: 170 },
+    { id: 'gb', label: 'Group analytics', sub: 'offset: none', x: 215, y: 160, w: 170 },
+    { id: 'keep', label: 'Log after reads', sub: '—', x: 410, y: 160, w: 170 },
+    { id: 'rep', label: 'Replay', sub: '—', x: 605, y: 160, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-log', from: 'p', to: 'log', label: 'append' },
+    { id: 'log-ga', from: 'log', to: 'ga', quiet: true },
+    { id: 'log-gb', from: 'log', to: 'gb', quiet: true },
+    { id: 'log-keep', from: 'log', to: 'keep', quiet: true },
+    { id: 'log-rep', from: 'log', to: 'rep', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Write once',
+      path: 'append ✓ → 104,099,000 B in 3 partitions ✓',
+      summary: '1,041 bytes per order on disk.',
+      steps: [
+        {
+          title: 'Append',
+          note: '100,000 orders appended as record batches of 350: 35,000 / 40,000 / 25,000 messages in partitions 0 / 1 / 2, 104,099,000 bytes of .log files.',
+          active: ['p', 'log'],
+          edges: ['p-log'],
+          subs: { log: '✓ 104,099,000 B' },
+        },
+      ],
+    },
+    {
+      title: 'Two readers and a replay',
+      path: 'billing reads all ✓ → analytics reads all ✓ → log deleted ✗ → replay billing from 30,000 ✓',
+      summary: 'Readers move bookmarks; the data stays.',
+      subs: { log: '104,099,000 B' },
+      steps: [
+        {
+          title: 'Every group reads every message',
+          note: 'billing and analytics each read 100,000 messages and committed offsets 35,000 / 40,000 / 25,000.',
+          active: ['log', 'ga', 'gb'],
+          edges: ['log-ga', 'log-gb'],
+          subs: { ga: '✓ read 100,000', gb: '✓ read 100,000' },
+        },
+        {
+          title: 'The log is unchanged',
+          note: 'After 200,000 reads the three .log files were exactly the same size. Nothing per message was recorded.',
+          active: ['log', 'keep'],
+          edges: ['log-keep'],
+          subs: { keep: '✗ nothing deleted' },
+        },
+        {
+          title: 'Replay',
+          note: 'Resetting billing to offset 30,000 re-read 5,000 + 10,000 + 0 = 15,000 messages in 66 ms.',
+          active: ['log', 'rep', 'ga'],
+          edges: ['log-rep'],
+          subs: { rep: '✓ 15,000 re-read' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## RabbitMQ: store until acked
+
+<Flow
+  title="RabbitMQ: the same 100,000 orders, two readers"
+  height={300}
+  nodes={[
+    { id: 'p', label: 'Publisher', sub: '100,000 persistent', x: 20, y: 20, w: 170 },
+    { id: 'q', label: 'Queue orders', sub: 'classic, durable', x: 300, y: 20, w: 200 },
+    { id: 'c1', label: 'Consumer 1', sub: 'manual ack', x: 20, y: 160, w: 170 },
+    { id: 'del', label: 'Deleted on ack', sub: '—', x: 215, y: 160, w: 170 },
+    { id: 'c2', label: 'Consumer 2', sub: 'same queue', x: 410, y: 160, w: 170 },
+    { id: 'copy', label: 'Own queue each', sub: 'fanout exchange', x: 605, y: 160, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-q', from: 'p', to: 'q', label: 'publish' },
+    { id: 'q-c1', from: 'q', to: 'c1', quiet: true },
+    { id: 'q-del', from: 'q', to: 'del', quiet: true },
+    { id: 'q-c2', from: 'q', to: 'c2', quiet: true },
+    { id: 'q-copy', from: 'q', to: 'copy', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Write once',
+      path: 'publish ✓ → confirm ✓ → 124,003,233 B on disk ✓ (2.9 MB RAM)',
+      summary: '1,240 bytes per order on disk.',
+      steps: [
+        {
+          title: 'Publish and store',
+          note: '100,000 persistent orders, confirms every 1,000. The queue directory held 124,003,233 bytes in 25 segments; the queue process used 2,919,112 bytes of memory.',
+          active: ['p', 'q'],
+          edges: ['p-q'],
+          subs: { q: '✓ 124,003,233 B' },
+        },
+      ],
+    },
+    {
+      title: 'Two readers',
+      path: 'consumer 1 acks all ✓ → deleted ✓ (33 B left) → consumer 2 ✗ 0 messages → own queue per reader ✓ = 2 copies',
+      summary: 'The first reader to ack takes the message away from everyone else.',
+      subs: { q: '124,003,233 B' },
+      steps: [
+        {
+          title: 'Consumer 1 acks everything',
+          note: 'With prefetch 100 and one ack per message, consumer 1 processed all 100,000.',
+          active: ['q', 'c1'],
+          edges: ['q-c1'],
+          subs: { c1: '✓ 100,000 acked' },
+        },
+        {
+          title: 'Each ack deleted a message',
+          note: 'The queue reported 0 messages and its directory shrank to 33 bytes.',
+          active: ['q', 'del'],
+          edges: ['q-del'],
+          subs: { del: '✓ 33 B left', q: '0 messages' },
+        },
+        {
+          title: 'Consumer 2 gets nothing',
+          note: 'A second consumer on the same queue received 0 messages. Had it run from the start, it would have taken about half, not a copy.',
+          active: ['q', 'c2'],
+          edges: ['q-c2'],
+          subs: { c2: '✗ 0 messages' },
+        },
+        {
+          title: 'Independent readers need copies',
+          note: 'With a fanout exchange bound to billing and analytics, each queue stored its own 124.6 MB. billing acking its copy left analytics at 100,000.',
+          active: ['q', 'copy'],
+          edges: ['q-copy'],
+          subs: { copy: '✓ 2 × 124.6 MB' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## BullMQ: a record per job
+
+<Flow
+  title="BullMQ: the same 100,000 orders, two workers"
+  height={300}
+  nodes={[
+    { id: 'p', label: 'Queue.addBulk', sub: '100,000 jobs', x: 20, y: 20, w: 170 },
+    { id: 'r', label: 'Redis', sub: 'job hashes + lists', x: 300, y: 20, w: 200 },
+    { id: 'w1', label: 'Worker w1', sub: 'concurrency 50', x: 20, y: 160, w: 170 },
+    { id: 'w2', label: 'Worker w2', sub: 'concurrency 50', x: 215, y: 160, w: 170 },
+    { id: 'kept', label: 'Completed set', sub: '—', x: 410, y: 160, w: 170 },
+    { id: 'rm', label: 'removeOnComplete', sub: '—', x: 605, y: 160, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-r', from: 'p', to: 'r', label: 'add' },
+    { id: 'r-w1', from: 'r', to: 'w1', quiet: true },
+    { id: 'r-w2', from: 'r', to: 'w2', quiet: true },
+    { id: 'r-kept', from: 'r', to: 'kept', quiet: true },
+    { id: 'r-rm', from: 'r', to: 'rm', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Write once',
+      path: 'addBulk ✓ → 100,000 job hashes + ids in wait ✓ → +161,969,240 B of RAM',
+      summary: '1,620 bytes of memory per waiting job.',
+      steps: [
+        {
+          title: 'Add',
+          note: '100 addBulk calls of 1,000 jobs. Each job: a hash of 1,691 bytes (data 1,024) and its id in bull:orders:wait. used_memory +161,969,240 bytes.',
+          active: ['p', 'r'],
+          edges: ['p-r'],
+          subs: { r: '✓ +162 MB RAM' },
+        },
+      ],
+    },
+    {
+      title: 'Two workers, then cleanup',
+      path: 'w1 ✓ 49,898 + w2 ✓ 50,102 (each job once) → kept in completed ✓ 195 MB → or removed ✓ 0.6 MB',
+      summary: 'Workers split the jobs; what remains depends on removeOnComplete.',
+      subs: { r: '+162 MB RAM' },
+      steps: [
+        {
+          title: 'Competing workers',
+          note: 'Each job is moved from wait to active by one atomic Lua script, so exactly one worker gets it: w1 ran 49,898, w2 50,102.',
+          active: ['r', 'w1', 'w2'],
+          edges: ['r-w1', 'r-w2'],
+          subs: { w1: '✓ 49,898 jobs', w2: '✓ 50,102 jobs' },
+        },
+        {
+          title: 'Default: completed jobs stay',
+          note: 'Every job moved to bull:orders:completed with its result and timestamps (2,039 bytes per hash). used_memory +195,097,768 bytes.',
+          active: ['r', 'kept'],
+          edges: ['r-kept'],
+          subs: { kept: '✓ 100,000 kept, 195 MB' },
+        },
+        {
+          title: 'removeOnComplete: gone',
+          note: 'Same run with removeOnComplete: true: 4 keys left, used_memory +586,032 bytes. Like a RabbitMQ ack, completion is the end of the job\'s life.',
+          active: ['r', 'rm'],
+          edges: ['r-rm'],
+          subs: { rm: '✓ 0.6 MB left' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Log vs queue vs job store
+
+| Question | Log (Kafka, RabbitMQ stream) | Queue (RabbitMQ classic/quorum) | Job store (BullMQ) |
+|---|---|---|---|
+| Does reading remove the message? | No | Yes, on ack | Moves it to completed (or deletes it) |
+| Many independent readers | Cheap: one copy, one offset each | One queue and one copy each | Not supported: workers compete |
+| Replay last week | Yes, within retention | No | No |
+| "Did order X succeed?" | Cannot say | Only while it is unacked | Yes, with attempts and error |
+| Storage pressure | Disk, grows with retention | Disk, grows with backlog | RAM, grows with backlog **and** kept jobs |
+| Natural use | Events many services consume: `order.paid`, stock changes | Commands to do once, routed: notifications, integrations | Jobs with lifecycle: labels, invoices, retries, delays |
+
+<Pitfall>
+Do not choose by throughput first. The question that decides is "what should happen to a message after it is read?". If other teams will want it later, you need a log. If it is a task to do once, a queue or a job store. If you need to see and retry each task, a job store. Sessions 2 and 3 measure what each choice costs when consumers crash and when you scale them.
+</Pitfall>
+
+## Real-world scenario: one order, three systems
+
+A brand's marketplace stack on 11.11: the order integration receives a TikTok Shop webhook for order `ORD-00004711` and appends `order.paid` to the **Kafka** topic `orders`. Billing, the warehouse and analytics each read it with their own consumer group; analytics replays the morning after a bug fix. The warehouse service publishes "send customer SMS" and "update ERP" commands to a **RabbitMQ** topic exchange: one queue per integration, each message gone after the ack. The billing service adds a "generate e-invoice" job to **BullMQ**, where support can see that job 88231 failed with `429 Too Many Requests`, attempts 3 of 5, and retry it. Each system holds the message for the role it plays.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concepts 1–3 | How each system produced these numbers |
+| [Session 2](/blogs/message-queues/comparing/session-2-delivery-under-consumer-crash/lab) | What each model does when a consumer dies mid-work |
+| [Session 3](/blogs/message-queues/comparing/session-3-ordering-and-scaling/lab) | Ordering and scaling: partitions vs competing consumers |
+| [Kafka course, Session 7](/blogs/message-queues/kafka/session-7-kafka-as-a-queue/lab) | Share groups: Kafka adding queue-style consumption |
+
+## Key takeaways
+
+1. Kafka keeps messages and moves readers: 1,041 B per order on disk, any number of groups, replay by offset.
+2. RabbitMQ classic queues delete on ack: 1,240 B per order until then, a full copy per independent reader.
+3. BullMQ stores a job record in RAM: 1,620 B per waiting job, competing workers, completed jobs kept unless removed.
+4. Only logs can replay; only the job store knows each job's state.
+5. Choose by what must happen after a read, not by message size or speed.
+
+## Check questions
+
+1. For 100,000 orders and three independent readers, estimate the storage on Kafka (replication factor 1), RabbitMQ with a fanout exchange, and a RabbitMQ stream.
+2. Why is BullMQ's cost per job higher than Kafka's, and why does it matter more?
+3. Which of the four storage options lets a service deployed next week process this week's orders?
+4. Support asks "did the e-invoice for order 4711 fail, and why?". Which system can answer directly, and what would you need to build on the other two?
+5. A team wants Kafka-style replay but is already running RabbitMQ. What can they use, and what did it cost in the lab?
+6. Fill in: Kafka removes data by ___, RabbitMQ classic queues by ___, BullMQ by ___.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-1-log-vs-queue-vs-job-store/concept-4-comparison/answers">Worked answers to Q1–Q6</DeepDive>

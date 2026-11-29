@@ -1,0 +1,360 @@
+---
+title: "Lab and session quiz: Log vs queue vs job store"
+description: "Start Kafka, RabbitMQ and Redis in Docker with one script, then put the same 100,000 orders of 1 KB into each: measure the bytes per message on disk or in memory, read them with two independent readers, try a replay, and see what is left after reading."
+type: "how-to"
+tags: ["kafka", "rabbitmq", "bullmq", "redis", "lab"]
+status: "draft"
+sources:
+  - "https://hub.docker.com/r/apache/kafka"
+  - "https://hub.docker.com/_/rabbitmq"
+  - "https://hub.docker.com/_/redis"
+  - "https://docs.bullmq.io/"
+---
+
+<Tldr>
+Every session of the Comparing course uses the same three containers: `mq-kafka` (Kafka 4.3.2 in KRaft mode, `localhost:9092`), `mq-rabbit` (RabbitMQ 4.3.8 with the management UI, AMQP `localhost:5672`, UI `localhost:15672`, guest/guest) and `mq-redis` (Redis 8.8.4 with AOF and `noeviction`, `localhost:6379`), plus one small Node.js project. Together they need about 1.8 GB of memory. The numbers quoted on the concept pages come from the same scripts on one laptop: byte counts should match yours closely, times will not.
+</Tldr>
+
+## Setup script
+
+Save as `mq-setup.sh` and run `bash mq-setup.sh mq`. It uses the official images; Kafka runs as a single combined broker and controller with replication factor 1 everywhere, which is a lab, not a production setup.
+
+```bash
+#!/bin/bash
+# Message queues lab: Kafka (KRaft), RabbitMQ (management) and Redis, one set per prefix.
+# Usage: mq-setup.sh <prefix> [kafka] [rabbit] [redis]   (default: all three)
+#   <prefix>-kafka   localhost:9092 from the host; the CLI inside the container uses localhost:29092
+#   <prefix>-rabbit  AMQP localhost:5672, management UI http://localhost:15672 (guest/guest)
+#   <prefix>-redis   localhost:6379, AOF everysec, maxmemory-policy noeviction (what BullMQ requires)
+set -e
+P=$1; shift; C=${*:-kafka rabbit redis}
+has() { [[ " $C " == *" $1 "* ]]; }
+if has kafka; then
+docker run -d --name $P-kafka --memory 1g -p 9092:9092 \
+  -e KAFKA_HEAP_OPTS="-Xmx512m -Xms512m" -e KAFKA_NODE_ID=1 -e KAFKA_PROCESS_ROLES=broker,controller \
+  -e KAFKA_LISTENERS=INTERNAL://:29092,EXTERNAL://:9092,CONTROLLER://:9093 \
+  -e KAFKA_ADVERTISED_LISTENERS=INTERNAL://localhost:29092,EXTERNAL://localhost:9092 \
+  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT \
+  -e KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+  -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@localhost:9093 \
+  -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=1 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=1 \
+  -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=1 -e KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR=1 \
+  -e KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR=1 -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+  apache/kafka:4.3.2 >/dev/null
+fi
+if has rabbit; then
+docker run -d --name $P-rabbit --memory 512m -p 5672:5672 -p 15672:15672 rabbitmq:4.3.8-management >/dev/null
+until docker exec $P-rabbit rabbitmq-diagnostics -q ping >/dev/null 2>&1; do sleep 1; done
+# Session 3 uses the consistent-hash exchange, which ships with RabbitMQ but is off by default.
+docker exec $P-rabbit rabbitmq-plugins enable rabbitmq_consistent_hash_exchange >/dev/null
+fi
+has redis && docker run -d --name $P-redis --memory 256m -p 6379:6379 redis:8.8.4 \
+  redis-server --appendonly yes --appendfsync everysec --maxmemory 200mb --maxmemory-policy noeviction >/dev/null
+echo "$P up ($C)"
+```
+
+If ports 9092, 5672 or 6379 are taken on your machine (another Kafka or Redis), change the left side of `-p` and the matching default in `common.mjs` below.
+
+## Node project
+
+Node.js 24. Create a folder with these two files and run `npm install`:
+
+```json
+{
+  "name": "mq-lab",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@confluentinc/kafka-javascript": "1.11.0",
+    "amqplib": "2.4.2",
+    "bullmq": "6.7.10",
+    "ioredis": "5.8.2"
+  }
+}
+```
+
+`common.mjs`, the connection settings and the 1 KB order used by every script in this course:
+
+```js
+// Shared settings and the 1 KB order payload used by every Comparing-course script.
+export const KAFKA = process.env.KAFKA ?? 'localhost:9092';
+export const AMQP = process.env.AMQP ?? 'amqp://localhost:5672';
+export const REDIS = { host: 'localhost', port: Number(process.env.REDIS_PORT ?? 6379), maxRetriesPerRequest: null };
+
+const PLATFORMS = ['shopee', 'tiktok', 'lazada'];
+// Build one order as JSON padded to exactly 1,024 bytes.
+export function order(i, shop = i % 20, seq = i) {
+  const o = {
+    order_id: `ORD-${String(i).padStart(8, '0')}`,
+    shop_id: `shop-${String(shop).padStart(2, '0')}`,
+    seq,
+    platform: PLATFORMS[i % 3],
+    status: 'paid',
+    created_at: new Date(Date.UTC(2026, 10, 11, 0, 0, 0) + i * 10).toISOString(),
+    currency: 'VND',
+    total: 150000 + (i % 1000) * 1000,
+    items: [
+      { sku: `SKU-${i % 500}`, qty: 1 + (i % 3), price: 99000 },
+      { sku: `SKU-${(i * 7) % 500}`, qty: 1, price: 51000 },
+    ],
+    pad: '',
+  };
+  const base = Buffer.byteLength(JSON.stringify(o));
+  o.pad = 'x'.repeat(1024 - base);
+  return JSON.stringify(o);
+}
+export const sleep = ms => new Promise(r => setTimeout(r, ms));
+```
+
+`maxRetriesPerRequest: null` is required by BullMQ workers.
+
+## Exercise 1: Kafka keeps the log (Concept 1)
+
+**Predict:** 100,000 orders of 1,024 bytes. How many bytes of `.log` files? After two groups read everything, how many?
+
+`s1-kafka-produce.mjs`:
+
+```js
+// Produce 100,000 x 1 KB orders to Kafka topic "orders" (3 partitions), keyed by shop_id.
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+import { KAFKA, order } from './common.mjs';
+const N = Number(process.argv[2] ?? 100000);
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: [KAFKA], logLevel: KafkaJS.logLevel.ERROR } });
+const admin = kafka.admin(); await admin.connect();
+await admin.createTopics({ topics: [{ topic: 'orders', numPartitions: 3, replicationFactor: 1 }] }).catch(() => {});
+await admin.disconnect();
+const p = kafka.producer({ kafkaJS: { acks: -1 } }); await p.connect();
+const t0 = Date.now();
+for (let i = 0; i < N; i += 1000) {
+  const messages = [];
+  for (let j = i; j < Math.min(N, i + 1000); j++) messages.push({ key: `shop-${String(j % 20).padStart(2, '0')}`, value: order(j) });
+  await p.send({ topic: 'orders', messages });
+}
+console.log(`produced ${N} in ${Date.now() - t0} ms`);
+await p.disconnect();
+```
+
+`s1-kafka-consume.mjs`:
+
+```js
+// Read the whole "orders" topic with consumer group <group>; stop when <expect> messages were read.
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+import { KAFKA } from './common.mjs';
+const group = process.argv[2] ?? 'billing'; const expect = Number(process.argv[3] ?? 100000);
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: [KAFKA], logLevel: KafkaJS.logLevel.ERROR } });
+const c = kafka.consumer({ kafkaJS: { groupId: group, fromBeginning: true } });
+await c.connect(); await c.subscribe({ topic: 'orders' });
+let n = 0; const t0 = Date.now();
+await new Promise(done => c.run({ eachMessage: async () => { if (++n === expect) done(); } }));
+console.log(`group ${group}: read ${n} messages in ${Date.now() - t0} ms`);
+await c.disconnect();
+```
+
+**Run:**
+
+```bash
+node s1-kafka-produce.mjs
+docker exec mq-kafka sh -c 'stat -c "%n %s" /tmp/kafka-logs/orders-*/*.log'
+docker exec mq-kafka /opt/kafka/bin/kafka-dump-log.sh --files /tmp/kafka-logs/orders-0/00000000000000000000.log | head -3
+node s1-kafka-consume.mjs billing
+node s1-kafka-consume.mjs analytics
+docker exec mq-kafka sh -c 'stat -c "%n %s" /tmp/kafka-logs/orders-*/*.log'
+docker exec mq-kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:29092 --describe --all-groups
+# Replay: move billing back to offset 30,000 and read what that gives back.
+docker exec mq-kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:29092 \
+  --group billing --topic orders --reset-offsets --to-offset 30000 --execute
+node s1-kafka-consume.mjs billing 15000
+```
+
+**Compare:** lab values: `.log` files of 36,434,700 / 41,639,700 / 26,024,700 bytes (104,099,000 in total, 1,041 per message), batches `count: 350 ... size: 364347`, both groups `read 100000 messages`, the same file sizes afterwards, and `read 15000 messages` after the reset. Your partition split may differ only if your keys differ.
+
+## Exercise 2: RabbitMQ deletes on ack (Concept 2)
+
+**Predict:** the queue's disk use with 100,000 persistent orders, and after one consumer acks them all. What does a second consumer get?
+
+`s1-rabbit-topology.mjs`:
+
+```js
+// Declare the durable classic queue "orders" and a fanout exchange "order-events" bound to two queues.
+import amqp from 'amqplib';
+import { AMQP } from './common.mjs';
+const conn = await amqp.connect(AMQP); const ch = await conn.createChannel();
+await ch.assertQueue('orders', { durable: true, arguments: { 'x-queue-type': 'classic' } });
+await ch.assertExchange('order-events', 'fanout', { durable: true });
+for (const q of ['billing', 'analytics']) {
+  await ch.assertQueue(q, { durable: true, arguments: { 'x-queue-type': 'classic' } });
+  await ch.bindQueue(q, 'order-events', '');
+}
+await conn.close(); console.log('declared');
+```
+
+`s1-rabbit.mjs`:
+
+```js
+// Publish N x 1 KB persistent orders, or consume a queue with manual acks.
+// Usage: node s1-rabbit.mjs publish <exchange|""> <routingKey|queue> [N]    node s1-rabbit.mjs consume <queue>
+import amqp from 'amqplib';
+import { AMQP, order } from './common.mjs';
+const [cmd, a, b, c] = process.argv.slice(2);
+const conn = await amqp.connect(AMQP);
+if (cmd === 'publish') {
+  const ch = await conn.createConfirmChannel();
+  const N = Number(c ?? 100000); const t0 = Date.now();
+  for (let i = 0; i < N; i++) {
+    ch.publish(a, b, Buffer.from(order(i)), { persistent: true, contentType: 'application/json' });
+    if (i % 1000 === 999) await ch.waitForConfirms();   // confirm in batches of 1,000
+  }
+  await ch.waitForConfirms();
+  console.log(`published ${N} in ${Date.now() - t0} ms`);
+} else {
+  const ch = await conn.createChannel(); await ch.prefetch(100);
+  let n = 0; const t0 = Date.now(); let idle;
+  await new Promise(done => {
+    idle = setTimeout(done, 2000);
+    ch.consume(a, m => { ch.ack(m); n++; clearTimeout(idle); idle = setTimeout(done, 2000); });
+  });
+  console.log(`consumed ${n} from ${a} in ${Date.now() - t0 - 2000} ms (2 s idle wait excluded)`);
+}
+await conn.close();
+```
+
+`s1-rabbit-stream.mjs`:
+
+```js
+// A stream queue keeps messages after they are read; read it twice from offset "first".
+import amqp from 'amqplib';
+import { AMQP, order } from './common.mjs';
+const conn = await amqp.connect(AMQP);
+const pub = await conn.createConfirmChannel();
+await pub.assertQueue('orders-stream', { durable: true, arguments: { 'x-queue-type': 'stream' } });
+if (process.argv[2] === 'publish') {
+  for (let i = 0; i < 100000; i++) { pub.sendToQueue('orders-stream', Buffer.from(order(i)), { persistent: true }); if (i % 1000 === 999) await pub.waitForConfirms(); }
+  await pub.waitForConfirms(); console.log('published 100000 to orders-stream');
+}
+for (const reader of ['billing', 'analytics']) {
+  const ch = await conn.createChannel(); await ch.prefetch(1000);   // stream consumers must set a prefetch
+  let n = 0;
+  await new Promise(done => {
+    ch.consume('orders-stream', m => { ch.ack(m); if (++n === 100000) done(); }, { arguments: { 'x-stream-offset': 'first' } });
+  });
+  console.log(`${reader} read ${n} messages from orders-stream`); await ch.close();
+}
+await conn.close();
+```
+
+A helper to see each queue's directory size (the `.queue_name` file says which queue a directory belongs to):
+
+```bash
+qdu() { docker exec mq-rabbit sh -c 'for d in /var/lib/rabbitmq/mnesia/*/msg_stores/vhosts/*/queues/*; do echo "$(head -2 $d/.queue_name | tr "\n" " ") $(du -sb $d | cut -f1)"; done'; }
+```
+
+**Run:**
+
+```bash
+node s1-rabbit-topology.mjs
+node s1-rabbit.mjs publish "" orders 100000
+docker exec mq-rabbit rabbitmqctl list_queues name type messages message_bytes memory
+qdu
+node s1-rabbit.mjs consume orders     # first consumer
+qdu
+node s1-rabbit.mjs consume orders     # second consumer
+node s1-rabbit.mjs publish order-events "" 100000
+qdu
+node s1-rabbit.mjs consume billing
+docker exec mq-rabbit rabbitmqctl list_queues name messages
+node s1-rabbit-stream.mjs publish
+docker exec mq-rabbit sh -c 'du -sb /var/lib/rabbitmq/mnesia/*/stream/*'
+```
+
+**Compare:** lab values: `orders classic 100000 102400000 2919112`; the `orders` directory 124,003,233 bytes, then 33 bytes after the first consumer (`consumed 100000`); the second consumer `consumed 0`; billing and analytics 124,603,236 and 124,603,234 bytes after the fanout; analytics still 100000 after billing consumed; the stream 109,983,277 bytes and both readers `read 100000`.
+
+## Exercise 3: BullMQ keeps a job record (Concept 3)
+
+**Predict:** Redis memory per waiting job, how two workers share 100,000 jobs, and memory after processing with and without `removeOnComplete`.
+
+`s1-bullmq.mjs`:
+
+```js
+// Add 100,000 x 1 KB order jobs to queue <name>, then process them with two workers.
+// Usage: node s1-bullmq.mjs <queue> [keep|remove]
+import { Queue, Worker } from 'bullmq';
+import IORedis from 'ioredis';
+import { REDIS, order } from './common.mjs';
+const name = process.argv[2] ?? 'orders'; const mode = process.argv[3] ?? 'keep';
+const redis = new IORedis(REDIS);
+const mem = async () => Number((await redis.info('memory')).match(/used_memory:(\d+)/)[1]);
+const m0 = await mem();
+const q = new Queue(name, { connection: REDIS,
+  defaultJobOptions: mode === 'remove' ? { removeOnComplete: true } : {} });
+const t0 = Date.now();
+for (let i = 0; i < 100000; i += 1000) {
+  const jobs = [];
+  for (let j = i; j < i + 1000; j++) jobs.push({ name: 'order.paid', data: JSON.parse(order(j)) });
+  await q.addBulk(jobs);
+}
+const m1 = await mem();
+console.log(`added 100000 jobs in ${Date.now() - t0} ms; used_memory +${m1 - m0} B (${((m1 - m0) / 100000).toFixed(0)} B/job)`);
+console.log('MEMORY USAGE of one job hash:', await redis.call('MEMORY', 'USAGE', `bull:${name}:1`), 'B; HSTRLEN data:', await redis.hstrlen(`bull:${name}:1`, 'data'));
+console.log('counts after add:', await q.getJobCounts('wait', 'active', 'completed'));
+// Two workers on the same queue compete for jobs: each job goes to exactly one of them.
+const seen = { w1: 0, w2: 0 }; let done = 0; const t1 = Date.now();
+await new Promise(resolve => {
+  for (const id of ['w1', 'w2']) {
+    const w = new Worker(name, async () => { seen[id]++; }, { connection: REDIS, concurrency: 50 });
+    w.on('completed', () => { if (++done === 100000) resolve(); });
+  }
+});
+console.log(`processed 100000 in ${Date.now() - t1} ms; split between workers:`, seen);
+await new Promise(r => setTimeout(r, 500));
+const m2 = await mem();
+console.log('counts after processing:', await q.getJobCounts('wait', 'active', 'completed'), `used_memory vs before add: +${m2 - m0} B`);
+process.exit(0);
+```
+
+**Run:**
+
+```bash
+node s1-bullmq.mjs orders keep
+docker exec mq-redis redis-cli HKEYS bull:orders:1
+docker exec mq-redis redis-cli MEMORY USAGE bull:orders:1
+docker exec mq-redis redis-cli ZCARD bull:orders:completed
+docker exec mq-redis redis-cli XLEN bull:orders:events
+docker exec mq-redis sh -c 'du -sb /data/appendonlydir/*'
+docker exec mq-redis redis-cli FLUSHALL
+node s1-bullmq.mjs orders remove
+docker exec mq-redis redis-cli DBSIZE
+```
+
+**Compare:** lab values: `used_memory +161969240 B (1620 B/job)`, `MEMORY USAGE ... 1691 B; HSTRLEN data: 1024`, a split such as `{ w1: 49898, w2: 50102 }`, `completed: 100000` and `+195097768 B` after processing with the defaults, `MEMORY USAGE` 2039 and `ZCARD` 100000; with `remove`: `completed: 0`, `+586032 B` and `DBSIZE` 4. The Redis container is limited to 200 MB (`maxmemory`), so run `FLUSHALL` between the two runs as shown, or the second run fails with an OOM error.
+
+## Exercise 4: fill in the comparison (Concept 4)
+
+| | Kafka | RabbitMQ classic | RabbitMQ stream | BullMQ |
+|---|---|---|---|---|
+| Bytes per 1 KB order | | | | |
+| Left after one reader | | | | |
+| Second independent reader gets | | | | |
+| Replay possible | | | | |
+
+Lab values: 1,041 / 1,240 / 1,100 / 1,620 (1,951 completed); unchanged / 33 B / unchanged / 195 MB kept or 0.6 MB removed; 100,000 / 0 (or its own copy) / 100,000 / nothing (workers compete); yes / no / yes / no.
+
+## Reset
+
+```bash
+docker rm -f mq-kafka mq-rabbit mq-redis
+```
+
+Later sessions start again from `bash mq-setup.sh mq` and the Node project above.
+
+## Session quiz
+
+1. After two consumer groups read all 100,000 Kafka messages, what changed on the broker, and where is it stored?
+2. Why did the 20 shop keys produce 35,000 / 40,000 / 25,000 messages per partition, and what would one shop with 30% of all orders do to that?
+3. A RabbitMQ classic queue held 124 MB on disk but its process used 2.9 MB of memory. What is in each?
+4. Billing and analytics both need every order through RabbitMQ. Give two designs and the storage each needed in the lab.
+5. Why did Redis memory go up, not down, as BullMQ completed 100,000 jobs?
+6. Which two of the four storage options can replay, and what decides how far back?
+7. A colleague proposes BullMQ for the order event stream "because each order is a job". Give two measured reasons against it.
+8. Which system answers "what happened to order 4711?" directly, and what makes it able to?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-1-log-vs-queue-vs-job-store/lab/answers">Answers to the session quiz</DeepDive>

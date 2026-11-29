@@ -1,0 +1,264 @@
+---
+title: "Concept 2: RabbitMQ deletes a message when it is acknowledged"
+description: "100,000 persistent 1 KB orders in a durable classic queue took 124,003,233 bytes of segment files (1,240 bytes per message) and 2.9 MB of queue memory. After one consumer acknowledged them all, the queue directory shrank to 33 bytes and a second consumer received nothing. Two independent readers need two queues, and a fanout exchange stored two full copies (2 × 124.6 MB); a stream queue (1,100 bytes per message) was read twice and kept everything."
+type: "concept"
+tags: ["rabbitmq", "classic-queue", "acknowledgements", "fanout", "streams"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/classic-queues"
+  - "https://www.rabbitmq.com/docs/confirms"
+  - "https://www.rabbitmq.com/docs/exchanges"
+  - "https://www.rabbitmq.com/docs/streams"
+---
+
+<Tldr>
+A RabbitMQ queue holds a message **until a consumer acknowledges it, then deletes it**. 100,000 persistent orders of 1,024 bytes in a durable classic queue used **124,003,233 bytes** on disk (**1,240 bytes per message**: 1,208 in the `.qs` store file, 32 in the `.qi` index) while the queue process held only **2.9 MB** of memory. One consumer with manual acks emptied it; the queue directory then held **33 bytes**, and a second consumer received **0 messages**. To give billing and analytics each every order, you bind **one queue per reader** to an exchange: a fanout exchange stored **two full copies** (124,603,236 + 124,603,234 bytes), and billing consuming its copy left analytics' **100,000** untouched. RabbitMQ also has **stream queues**, an append-only log like Kafka's: 100,000 orders took **109,983,277 bytes** and two readers each read all of them, with nothing deleted.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Exchange | Receives every published message and routes it to queues; it stores nothing |
+| Default exchange `""` | Routes a message to the queue whose name equals the routing key |
+| Fanout exchange | Copies every message to every bound queue |
+| Binding | The rule "exchange X sends to queue Y (for routing key K)" |
+| Classic queue (v2) | The default queue type: a FIFO of messages, stored in numbered segment files `N.qi` (index) and `N.qs` (store), 4,096 messages per segment |
+| Persistent message | `delivery_mode = 2`: written to disk, survives a broker restart (in a durable queue) |
+| Delivery tag | A number per channel identifying an unacknowledged delivery (1, 2, 3, …) |
+| Ack | "I am done with delivery tag N": the broker deletes the message |
+| Prefetch | The maximum number of unacknowledged deliveries a consumer may hold (here 100) |
+| Stream queue | `x-queue-type: stream`: an append-only log; reading does not remove messages |
+| **✓ / ✗** | Happens / does not happen |
+
+From `rabbitmqctl list_queues name type messages message_bytes memory` after publishing:
+
+```text
+orders	classic	100000	102400000	2919112
+```
+
+`message_bytes` counts payloads only (100,000 × 1,024). The files tell the real disk cost: each full segment was `0.qi` 131,136 B + `0.qs` 4,948,032 B for 4,096 messages. Messages smaller than 4 KB are kept in the queue's own `.qs` files; the shared `msg_store_persistent` stayed at 0 bytes.
+
+## One queue, one consumer
+
+<Flow
+  title="RabbitMQ classic queue: stored until acknowledged"
+  height={330}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: 'confirms every 1,000', x: 20, y: 20, w: 180 },
+    { id: 'dex', label: 'Default exchange', sub: 'key "orders"', x: 300, y: 20, w: 200 },
+    { id: 's0', label: 'orders · 0.qs', sub: 'msgs 1–4,096', x: 20, y: 140, w: 180 },
+    { id: 's1', label: 'orders · 1.qs', sub: 'msgs 4,097–8,192', x: 220, y: 140, w: 180 },
+    { id: 's24', label: 'orders · 24.qs', sub: '98,305–100,000', x: 420, y: 140, w: 180 },
+    { id: 'disk', label: 'Queue directory', sub: 'empty', x: 620, y: 140, w: 160 },
+    { id: 'cons', label: 'Consumer', sub: 'prefetch 100', x: 20, y: 260, w: 180 },
+    { id: 'ack', label: 'Ack', sub: 'waiting', x: 220, y: 260, w: 180 },
+    { id: 'late', label: 'Second consumer', sub: 'starts later', x: 420, y: 260, w: 180 },
+  ]}
+  edges={[
+    { id: 'pub-dex', from: 'pub', to: 'dex', label: 'publish' },
+    { id: 'dex-s0', from: 'dex', to: 's0', quiet: true },
+    { id: 'dex-s1', from: 'dex', to: 's1', quiet: true },
+    { id: 'dex-s24', from: 'dex', to: 's24', quiet: true },
+    { id: 's0-cons', from: 's0', to: 'cons', label: 'deliver' },
+    { id: 'cons-ack', from: 'cons', to: 'ack' },
+    { id: 's24-late', from: 's24', to: 'late', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Publish 100,000 persistent orders',
+      path: 'publisher ✓ → default exchange routes by name ✓ → appended to segments 0.qs … 24.qs ✓ → confirm ✓',
+      summary: 'The exchange routes, the queue stores: 1,240 bytes per message on disk.',
+      steps: [
+        {
+          title: 'Publish and route',
+          note: 'Each order is published to the default exchange with routing key "orders"; the exchange forwards it to the queue of that name. The publisher waits for broker confirms every 1,000 messages.',
+          active: ['pub', 'dex'],
+          edges: ['pub-dex'],
+        },
+        {
+          title: 'Segments fill, 4,096 messages each',
+          note: 'Messages 1–4,096 go to segment 0 (0.qs 4,948,032 B + 0.qi 131,136 B), the next 4,096 to segment 1, and so on up to segment 24 with the last 1,696.',
+          active: ['dex', 's0', 's1', 's24'],
+          edges: ['dex-s0', 'dex-s1', 'dex-s24'],
+          subs: { s0: '✓ 4,948,032 B', s1: '✓ 4,948,032 B', s24: '✓ last 1,696 msgs' },
+        },
+        {
+          title: 'On disk, not in memory',
+          note: 'The queue directory now holds 124,003,233 bytes: 1,240 per message. The queue process memory is 2,919,112 bytes, because classic queues v2 keep message bodies on disk.',
+          active: ['disk'],
+          subs: { disk: '124,003,233 B' },
+        },
+      ],
+    },
+    {
+      title: 'One consumer acknowledges everything',
+      path: 'deliver 100 unacked ✓ → ack ✓ → message deleted ✓ → segments deleted ✓ → second consumer ✗ 0 messages',
+      summary: 'Every ack removes a message; the queue ends empty.',
+      subs: { s0: 'msgs 1–4,096', s1: 'msgs 4,097–8,192', s24: '98,305–100,000', disk: '124,003,233 B' },
+      steps: [
+        {
+          title: 'Deliveries up to the prefetch',
+          note: 'With prefetch 100, the broker pushes delivery tags 1–100 to the consumer and then waits. Those 100 messages are "unacked": still in the queue, invisible to other consumers.',
+          active: ['s0', 'cons'],
+          edges: ['s0-cons'],
+          subs: { cons: '100 unacked' },
+        },
+        {
+          title: 'Each ack deletes one message',
+          note: 'ch.ack(msg) for delivery tag 1 tells the broker it may delete message 1 and frees one prefetch slot, so delivery 101 is sent. 100,000 acks later the queue reports messages 0.',
+          active: ['cons', 'ack'],
+          edges: ['cons-ack'],
+          subs: { ack: '✓ 100,000 acked', s0: '✗ deleted', s1: '✗ deleted' },
+        },
+        {
+          title: 'The files go too',
+          note: 'Fully acknowledged segments are deleted. The queue directory shrank from 124,003,233 bytes to 33 bytes: only the .queue_name file is left.',
+          active: ['s24', 'disk'],
+          subs: { s24: '✗ deleted', disk: '33 B' },
+        },
+        {
+          title: 'A second reader finds nothing',
+          note: 'A second consumer on the same queue, started afterwards, received 0 messages in 2 s. There is no way to "read again" from a classic queue.',
+          active: ['s24', 'late'],
+          edges: ['s24-late'],
+          subs: { late: '✗ 0 messages' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Two readers: copies or a stream
+
+<Flow
+  title="RabbitMQ: two independent readers"
+  height={350}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: '100,000 orders', x: 20, y: 20, w: 180 },
+    { id: 'fan', label: 'order-events', sub: 'fanout exchange', x: 300, y: 20, w: 200 },
+    { id: 'sq', label: 'orders-stream', sub: 'stream queue', x: 20, y: 150, w: 180 },
+    { id: 'qb', label: 'Queue billing', sub: 'empty', x: 220, y: 150, w: 180 },
+    { id: 'qa', label: 'Queue analytics', sub: 'empty', x: 420, y: 150, w: 180 },
+    { id: 'cb', label: 'billing reader', sub: 'idle', x: 220, y: 280, w: 180 },
+    { id: 'ca', label: 'analytics reader', sub: 'idle', x: 420, y: 280, w: 180 },
+  ]}
+  edges={[
+    { id: 'pub-fan', from: 'pub', to: 'fan', label: 'publish' },
+    { id: 'fan-qb', from: 'fan', to: 'qb', label: 'bind' },
+    { id: 'fan-qa', from: 'fan', to: 'qa', quiet: true },
+    { id: 'qb-cb', from: 'qb', to: 'cb' },
+    { id: 'qa-ca', from: 'qa', to: 'ca' },
+    { id: 'pub-sq', from: 'pub', to: 'sq' },
+    { id: 'sq-cb', from: 'sq', to: 'cb', quiet: true },
+    { id: 'sq-ca', from: 'sq', to: 'ca', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Fanout: one queue per reader',
+      path: 'fanout ✓ → billing queue copy ✓ + analytics queue copy ✓ → billing acks its copy ✓ → analytics copy untouched ✓',
+      summary: 'Each reader gets its own queue and its own copy on disk.',
+      steps: [
+        {
+          title: 'The exchange copies',
+          note: 'One publish to the fanout exchange order-events is routed to both bound queues. 100,000 publishes took 1.8 s with confirms every 1,000.',
+          active: ['pub', 'fan', 'qb', 'qa'],
+          edges: ['pub-fan', 'fan-qb', 'fan-qa'],
+          subs: { qb: '100,000 msgs', qa: '100,000 msgs' },
+        },
+        {
+          title: 'Two full copies on disk',
+          note: 'Each queue stored its own segments: 124,603,236 B for billing and 124,603,234 B for analytics, 249 MB for 100,000 orders. A third reader would mean a third queue and a third copy.',
+          active: ['qb', 'qa'],
+          subs: { qb: '124,603,236 B', qa: '124,603,234 B' },
+        },
+        {
+          title: 'billing consumes its copy',
+          note: 'The billing consumer acknowledged all 100,000. list_queues: billing 0, analytics 100000. The readers are independent because their copies are.',
+          active: ['qb', 'cb', 'qa'],
+          edges: ['qb-cb'],
+          subs: { qb: '✓ 0 left', cb: '✓ 100,000 acked', qa: '✓ still 100,000' },
+        },
+        {
+          title: 'analytics reads later',
+          note: 'Whenever analytics starts, its 100,000 messages are waiting. But it cannot read billing\'s copy, and nobody can read a message twice once it is acked.',
+          active: ['qa', 'ca'],
+          edges: ['qa-ca'],
+          subs: { ca: '✓ reads its own copy' },
+        },
+      ],
+    },
+    {
+      title: 'Stream queue: one log, two readers',
+      path: 'append to stream ✓ → billing reads from "first" ✓ 100,000 → analytics reads from "first" ✓ 100,000 → deleted ✗',
+      summary: 'A stream behaves like a Kafka partition: reading moves the reader, not the data.',
+      steps: [
+        {
+          title: 'Append once',
+          note: 'orders-stream was declared with x-queue-type: stream. 100,000 orders took 109,983,277 bytes: 1,100 per message, stored once.',
+          active: ['pub', 'sq'],
+          edges: ['pub-sq'],
+          subs: { sq: '109,983,277 B' },
+        },
+        {
+          title: 'Two readers from offset "first"',
+          note: 'Each reader consumes with x-stream-offset: "first" (and a prefetch, required for streams). billing read 100,000 messages, then analytics read the same 100,000.',
+          code: "ch.consume('orders-stream', onMsg, { arguments: { 'x-stream-offset': 'first' } })",
+          active: ['sq', 'cb', 'ca'],
+          edges: ['sq-cb', 'sq-ca'],
+          subs: { cb: '✓ 100,000 read', ca: '✓ 100,000 read' },
+        },
+        {
+          title: 'Nothing deleted',
+          note: 'list_queues still showed orders-stream 100000 afterwards. Acks on a stream only advance the reader; removal is by retention (max-age, max-length-bytes), as in Kafka.',
+          active: ['sq'],
+          subs: { sq: '✓ still 100,000' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+| Question | RabbitMQ classic queue | RabbitMQ stream | Measured |
+|---|---|---|---|
+| Disk per message | 1,240 B (body + properties + index) | 1,100 B | 124.0 MB / 110.0 MB for 100,000 |
+| What an ack does | Deletes the message | Advances the reader | Directory 124,003,233 → 33 B |
+| A second, independent reader | A second queue = a second copy | Another reader with its own offset | 2 × 124.6 MB with fanout |
+| Replay | Impossible once acked | From `first`, an offset or a timestamp | Stream read twice |
+| Memory | Small: bodies on disk | Small | 2.9 MB for 100,000 |
+
+The queue model fits **work to be done once**: an ack means "done", and the broker forgets the message. Routing (exchanges and bindings) decides who gets a copy at publish time; a reader that did not have a queue bound when the message was published never sees it. The [RabbitMQ course, Session 1](/blogs/message-queues/rabbitmq/session-1-exchanges-and-queues/lab) covers exchange types in depth, and [Session 4](/blogs/message-queues/rabbitmq/session-4-queue-types/lab) the queue types.
+
+## Real-world scenario: order-status notifications for a brand
+
+When a Lazada order changes to "shipped", a brand sends an SMS, a Zalo message and updates its ERP. Each is a separate job that must happen **once**, and each team's service can fail independently. A topic exchange `order-status` with three bound queues (`sms`, `zalo`, `erp`) gives each its own copy and its own retries; a message disappears from the `sms` queue the moment the SMS service acks it. What this design does not give: when the ERP team adds a fourth service in December, it cannot receive November's events. If that matters, publish to a stream (or Kafka) as well.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Kafka never deletes on read; one copy serves every group |
+| Concept 3 | BullMQ keeps a record per job after completion, in Redis memory |
+| Concept 4 | The three side by side with the same 100,000 orders |
+| [Session 2](/blogs/message-queues/comparing/session-2-delivery-under-consumer-crash/lab) | What happens to unacked messages when the consumer dies |
+
+## Key takeaways
+
+1. A classic queue stores a message until it is acknowledged, then deletes it, files included.
+2. 100,000 persistent 1 KB orders took 124 MB on disk (1,240 B each) and only 2.9 MB of memory.
+3. Independent readers need one queue each; a fanout exchange makes a full copy per queue.
+4. Once acked, a message cannot be read again by anyone.
+5. Stream queues are RabbitMQ's log: 1,100 B per message, read by any number of readers, removed by retention.
+
+## Check questions
+
+1. `message_bytes` said 102,400,000 but the queue directory held 124,003,233 bytes. Where is the difference?
+2. A second consumer started after the first had acked everything and received nothing. What would it have received if it had been running from the start, on the same queue?
+3. Why does adding a third reader cost a third copy with a fanout exchange, but nothing extra with a stream?
+4. The queue held 100,000 messages but used only 2.9 MB of memory. What would change for a 10 KB message?
+5. A new service is bound to `order-events` today. Which orders will it receive, and why?
+6. Give one situation where deleting on ack is exactly what you want, and one where it hurts.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-1-log-vs-queue-vs-job-store/concept-2-rabbitmq/answers">Worked answers to Q1–Q6</DeepDive>
