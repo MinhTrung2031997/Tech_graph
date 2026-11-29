@@ -1,0 +1,342 @@
+---
+title: "Concept 5: Triggers, application code or a scheduled rebuild"
+description: "Three ways to keep counters and summaries correct, measured. A row trigger made a 100,000-line insert 6 times slower in PostgreSQL (2,144 vs 364 ms) and 3.5 times in MySQL; a PostgreSQL statement trigger with a transition table cost nothing extra (341 ms). With 8 clients selling the same SKU, a counter row cut throughput from 2,543 to 621 transactions per second; read-modify-write counters in the application lost 87% of increments; a bulk import that skipped the counter left 5,000 SKUs wrong. Rebuilds: REFRESH MATERIALIZED VIEW blocked readers for 610 ms, CONCURRENTLY did not; MySQL TRUNCATE + INSERT showed readers an empty table."
+type: "concept"
+tags: ["schema-design", "denormalization", "triggers", "materialized-view", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/sql-createtrigger.html"
+  - "https://www.postgresql.org/docs/17/sql-refreshmaterializedview.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/trigger-syntax.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/rename-table.html"
+  - "https://www.mongodb.com/docs/manual/changeStreams/"
+---
+
+<Tldr>
+Each copy from Concept 4 needs a maintenance rule, and each rule fails in its own way. **Triggers** never forget, but a row-level trigger runs once per row: inserting 100,000 lines took **2,144 ms instead of 364 ms** in PostgreSQL (median of 5) and **1,467 vs 415 ms** in MySQL. PostgreSQL's statement-level trigger with a transition table aggregated the batch once and took **341 ms**; MySQL has no statement-level triggers. **Same-transaction updates** (trigger or application) serialize on the counter row: 8 clients selling one SKU got **621 TPS** with a trigger and **295 TPS** with application code, against **2,543 TPS** without a counter (PostgreSQL, median of 5 rounds); MySQL: 277 and 317 against 1,884. The application path also fails silently: a read-modify-write counter kept **506 of 4,000** increments, and a bulk import that bypassed the counter left **5,000 SKUs** wrong until a 112 ms reconciliation query found them. **Scheduled rebuilds** cannot drift for long but are stale between runs: `REFRESH MATERIALIZED VIEW` took 458–471 ms and blocked a reader for **610 ms**; `CONCURRENTLY` took 647–852 ms and the reader waited 4 ms. MySQL's `TRUNCATE` + `INSERT` showed readers **0 rows** during the rebuild; build-and-`RENAME` (913–1,249 ms) did not. MongoDB on a standalone server has neither triggers nor transactions: `$inc` after each insert never lost an increment (120,030 of 120,030) but is a separate write, and `$out` rebuilt the summary in 2.1–2.5 s.
+</Tldr>
+
+## The three rules
+
+| Rule | Copy is correct | Fails when | Cost paid by |
+|---|---|---|---|
+| Trigger | at commit, in the same transaction | someone disables it, or a bulk path is too slow with it | every writer, on every row |
+| Application code | at commit, if every write path remembers | a new code path, a backfill script or a manual fix forgets; read-modify-write races | every writer, plus discipline |
+| Scheduled rebuild | after the next run | never drifts for longer than the schedule; stale in between | a periodic batch, readers during the rebuild |
+| Reconciliation query | checks any of the above | (it is the safety net) | a periodic scan |
+
+| Measurement | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Insert 100,000 lines, no counter | 364 ms | 415 ms | (not measured as one batch) |
+| … with a row trigger updating `sku_sales` | **2,144 ms** | **1,467 ms** | no triggers |
+| … with a row trigger upserting a daily summary | 2,378 ms | 1,181 ms | no triggers |
+| … with a statement trigger (transition table) | **341 ms** | not available | no triggers |
+| 8 clients, one hot SKU, counter in the same transaction | 621 TPS (trigger), 295 (app) vs 2,543 | 277 (trigger), 317 (app) vs 1,884 | `$inc` as a second write: no slowdown from the hot document |
+| Rebuild the 60,000-row month × SKU summary | `REFRESH`: 458–471 ms; `CONCURRENTLY`: 647–852 ms | build + `RENAME`: 913–1,249 ms; `DELETE` + `INSERT`: 1,088–2,364 ms | `$out`: 2,100–2,495 ms; `$merge` one month: 279–320 ms |
+| Reconcile 6,000 counters against 1M lines | 112 ms | 1,697 ms | (same aggregation as the rebuild) |
+
+Bulk timings are medians of 5; concurrency runs were 8 s (PostgreSQL, 5 rounds) or 4,000 transactions (MySQL, 3 rounds) on a shared server, so treat the TPS figures as ratios, not capacity.
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: trigger, application and rebuild"
+  height={400}
+  nodes={[
+    { id: 'w', label: 'Writers', sub: 'checkout / import', x: 20, y: 20, w: 200 },
+    { id: 'lines', label: 'new_lines', sub: 'order lines inserted', x: 300, y: 20, w: 200 },
+    { id: 'trg', label: 'Trigger', sub: 'row or statement', x: 580, y: 20, w: 200 },
+    { id: 'ctr', label: 'sku_sales', sub: '6,000 counter rows', x: 580, y: 170, w: 200 },
+    { id: 'mv', label: 'monthly_sku_sales', sub: 'materialized view', x: 300, y: 170, w: 200 },
+    { id: 'reader', label: 'Dashboard reader', sub: 'SELECT', x: 20, y: 170, w: 200 },
+    { id: 'chk', label: 'Reconciliation', sub: 'copy vs source', x: 300, y: 310, w: 200 },
+  ]}
+  edges={[
+    { id: 'w-lines', from: 'w', to: 'lines', label: 'INSERT' },
+    { id: 'lines-trg', from: 'lines', to: 'trg', label: 'fires' },
+    { id: 'trg-ctr', from: 'trg', to: 'ctr', label: 'UPDATE' },
+    { id: 'lines-mv', from: 'lines', to: 'mv', label: 'REFRESH' },
+    { id: 'reader-mv', from: 'reader', to: 'mv', label: 'reads' },
+    { id: 'mv-chk', from: 'mv', to: 'chk' },
+    { id: 'ctr-chk', from: 'ctr', to: 'chk' },
+  ]}
+  cases={[
+    {
+      title: 'Row trigger vs statement trigger (bulk)',
+      path: '100,000 rows → row trigger ✓ 100,000 UPDATEs: 2,144 ms → statement trigger ✓ 1 grouped UPDATE: 341 ms → no trigger: 364 ms',
+      summary: 'The same correctness, at very different cost per batch.',
+      steps: [
+        {
+          title: 'Row-level trigger',
+          note: 'One UPDATE sku_sales per inserted row: 100,000 UPDATEs on 6,000 rows, each row updated about 17 times in one transaction, creating 100,000 row versions. 1,680–4,260 ms, median 2,144 ms, vs 226–491 ms (median 364) without a trigger. An upsert into a daily summary: median 2,378 ms.',
+          code: "CREATE FUNCTION bump_sku_sales() RETURNS trigger LANGUAGE plpgsql AS $$\nBEGIN\n  UPDATE sku_sales SET units = units + NEW.qty WHERE variant_id = NEW.variant_id;\n  RETURN NULL;\nEND $$;\nCREATE TRIGGER t AFTER INSERT ON new_lines FOR EACH ROW EXECUTE FUNCTION bump_sku_sales();",
+          active: ['w', 'lines', 'trg', 'ctr'],
+          edges: ['w-lines', 'lines-trg', 'trg-ctr'],
+          subs: { trg: 'FOR EACH ROW ×100,000', ctr: '✓ 2,144 ms total' },
+        },
+        {
+          title: 'Statement-level trigger with a transition table',
+          note: 'The trigger sees all inserted rows as the table new_rows and applies one grouped UPDATE: 333–800 ms, median 341 ms, no slower than no trigger at all. sum(units) = 200,000 = sum(qty), so it is exactly as correct.',
+          code: "CREATE TRIGGER t AFTER INSERT ON new_lines REFERENCING NEW TABLE AS new_rows\nFOR EACH STATEMENT EXECUTE FUNCTION bump_sku_sales_stmt();\n-- body: UPDATE sku_sales s SET units = s.units + n.units\n--       FROM (SELECT variant_id, sum(qty) AS units FROM new_rows GROUP BY variant_id) n\n--       WHERE s.variant_id = n.variant_id;",
+          active: ['lines', 'trg', 'ctr'],
+          edges: ['lines-trg', 'trg-ctr'],
+          subs: { trg: 'FOR EACH STATEMENT', ctr: '✓ 341 ms total' },
+        },
+      ],
+    },
+    {
+      title: 'Hot counter under concurrency',
+      path: '8 clients × 1 SKU → sku_sales row 49 ✗ one writer at a time → 621 TPS (trigger), 295 TPS (app) vs 2,543 without',
+      summary: 'A counter row is a lock that every sale of that SKU must take.',
+      steps: [
+        {
+          title: 'Trigger, everyone sells variant 49',
+          note: 'pgbench, 8 clients, 8 s, one INSERT per transaction. The trigger\'s UPDATE locks row 49 until commit, including the WAL flush, so transactions queue: 621 TPS (median of 5 rounds; 88–1,173). Same trigger with random SKUs: 2,395 TPS; no trigger: 2,543 TPS.',
+          active: ['w', 'lines', 'trg', 'ctr'],
+          edges: ['w-lines', 'lines-trg', 'trg-ctr'],
+          subs: { ctr: '✗ row 49: 621 TPS' },
+        },
+        {
+          title: 'Application code, same transaction',
+          note: 'BEGIN; INSERT …; UPDATE sku_sales SET units = units + 1 WHERE variant_id = 49; COMMIT; as four client round trips: 295 TPS (127–1,152). The row lock is now held across round trips, longer than inside a trigger.',
+          code: "BEGIN;\nINSERT INTO new_lines VALUES (nextval('new_lines_seq'), 1, 49, 1, 100000);\nUPDATE sku_sales SET units = units + 1 WHERE variant_id = 49;\nCOMMIT;",
+          active: ['w', 'lines', 'ctr'],
+          edges: ['w-lines'],
+          subs: { ctr: '✗ row 49: 295 TPS' },
+        },
+        {
+          title: 'Read-modify-write in the application',
+          note: 'SELECT units …; then UPDATE … SET units = <value read> + 1, 8 clients × 500: final value 506 and 507 instead of 4,000. With SET units = units + 1: 4,000 both times. A lost update (Transactions Session 2).',
+          code: "SELECT units FROM sku_sales WHERE variant_id = 49 \\gset\nUPDATE sku_sales SET units = :units + 1 WHERE variant_id = 49;   -- loses updates",
+          active: ['w', 'ctr'],
+          subs: { ctr: '✗ 506 of 4,000' },
+        },
+      ],
+    },
+    {
+      title: 'A forgotten path and the reconciliation',
+      path: 'checkout ✓ updates counter → CSV import ✗ skips it → 5,000 SKUs drift → reconciliation ✓ finds them in 112 ms → repair 94 ms',
+      summary: 'Application-maintained copies are only as good as the least careful write path.',
+      steps: [
+        {
+          title: 'Two write paths',
+          note: 'Inside one transaction (rolled back afterwards): 1,000 orders through the checkout code, which bumps sku_sales; then 5,000 orders backfilled from a marketplace CSV by a script that inserts orders and lines only.',
+          active: ['w', 'lines', 'ctr'],
+          edges: ['w-lines'],
+          subs: { ctr: '✗ 5,000 rows behind' },
+        },
+        {
+          title: 'Reconcile and repair',
+          note: 'drifted_skus 5000, missing_units 5000, in 112 ms (aggregating 1M lines). The repair UPDATE … FROM the same aggregate: 94 ms. Run it on a schedule and alert when it finds anything: a non-zero result means some path is broken.',
+          code: "SELECT count(*) AS drifted_skus, sum(t.units - s.units) AS missing_units\nFROM sku_sales s\nJOIN (SELECT variant_id, sum(qty) AS units FROM order_lines GROUP BY variant_id) t USING (variant_id)\nWHERE s.units <> t.units;",
+          active: ['ctr', 'chk'],
+          edges: ['ctr-chk'],
+          subs: { chk: '✓ 5,000 found, 112 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Scheduled rebuild',
+      path: 'REFRESH ✓ 458–471 ms, reader ✗ blocked 610 ms → REFRESH CONCURRENTLY ✓ 647–852 ms, reader ✓ 4 ms',
+      summary: 'Cannot drift past the next run; the question is what readers see during it.',
+      steps: [
+        {
+          title: 'Plain REFRESH',
+          note: 'Recomputes the 60,000 rows from 1M lines and swaps them in under an ACCESS EXCLUSIVE lock. A dashboard query started 0.15 s into the refresh waited and returned after 609.6 ms.',
+          code: 'REFRESH MATERIALIZED VIEW monthly_sku_sales;',
+          active: ['lines', 'mv', 'reader'],
+          edges: ['lines-mv', 'reader-mv'],
+          subs: { mv: 'rebuilt, 458–471 ms', reader: '✗ waited 610 ms' },
+        },
+        {
+          title: 'REFRESH CONCURRENTLY',
+          note: 'Requires a unique index on the view. Computes the new result, diffs it against the old one and applies only the changes, with a lock that allows reads: 647–852 ms, and the same reader returned in 4.3 ms. Between refreshes the view is as old as the last run; the reconciliation is the refresh itself.',
+          code: 'REFRESH MATERIALIZED VIEW CONCURRENTLY monthly_sku_sales;',
+          active: ['lines', 'mv', 'reader', 'chk'],
+          edges: ['lines-mv', 'reader-mv', 'mv-chk'],
+          subs: { mv: 'rebuilt, 647–852 ms', reader: '✓ 4 ms', chk: 'stale until next run' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MySQL InnoDB
+
+<Flow
+  title="MySQL: row triggers and rebuild by swap"
+  height={360}
+  nodes={[
+    { id: 'w', label: 'Writers', sub: '8 clients / bulk', x: 20, y: 20, w: 200 },
+    { id: 'lines', label: 'new_lines', sub: 'InnoDB', x: 300, y: 20, w: 200 },
+    { id: 'ctr', label: 'sku_sales', sub: 'counter rows', x: 580, y: 20, w: 200 },
+    { id: 'new', label: 'monthly_sku_sales_new', sub: 'built aside', x: 300, y: 180, w: 220 },
+    { id: 'sum', label: 'monthly_sku_sales', sub: 'what readers query', x: 580, y: 180, w: 200 },
+    { id: 'reader', label: 'Dashboard reader', sub: 'SELECT COUNT(*)', x: 580, y: 290, w: 200 },
+  ]}
+  edges={[
+    { id: 'w-lines', from: 'w', to: 'lines', label: 'INSERT' },
+    { id: 'lines-ctr', from: 'lines', to: 'ctr', label: 'trigger' },
+    { id: 'new-sum', from: 'new', to: 'sum', label: 'RENAME' },
+    { id: 'reader-sum', from: 'reader', to: 'sum' },
+    { id: 'w-new', from: 'w', to: 'new', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Row triggers only',
+      path: '100,000 rows → FOR EACH ROW ✓ 1,467 ms vs 415 ms → 8 clients, hot SKU ✗ 277 TPS vs 1,884',
+      summary: 'No statement-level triggers, so bulk loads pay per row.',
+      steps: [
+        {
+          title: 'Bulk insert',
+          note: 'INSERT … SELECT of 100,000 lines: no trigger 295–919 ms (median 415); row trigger updating sku_sales 1,045–1,828 ms (median 1,467); row trigger with INSERT … ON DUPLICATE KEY UPDATE into a daily summary 959–2,350 ms (median 1,181). MySQL triggers are always FOR EACH ROW.',
+          code: "CREATE TRIGGER t AFTER INSERT ON new_lines FOR EACH ROW\n  UPDATE sku_sales SET units = units + NEW.qty WHERE variant_id = NEW.variant_id;",
+          active: ['w', 'lines', 'ctr'],
+          edges: ['w-lines', 'lines-ctr'],
+          subs: { ctr: '✓ 1,467 ms per 100k' },
+        },
+        {
+          title: '8 clients, autocommit inserts',
+          note: '8 × 500 single-row transactions. No trigger: 1,884 TPS with random SKUs, 1,131 with one SKU (inserts into the same leaf of the variant_id index). Trigger: 1,133 TPS random, 277 TPS on one SKU. Application code (START TRANSACTION; INSERT; UPDATE; COMMIT) on one SKU: 317 TPS. Medians of 3 rounds.',
+          active: ['w', 'lines', 'ctr'],
+          edges: ['w-lines', 'lines-ctr'],
+          subs: { ctr: '✗ hot row: 277 TPS' },
+        },
+      ],
+    },
+    {
+      title: 'Rebuild: TRUNCATE vs swap',
+      path: 'TRUNCATE + INSERT → reader ✗ 0 rows for the whole rebuild → build aside + RENAME ✓ 913–1,249 ms, reader sees old or new',
+      summary: 'TRUNCATE is DDL: it commits immediately, so readers see an empty table.',
+      steps: [
+        {
+          title: 'TRUNCATE, then INSERT … SELECT',
+          note: 'Six reader queries during the rebuild all returned COUNT(*) = 0; afterwards 60,000. TRUNCATE TABLE causes an implicit commit, so the empty state is visible to everyone.',
+          code: 'TRUNCATE monthly_sku_sales;\nINSERT INTO monthly_sku_sales SELECT … GROUP BY 1, 2;',
+          active: ['reader', 'sum'],
+          edges: ['reader-sum'],
+          subs: { sum: 'emptied, then refilled', reader: '✗ 0 rows' },
+        },
+        {
+          title: 'Build aside, swap names',
+          note: 'CREATE TABLE … LIKE, INSERT … SELECT into it, then one RENAME TABLE that swaps both names atomically: 913–1,249 ms in total. DELETE + INSERT inside one transaction also keeps readers consistent (MVCC) but took 1,088–2,364 ms and generates undo for 60,000 rows.',
+          code: 'RENAME TABLE monthly_sku_sales TO monthly_sku_sales_old,\n             monthly_sku_sales_new TO monthly_sku_sales;\nDROP TABLE monthly_sku_sales_old;',
+          active: ['w', 'new', 'sum', 'reader'],
+          edges: ['w-new', 'new-sum', 'reader-sum'],
+          subs: { new: '✓ 60,000 rows', reader: '✓ old or new' },
+        },
+      ],
+    },
+  ]}
+/>
+
+The MySQL reconciliation (same query as in PostgreSQL) found the same 5,000 drifted SKUs after the bypassing import, in 1,697 ms: the aggregate over `order_lines` goes through the `variant_id` index with a clustered lookup per line (Concept 4).
+
+## MongoDB
+
+<Flow
+  title="MongoDB: no triggers on a standalone server"
+  height={330}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'checkout code', x: 20, y: 20, w: 200 },
+    { id: 'orders', label: 'new_orders', sub: 'insertOne', x: 300, y: 20, w: 200 },
+    { id: 'ctr', label: 'sku_sales', sub: '$inc', x: 580, y: 20, w: 200 },
+    { id: 'cs', label: 'Change stream', sub: 'db.orders.watch()', x: 20, y: 200, w: 200 },
+    { id: 'sum', label: 'monthly_sku_sales', sub: '$out / $merge', x: 300, y: 200, w: 200 },
+  ]}
+  edges={[
+    { id: 'app-orders', from: 'app', to: 'orders', label: 'write 1' },
+    { id: 'orders-ctr', from: 'orders', to: 'ctr', label: 'write 2' },
+    { id: 'app-cs', from: 'app', to: 'cs' },
+    { id: 'orders-sum', from: 'orders', to: 'sum', label: 'rebuild' },
+  ]}
+  cases={[
+    {
+      title: 'Application: insert, then $inc',
+      path: 'insertOne ✓ → $inc ✓ separate write → hot document ✓ no lost increments → crash between ✗ counter behind',
+      summary: 'Correct under concurrency, not atomic with the order.',
+      steps: [
+        {
+          title: 'Two writes per order',
+          note: '5,000 orders from one client: 780–1,191 ms inserts only, 1,888–2,156 ms with the $inc. 4 clients × 5,000: inserts 2.1–3.0 s per client; $inc on one hot SKU 3.4–4.9 s; on random SKUs 3.9–5.5 s. The hot document did not slow things down: each $inc holds the document only for its own write.',
+          code: "db.new_orders.insertOne({ _id: id, lines: [{ variant_id: v, qty: 1, unit_price: NumberDecimal('100000') }], … })\ndb.sku_sales.updateOne({ _id: v }, { $inc: { units: 1 } })",
+          active: ['app', 'orders', 'ctr'],
+          edges: ['app-orders', 'orders-ctr'],
+          subs: { ctr: '✓ 120,030 of 120,030' },
+        },
+        {
+          title: 'What it cannot do here',
+          note: "Without a replica set there are no multi-document transactions (the driver: 'This MongoDB deployment does not support retryable writes…'; the server: 'IllegalOperation - Transaction numbers are only allowed on a replica set member or mongos'), so a crash between write 1 and write 2 leaves the counter behind. Reconcile it with the same aggregation that builds the summary.",
+          active: ['orders', 'ctr'],
+          edges: ['orders-ctr'],
+          subs: { ctr: '✗ not atomic with order' },
+        },
+      ],
+    },
+    {
+      title: 'Change stream or scheduled rebuild',
+      path: 'watch() ✗ Location40573 on a standalone → $out ✓ 2.1–2.5 s full rebuild → $merge ✓ 279–320 ms per month',
+      summary: 'A trigger-like feed needs a replica set; a rebuild needs only an aggregation.',
+      steps: [
+        {
+          title: 'Change stream',
+          note: "db.orders.watch() → Location40573 - The $changeStream stage is only supported on replica sets. On a replica set, a consumer could update counters from the stream after each commit (Replication Session 7), with lag instead of a lock.",
+          code: 'db.orders.watch()',
+          active: ['app', 'cs'],
+          edges: ['app-cs'],
+          subs: { cs: '✗ needs a replica set' },
+        },
+        {
+          title: 'Rebuild on a schedule',
+          note: '$out rebuilds the whole summary in 2,100–2,495 ms and replaces the collection when it finishes; $merge recomputes one month in 279–320 ms (Concept 4).',
+          active: ['orders', 'sum'],
+          edges: ['orders-sum'],
+          subs: { sum: '✓ 2.1–2.5 s full' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Choosing
+
+| Copy | Staleness budget | Rule that fits |
+|---|---|---|
+| Stock on hand per SKU | 0 (overselling) | same transaction: trigger or application code with `SET x = x - n`, conditional on `x >= n` |
+| Units sold per SKU (rankings) | minutes | statement trigger in PostgreSQL, or a rebuild every few minutes; avoid a row-per-sale counter on hot SKUs |
+| Month × SKU summary | an hour | `REFRESH … CONCURRENTLY`, build-and-`RENAME`, or `$merge` of the open month |
+| Anything above | n/a | a reconciliation query on a schedule, with an alert |
+
+<Pitfall>
+A counter row on a hot key turns a scalable insert into a queue. During a flash sale every order for the promoted SKU updates the same `sku_sales` row; in the lab that cut throughput by 4× (PostgreSQL, 621 vs 2,543 TPS) to 7× (MySQL, 277 vs 1,884), and application code holding the lock across round trips was worse still. For hot counters, accumulate per order and fold them in later (a statement trigger, a rebuild, or several counter rows per SKU summed on read), and keep same-transaction counters for values that must never be stale, such as stock.
+</Pitfall>
+
+## Real-world scenario: the 11.11 sale
+
+At midnight on 11.11 a seller's top SKU receives hundreds of orders a minute across Shopee, TikTok Shop and Lazada. Stock must be exact, the ranking on the seller dashboard may be a few minutes old, and the monthly report can wait until morning. Stock: one row per SKU per warehouse, decremented in the order transaction with `UPDATE stock SET on_hand = on_hand - :n WHERE sku = :s AND on_hand >= :n` (zero rows updated means sold out). Ranking: rebuilt every 2 minutes from the last hour's orders. Report: nightly rebuild. A reconciliation query after the sale compares all three with `order_lines`. Session 4 covers the stock model.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Transactions Session 2, Concept 4](/blogs/databases/transactions/session-2-anomalies/concept-4-lost-updates) | The read-modify-write counter is a lost update |
+| [Transactions Session 5, Concept 1](/blogs/databases/transactions/session-5-locks-and-indexes/concept-1-row-and-table-locks) | Why a hot row serializes writers |
+| [Replication Session 7, Concept 4](/blogs/databases/replication/session-7-logical-replication-cdc/concept-4-mongodb-change-streams) | Change streams and logical decoding as a way to maintain copies asynchronously |
+
+## Key takeaways
+
+1. Row triggers cost per row: 2,144 vs 364 ms for 100,000 lines in PostgreSQL, 1,467 vs 415 ms in MySQL. A PostgreSQL statement trigger with a transition table cost nothing extra.
+2. A counter updated in the writer's transaction serializes writers on hot keys: 4–7× fewer transactions per second here.
+3. Application-maintained copies drift through forgotten paths (5,000 SKUs) and read-modify-write races (506 of 4,000 kept); reconcile on a schedule.
+4. Rebuilds cannot drift for long; choose a method readers do not notice: `REFRESH CONCURRENTLY`, build-and-`RENAME`, never `TRUNCATE` + `INSERT`.
+
+## Check questions
+
+1. Why was the statement-level trigger as fast as no trigger at all?
+2. With a trigger, 8 clients reached 2,395 TPS on random SKUs but 621 TPS on one SKU. What were they waiting for?
+3. Why did the application version of the hot counter (295 TPS) do worse than the trigger (621 TPS)?
+4. The read-modify-write counter ended at 506 instead of 4,000. Give two fixes.
+5. Why did MySQL readers see an empty summary during `TRUNCATE` + `INSERT`, and what should the rebuild do instead?
+6. On a standalone MongoDB server, how would you keep `sku_sales` correct, and how would you detect drift?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-1-normalization/concept-5-keeping-copies-correct/answers">Worked answers to Q1–Q6</DeepDive>
