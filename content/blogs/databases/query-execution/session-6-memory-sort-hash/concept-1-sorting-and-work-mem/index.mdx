@@ -1,0 +1,280 @@
+---
+title: "Concept 1: Sorting and work_mem"
+description: "PostgreSQL gives every Sort node up to work_mem. A 1M-row sort that needs 63,639 kB ran as an in-memory quicksort at 64MB and as an external merge at anything up to 32MB: 977 runs and 4 merge passes at 64kB, 4 runs and one merge at 16MB. Measured times (median of 5) were 429 ms at 64kB and 301–329 ms from 16MB up, so the spill itself was cheap here. Top-N heapsort kept LIMIT 10 in 25 kB, but LIMIT 50,000 at 4MB fell back to a full external sort (442 ms vs 187 ms at 8MB). log_temp_files shows every temp file."
+type: "concept"
+tags: ["query-execution", "planner", "work-mem", "sort", "postgresql"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/runtime-config-resource.html#GUC-WORK-MEM"
+  - "https://www.postgresql.org/docs/17/runtime-config-logging.html#GUC-LOG-TEMP-FILES"
+  - "https://www.postgresql.org/docs/17/runtime-config-developer.html#GUC-TRACE-SORT"
+  - "https://www.postgresql.org/docs/17/using-explain.html"
+  - "https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/utils/sort/tuplesort.c"
+---
+
+<Tldr>
+A **Sort** node may use up to `work_mem` (default 4MB) before it spills. If every row fits, PostgreSQL sorts in memory (**quicksort**). If not, it sorts memory-sized chunks, writes each as a **run** to a temp file, and merges the runs (**external merge**). Sorting 1,000,000 `orders` rows by `amount, id` needed **63,639 kB** in memory: at `work_mem = 64MB` it was a quicksort, at 32MB and below an external merge (977 runs and 4 merge passes at 64kB, 4 runs and one merge at 16MB). Spilling was cheaper than you might think: 429 ms at 64kB, 301 ms at 16MB, 329 ms in memory (median of 5). With `LIMIT`, a **top-N heapsort** keeps only N rows: LIMIT 10 used 25 kB, but LIMIT 50,000 at 4MB did not fit and became a full external sort, **442 ms vs 187 ms** at 8MB. `log_temp_files = 0` logs every temp file.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| `work_mem` | Memory one sort or hash operation may use before writing to temp files; default 4MB, settable per session (`SET work_mem = '64MB'`) |
+| Quicksort | In-memory sort: all rows fit in `work_mem`. EXPLAIN: `Sort Method: quicksort  Memory: N kB` |
+| Run | A sorted chunk of rows, as many as fit in `work_mem`, written to a temp file |
+| External merge | Sort by runs, then merge them. EXPLAIN: `Sort Method: external merge  Disk: N kB` |
+| Merge pass | One round of merging runs into fewer, longer runs; the last merge streams rows to the parent node |
+| Top-N heapsort | With `LIMIT N` above a sort: keep a heap of the best N rows only. EXPLAIN: `Sort Method: top-N heapsort` |
+| `temp read / written` | In `EXPLAIN (BUFFERS)`: 8 kB blocks read from and written to temp files |
+| `log_temp_files` | Log every temp file at least this size (0 = all) when it is deleted; superuser, settable per session |
+| **✓ / ✗** | Fits in memory / does not fit (spills) |
+
+## The lab
+
+All numbers come from database `qe56` (setup in the [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab)) with `SET max_parallel_workers_per_gather = 0`, so each plan has one Sort node and no workers. The query sorts three columns of every order:
+
+```sql
+SET max_parallel_workers_per_gather = 0;
+SET work_mem = '4MB';                    -- then 64kB, 1MB, 16MB, 32MB, 64MB, 256MB
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, customer_id, amount FROM orders ORDER BY amount, id;
+```
+
+`EXPLAIN ANALYZE` runs the sort but does not send the rows to the client, so the times are the server's work. The server is shared with other databases: each time is the median of 5 runs.
+
+## One Sort node, three amounts of memory
+
+<Flow
+  title="PostgreSQL: sorting 1,000,000 orders at different work_mem values"
+  height={340}
+  nodes={[
+    { id: 'q', label: 'Query', sub: 'ORDER BY amount, id', x: 20, y: 20, w: 180 },
+    { id: 'plan', label: 'Planner', sub: 'sort cost depends on work_mem', x: 290, y: 20, w: 220 },
+    { id: 'scan', label: 'Seq Scan orders', sub: '1,000,000 rows', x: 580, y: 20, w: 200 },
+    { id: 'heap', label: 'Top-N heap', sub: 'only with LIMIT', x: 20, y: 150, w: 180 },
+    { id: 'mem', label: 'Sort memory', sub: 'up to work_mem', x: 580, y: 150, w: 200 },
+    { id: 'out', label: 'Sorted output', sub: 'to the client', x: 20, y: 280, w: 180 },
+    { id: 'merge', label: 'Merge passes', sub: 'runs → fewer runs', x: 290, y: 280, w: 220 },
+    { id: 'tmp', label: 'Temp files', sub: 'base/pgsql_tmp', x: 580, y: 280, w: 200 },
+  ]}
+  edges={[
+    { id: 'q-plan', from: 'q', to: 'plan' },
+    { id: 'plan-scan', from: 'plan', to: 'scan' },
+    { id: 'scan-mem', from: 'scan', to: 'mem' },
+    { id: 'scan-heap', from: 'scan', to: 'heap', quiet: true },
+    { id: 'heap-out', from: 'heap', to: 'out', quiet: true },
+    { id: 'mem-out', from: 'mem', to: 'out', quiet: true },
+    { id: 'mem-tmp', from: 'mem', to: 'tmp', label: 'spill' },
+    { id: 'tmp-merge', from: 'tmp', to: 'merge' },
+    { id: 'merge-out', from: 'merge', to: 'out' },
+  ]}
+  cases={[
+    {
+      title: 'work_mem 64MB: quicksort in memory',
+      path: 'planner cost 122,260 → sort memory ✓ fits (63,639 kB) → no temp files → 329 ms',
+      summary: 'Every row fits, so the whole input is sorted at once.',
+      steps: [
+        {
+          title: 'Plan',
+          note: 'The planner knows the input (1,000,000 rows × 18 bytes wide) fits in 64MB and costs the sort as in-memory: Sort cost 119,759.84..122,259.84.',
+          code: "SET work_mem = '64MB';\nEXPLAIN (ANALYZE, BUFFERS) SELECT id, customer_id, amount FROM orders ORDER BY amount, id;",
+          active: ['q', 'plan', 'scan'],
+          edges: ['q-plan', 'plan-scan'],
+          subs: { plan: 'Sort cost 122,260' },
+        },
+        {
+          title: 'Sort in memory',
+          note: 'All 1,000,000 rows are read into memory and quicksorted. Sort Method: quicksort  Memory: 63639kB. No temp reads or writes in BUFFERS.',
+          active: ['scan', 'mem'],
+          edges: ['scan-mem'],
+          subs: { mem: '✓ quicksort, 63,639 kB' },
+        },
+        {
+          title: 'Return rows',
+          note: 'Execution time 329 ms (median of 5). At 256MB the sort used the same 63,639 kB and was no faster: memory beyond what the sort needs is not used.',
+          active: ['mem', 'out'],
+          edges: ['mem-out'],
+          subs: { out: '✓ 329 ms' },
+        },
+      ],
+    },
+    {
+      title: 'work_mem 4MB: external merge, 16 runs',
+      path: 'planner cost 142,770 → sort memory ✗ full → 16 runs to temp files → 2 merge passes → 320 ms',
+      summary: 'The default setting. The sort spills, but the merge is short.',
+      steps: [
+        {
+          title: 'Plan',
+          note: 'Same plan shape; the planner adds the cost of writing and reading runs: Sort cost 140,269.84..142,769.84.',
+          code: "SET work_mem = '4MB';",
+          active: ['q', 'plan', 'scan'],
+          edges: ['q-plan', 'plan-scan'],
+          subs: { plan: 'Sort cost 142,770' },
+        },
+        {
+          title: 'Fill memory, sort, write a run',
+          note: 'Each time 4MB is full, the rows in memory are quicksorted and written as one run. trace_sort logged 16 runs.',
+          active: ['scan', 'mem', 'tmp'],
+          edges: ['scan-mem', 'mem-tmp'],
+          subs: { mem: '✗ full 16 times', tmp: '16 runs, 7,113 blocks' },
+        },
+        {
+          title: 'Merge',
+          note: 'One merge pass turns 16 runs into 2, and the final 2-way merge streams rows to the client. Sort Method: external merge  Disk: 28424kB; temp read=7098 written=7113. The temp file: size 29,106,176 bytes. Execution 320 ms (median of 5).',
+          active: ['tmp', 'merge', 'out'],
+          edges: ['tmp-merge', 'merge-out'],
+          subs: { merge: '16 → 2 → output', out: '✗ spilled, 320 ms' },
+        },
+      ],
+    },
+    {
+      title: 'work_mem 64kB: external merge, 977 runs',
+      path: 'planner cost 204,300 → sort memory ✗ full → 977 runs → 4 merge passes → 429 ms',
+      summary: 'Tiny memory means tiny runs and many merge passes over the same data.',
+      steps: [
+        {
+          title: 'Many small runs',
+          note: 'trace_sort: 977 runs of about 1,000 rows each. The planner priced this in: Sort cost 201,799.84..204,299.84.',
+          code: "SET work_mem = '64kB';",
+          active: ['q', 'plan', 'scan', 'mem', 'tmp'],
+          edges: ['q-plan', 'plan-scan', 'scan-mem', 'mem-tmp'],
+          subs: { plan: 'Sort cost 204,300', mem: '✗ full 977 times', tmp: '977 runs' },
+        },
+        {
+          title: 'Merge, merge, merge',
+          note: 'Merge passes 977 → 163 → 28 → 5 → output. Every pass rewrites the data: temp written=15161 blocks (118 MB) for a 28 MB result. Execution 429 ms (median of 5).',
+          active: ['tmp', 'merge', 'out'],
+          edges: ['tmp-merge', 'merge-out'],
+          subs: { tmp: '15,161 blocks written', merge: '4 passes', out: '✗ 429 ms' },
+        },
+      ],
+    },
+    {
+      title: 'With LIMIT: top-N heapsort',
+      path: 'LIMIT 10: heap ✓ 25 kB → 69 ms; LIMIT 50,000 at 4MB: heap ✗ too big → external merge → 442 ms',
+      summary: 'A heap of N rows replaces the full sort, as long as the heap itself fits.',
+      steps: [
+        {
+          title: 'LIMIT 10: keep the ten best',
+          note: 'Each scanned row is compared with the worst row in a 10-row heap and either replaces it or is dropped. Sort Method: top-N heapsort  Memory: 25kB. 69 ms (median of 5), most of it the scan.',
+          code: 'SELECT id, customer_id, amount FROM orders ORDER BY amount, id LIMIT 10;',
+          active: ['q', 'plan', 'scan', 'heap', 'out'],
+          edges: ['q-plan', 'plan-scan', 'scan-heap', 'heap-out'],
+          subs: { heap: '✓ 10 rows, 25 kB', out: '✓ 69 ms' },
+        },
+        {
+          title: 'LIMIT 50,000 at 4MB',
+          note: 'The heap for 50,000 rows needs about 7.5 MB, more than 4MB. The executor falls back to a full sort of all 1,000,000 rows: external merge, Disk 28392kB, 442 ms. The plan cost was the same as at 8MB (Limit 103,150.20..103,275.20): the planner assumed the heap would fit.',
+          code: 'SELECT id, customer_id, amount FROM orders ORDER BY amount, id LIMIT 50000;',
+          active: ['scan', 'heap', 'mem', 'tmp', 'merge', 'out'],
+          edges: ['scan-mem', 'mem-tmp', 'tmp-merge', 'merge-out'],
+          subs: { heap: '✗ needs 7.5 MB', mem: '✗ full sort', out: '✗ 442 ms' },
+        },
+        {
+          title: 'LIMIT 50,000 at 8MB',
+          note: 'Now the heap fits: Sort Method: top-N heapsort  Memory: 7526kB, 187 ms (median of 5). Same query, same plan, 2.4 times faster.',
+          code: "SET work_mem = '8MB';",
+          active: ['scan', 'heap', 'out'],
+          edges: ['scan-heap', 'heap-out'],
+          subs: { heap: '✓ 7,526 kB', out: '✓ 187 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Measured: one sort at seven work_mem values
+
+| `work_mem` | Sort Method | Runs (`trace_sort`) | Merge passes | Temp blocks written | Sort cost (total) | Execution, median of 5 |
+|---|---|---|---|---|---|---|
+| 64kB | external merge, Disk 28,416 kB | 977 | 4 | 15,161 | 204,300 | 429 ms |
+| 1MB | external merge, Disk 28,376 kB | 66 | 3 | 10,704 | 183,790 | 353 ms |
+| 4MB (default) | external merge, Disk 28,424 kB | 16 | 2 | 7,113 | 142,770 | 320 ms |
+| 16MB | external merge, Disk 28,368 kB | 4 | 1 | 3,549 | 142,770 | **301 ms** |
+| 32MB | external merge, Disk 28,360 kB | 2 | 1 | 3,546 | 142,770 | 319 ms |
+| 64MB | quicksort, Memory 63,639 kB | 0 | 0 | 0 | 122,260 | 329 ms |
+| 256MB | quicksort, Memory 63,639 kB | 0 | 0 | 0 | 122,260 | no faster than 64MB |
+
+A second round of the same runs, under heavier load from other databases, gave 548 / 463 / 467 / 424 / 453 / 421 ms for 64kB / 1MB / 4MB / 16MB / 64MB / 256MB: the same picture. Only the smallest setting was clearly slower; from 1MB up the differences were within about 10%.
+
+Three things the table shows:
+
+1. **The disk size is the data, not the memory.** `Disk: 28 MB` is the size of the sorted data on disk, about half of the 63,639 kB the in-memory sort needs (memory holds a pointer and header per row). It does not shrink as `work_mem` grows; the number of runs and passes does.
+2. **Spilling was not a disaster here.** The external merge at 16MB beat the in-memory quicksort. Sorting 4 runs that each fit in CPU-friendly memory, then one merge, is about as fast as one big quicksort. On this laptop the temp files were small enough to stay in the operating system's page cache; we did not measure a server whose temp files go to a slow, busy disk, where the gap would be larger.
+3. **The planner prices the spill.** The sort cost rose from 122,260 to 204,300 as memory shrank. A higher sort cost can make a different plan win, for example an index scan that returns rows already in order.
+
+A text key behaved the same way: `SELECT * FROM orders ORDER BY sku, id` (Disk 62,752 kB external, Memory 93,040 kB in memory) took 636 ms at 1MB, 550 ms at 16MB and 655 ms in memory at 128MB (median of 5).
+
+## The memory threshold
+
+The sort needs 63,639 kB. At `work_mem = 62MB` it already ran as a quicksort (reporting 62,871 kB) and at 32MB it spilled. The `Memory` number is what the sort used, so it is the value to copy into `work_mem` if you want this sort in memory: read it once from `EXPLAIN ANALYZE` at a large setting, then set `work_mem` just above it **for that session or transaction only**:
+
+```sql
+BEGIN;
+SET LOCAL work_mem = '64MB';   -- only until COMMIT
+SELECT ... ORDER BY ...;
+COMMIT;
+```
+
+## Seeing temp files
+
+`EXPLAIN` is not always at hand. Two ways to catch spills in a running system:
+
+```sql
+SET log_temp_files = 0;            -- log every temp file; needs superuser (or SET privilege on it)
+SET client_min_messages = log;     -- also send LOG lines to this client (lab only)
+SET work_mem = '4MB';
+EXPLAIN (ANALYZE) SELECT id, customer_id, amount FROM orders ORDER BY amount, id;
+```
+
+```
+LOG:  temporary file: path "base/pgsql_tmp/pgsql_tmp59404.0", size 29106176
+```
+
+In production you set `log_temp_files` to a threshold (for example `'10MB'`) in the server configuration and read the server log; the line is followed by a `STATEMENT:` line with the query that created the file (seen in the container log: `docker logs idx-pg`). The cumulative counters are in `pg_stat_database.temp_files` and `temp_bytes` (Concept 2 shows them move).
+
+For the gory details, `SET trace_sort = on` logs every run and merge pass (the "Runs" and "Merge passes" columns above came from it).
+
+<Pitfall>
+`work_mem` is not a per-query or per-connection limit. Each Sort and each Hash node in a plan may use up to `work_mem` (hash nodes up to `work_mem × hash_mem_multiplier`, Concept 2), and each parallel worker gets its own (from the documentation). One query with three sorts and two workers can use 9 × `work_mem`. Raising it globally multiplies across every connection.
+</Pitfall>
+
+## Real-world scenario: a nightly export
+
+A marketplace exports yesterday's orders sorted by seller and time for 200 sellers' finance teams. The export query sorts a few million rows and takes minutes; `log_temp_files = '100MB'` shows a 2 GB temp file per run.
+
+| Option | Effect, from this page's measurements |
+|---|---|
+| `SET LOCAL work_mem = '2GB'` in the export job only | turns the external merge into a quicksort; from the table above, expect a small gain (16MB external was already as fast as in memory) but no temp file I/O |
+| Raise `work_mem` server-wide | every sort node in every connection may use it: unsafe |
+| Index on the sort key, or `LIMIT`/keyset pagination | removes or bounds the sort (see the [ORDER BY + LIMIT concept](/blogs/databases/indexing/session-4-composite-indexes/concept-4-order-by-limit)) |
+| Check `LIMIT` sizes | a LIMIT large enough to overflow the top-N heap becomes a full sort (442 ms vs 187 ms) |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) | Data and containers |
+| [ORDER BY + LIMIT with an index](/blogs/databases/indexing/session-4-composite-indexes/concept-4-order-by-limit) | The sort you avoid entirely |
+| Concept 2 | The same memory limit for hash joins and hash aggregates, where spilling costs more |
+| Concept 3 | MySQL's `sort_buffer_size` and the same experiment |
+
+## Key takeaways
+
+1. A Sort node uses up to `work_mem`; beyond that it writes sorted runs to temp files and merges them.
+2. `Sort Method` and `Memory`/`Disk` in `EXPLAIN ANALYZE` tell you which one happened; `Memory` is the size to set if you want it in memory.
+3. Measured, the spill cost little for a 1M-row sort (429 ms at 64kB, 301 ms at 16MB, 329 ms in memory); very small `work_mem` hurts most, through extra merge passes.
+4. Top-N heapsort keeps only N rows, but if the heap does not fit it becomes a full sort (442 ms vs 187 ms).
+5. `log_temp_files` and `pg_stat_database.temp_bytes` find spills without `EXPLAIN`; raise `work_mem` per session or transaction, not globally.
+
+## Check questions
+
+1. Why did `Disk:` stay at about 28 MB from 64kB to 32MB while the temp blocks written fell from 15,161 to 3,546?
+2. At what `work_mem` did the sort first run in memory, and how would you find that number for your own query?
+3. The 16MB external merge was faster than the 64MB quicksort. Give one reason, and a situation where you would expect the opposite.
+4. LIMIT 10 used 25 kB. Why did LIMIT 50,000 at 4MB take 442 ms, and why didn't the planner see it coming?
+5. A query has two Sort nodes and one Hash Join and runs with two parallel workers. What is the most memory it may use with `work_mem = 64MB` and the default `hash_mem_multiplier`?
+6. How do you find which statements spill in production without running `EXPLAIN` on each?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-6-memory-sort-hash/concept-1-sorting-and-work-mem/answers">Worked answers to Q1–Q6</DeepDive>

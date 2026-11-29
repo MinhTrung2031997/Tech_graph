@@ -1,0 +1,325 @@
+---
+title: "Concept 2: Hash joins, hash aggregates and hash_mem_multiplier"
+description: "Hash nodes in PostgreSQL may use work_mem × hash_mem_multiplier (default 2). Joining 2M order_items to 1M orders, the hash table needed 55,067 kB: 1 batch from work_mem 32MB, 8 batches at the default 4MB, 1,024 at 64kB (planned 512, doubled at run time). 2–32 batches cost nothing measurable; 1,024 batches cost 910 ms vs 582–690 ms. HashAggregate spills since PostgreSQL 13: 1M groups used 417,809 kB in memory at 256MB, 65 batches and 126 MB of disk at 4MB. The planner chose that spilling HashAggregate (cost 226,081) over Sort + GroupAggregate (365,242), which was faster (548 vs 730 ms)."
+type: "concept"
+tags: ["query-execution", "planner", "work-mem", "hash-join", "hash-aggregate", "postgresql"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/runtime-config-resource.html#GUC-HASH-MEM-MULTIPLIER"
+  - "https://www.postgresql.org/docs/17/using-explain.html"
+  - "https://www.postgresql.org/docs/13/release-13.html"
+  - "https://www.postgresql.org/docs/15/release-15.html"
+  - "https://www.postgresql.org/docs/17/monitoring-stats.html#MONITORING-PG-STAT-DATABASE-VIEW"
+---
+
+<Tldr>
+A **Hash** node (the build side of a hash join) and a **HashAggregate** may use `work_mem × hash_mem_multiplier` (default 4MB × 2 = 8MB). When the hash table does not fit, a hash join splits both inputs into **batches** written to temp files, and a HashAggregate (since PostgreSQL 13) writes rows for new groups to **partitions** and processes them later. Joining 2,000,000 `order_items` to 1,000,000 `orders`, the hash table needed **55,067 kB**: one batch from `work_mem = 32MB`, 8 at 4MB, **1,024 at 64kB** (planned 512, doubled at run time). 2 to 32 batches made no measurable difference (582–690 ms, median of 5); 1,024 batches took 910 ms. Grouping 2M items by order (1M groups) needed **417,809 kB** in memory; at 4MB it spilled into 65 batches and 126 MB of temp files. The planner preferred that spilling HashAggregate (cost 226,081) to Sort + GroupAggregate (365,242), which actually ran faster: **548 ms vs 730 ms**.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Hash memory | `work_mem × hash_mem_multiplier`: the limit for each Hash and HashAggregate node (default 4MB × 2.0 = 8MB) |
+| `hash_mem_multiplier` | Multiplier for hash nodes only; default 2.0 since PostgreSQL 15; settable per session |
+| Build side | The input loaded into the hash table (`Hash` node); the other input **probes** it |
+| Batch | One slice of a hash join by hash value. Batch 0 stays in memory; the other batches of both inputs go to temp files and are joined one at a time |
+| `Batches: N (originally M)` | The planner planned M batches; the executor had to double to N because the table was bigger than estimated |
+| Planned Partitions | HashAggregate: the number of spill partitions the planner expected; absent when it expected everything to fit |
+| `Batches` (HashAggregate) | Hash tables built in total: 1 = no spill; more = partitions were reloaded |
+| **✓ / ✗** | Fits in hash memory / spills (or: plan chosen / plan rejected) |
+
+## The lab
+
+Database `qe56` (setup in the [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab)), `SET max_parallel_workers_per_gather = 0` for one hash table per plan, median of 5 runs unless noted. The join sums revenue per channel; the planner builds the hash table on `orders` (the smaller input):
+
+```sql
+SET max_parallel_workers_per_gather = 0;
+SET work_mem = '4MB';
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT o.channel, sum(oi.qty * oi.price)
+FROM order_items oi JOIN orders o ON o.id = oi.order_id
+GROUP BY o.channel;
+```
+
+## Hash join batches
+
+<Flow
+  title="PostgreSQL: hash join of 2M order_items to 1M orders"
+  height={340}
+  nodes={[
+    { id: 'q', label: 'Query', sub: 'JOIN on order_id', x: 20, y: 20, w: 180 },
+    { id: 'plan', label: 'Planner', sub: 'join method by cost', x: 290, y: 20, w: 220 },
+    { id: 'alt', label: 'Rejected joins', sub: 'merge, nested loop', x: 580, y: 20, w: 200 },
+    { id: 'build', label: 'Seq Scan orders', sub: 'build side, 1M rows', x: 20, y: 150, w: 180 },
+    { id: 'ht', label: 'Hash table', sub: 'work_mem × 2', x: 290, y: 150, w: 220 },
+    { id: 'batch', label: 'Batch files', sub: 'temp files', x: 580, y: 150, w: 200 },
+    { id: 'probe', label: 'Scan order_items', sub: 'probe side, 2M rows', x: 20, y: 280, w: 180 },
+    { id: 'join', label: 'Hash Join', sub: 'probe each row', x: 290, y: 280, w: 220 },
+    { id: 'out', label: 'HashAggregate', sub: '3 channels', x: 580, y: 280, w: 200 },
+  ]}
+  edges={[
+    { id: 'q-plan', from: 'q', to: 'plan' },
+    { id: 'plan-alt', from: 'plan', to: 'alt' },
+    { id: 'plan-build', from: 'plan', to: 'build' },
+    { id: 'build-ht', from: 'build', to: 'ht' },
+    { id: 'ht-batch', from: 'ht', to: 'batch', label: 'spill' },
+    { id: 'probe-join', from: 'probe', to: 'join' },
+    { id: 'ht-join', from: 'ht', to: 'join' },
+    { id: 'batch-join', from: 'batch', to: 'join' },
+    { id: 'join-out', from: 'join', to: 'out' },
+  ]}
+  cases={[
+    {
+      title: 'work_mem 64MB: one batch',
+      path: 'planner: hash join ✓ cost 74,519 → hash table ✓ fits (55,067 kB) → probe 2M rows → 582 ms',
+      summary: 'Hash memory is 128MB; the whole build side fits.',
+      steps: [
+        {
+          title: 'Plan',
+          note: 'Hash Join cost 32,602.00..74,519.02: the planner expects the table to fit, so no batch I/O is costed.',
+          code: "SET work_mem = '64MB';",
+          active: ['q', 'plan'],
+          edges: ['q-plan'],
+          subs: { plan: '✓ hash join 74,519' },
+        },
+        {
+          title: 'Build',
+          note: 'All 1,000,000 orders (id, channel) go into one table. Buckets: 1048576  Batches: 1  Memory Usage: 55067kB.',
+          active: ['plan', 'build', 'ht'],
+          edges: ['plan-build', 'build-ht'],
+          subs: { ht: '✓ 1 batch, 55,067 kB' },
+        },
+        {
+          title: 'Probe',
+          note: 'Each order_items row looks up its order in memory. No temp reads or writes. 582 ms (median of 5).',
+          active: ['probe', 'join', 'ht', 'out'],
+          edges: ['probe-join', 'ht-join', 'join-out'],
+          subs: { out: '✓ 582 ms' },
+        },
+      ],
+    },
+    {
+      title: 'work_mem 4MB: eight batches',
+      path: 'planner: hash ✓ 107,723 vs merge ✗ 401,600 vs nested loop ✗ 973,055 → hash table ✗ 8 batches → 660 ms',
+      summary: 'The default. A hash join with batches is still far cheaper than the alternatives.',
+      steps: [
+        {
+          title: 'Plan, and what was rejected',
+          note: 'Hash Join total cost 107,723 (batch I/O included). Disabling it in the session showed the alternatives: Merge Join 401,600 (needs a sort of 2M rows), Nested Loop with the primary key 973,055.',
+          code: 'SET enable_hashjoin = off;  -- diagnosis only\nEXPLAIN SELECT ...;',
+          active: ['q', 'plan', 'alt'],
+          edges: ['q-plan', 'plan-alt'],
+          subs: { plan: '✓ hash join 107,723', alt: '✗ 401,600 / 973,055' },
+        },
+        {
+          title: 'Build in 8 batches',
+          note: 'Hash memory 8MB. Orders whose hash falls in batch 0 stay in memory; the other 7/8 go to temp files. Buckets: 262144  Batches: 8  Memory Usage: 7912kB; temp written=3843 blocks by the Hash node.',
+          active: ['plan', 'build', 'ht', 'batch'],
+          edges: ['plan-build', 'build-ht', 'ht-batch'],
+          subs: { ht: '✗ 8 batches, 7,912 kB', batch: '7 batches of each input' },
+        },
+        {
+          title: 'Probe, then the batches one by one',
+          note: 'Probe rows for batch 0 join at once; the rest are written to their batch file. Then each batch is loaded and joined. temp read=13251 written=13251 blocks. 660 ms (median of 5).',
+          active: ['probe', 'join', 'ht', 'batch', 'out'],
+          edges: ['probe-join', 'ht-join', 'batch-join', 'join-out'],
+          subs: { out: '✗ spilled, 660 ms' },
+        },
+      ],
+    },
+    {
+      title: 'work_mem 64kB: batches doubled at run time',
+      path: 'planned 512 batches → hash table ✗ still too big → doubled to 1,024 → 23,546 temp blocks each way → 910 ms',
+      summary: 'Too many batches: each one is a small table, and every row is written and read again.',
+      steps: [
+        {
+          title: 'Build overflows its plan',
+          note: 'Hash memory 128 kB. Planned 512 batches; a batch still overflowed, so the executor doubled the count. Buckets: 4096 (originally 4096)  Batches: 1024 (originally 512)  Memory Usage: 124kB.',
+          code: "SET work_mem = '64kB';",
+          active: ['q', 'plan', 'build', 'ht', 'batch'],
+          edges: ['q-plan', 'plan-build', 'build-ht', 'ht-batch'],
+          subs: { ht: '✗ 1,024 batches, 124 kB', batch: '1,023 files per input' },
+        },
+        {
+          title: 'Join 1,024 batches',
+          note: 'temp read=23546 written=23546 blocks, about 184 MB each way. 910 ms (median of 5): 1.5 times the 8-batch run.',
+          active: ['probe', 'join', 'batch', 'out'],
+          edges: ['probe-join', 'batch-join', 'join-out'],
+          subs: { out: '✗ 910 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| `work_mem` | Hash memory (× 2) | Buckets | Batches | Memory Usage | Temp blocks written | Median of 5 |
+|---|---|---|---|---|---|---|
+| 64kB | 128kB | 4,096 | 1,024 (originally 512) | 124 kB | 23,546 | **910 ms** |
+| 1MB | 2MB | 65,536 | 32 | 1,982 kB | 14,693 | 622 ms |
+| 4MB | 8MB | 262,144 | 8 | 7,912 kB | 13,251 | 660 ms |
+| 16MB | 32MB | 1,048,576 | 2 | 31,640 kB | 7,566 | 690 ms |
+| 32MB | 64MB | 1,048,576 | 1 | 55,067 kB | 0 | 625 ms |
+| 64MB | 128MB | 1,048,576 | 1 | 55,067 kB | 0 | 582 ms |
+
+And `hash_mem_multiplier` at `work_mem = 4MB`, the knob that raises memory for hash nodes only:
+
+| `hash_mem_multiplier` | Hash memory | Batches | Memory Usage | Median of 5 |
+|---|---|---|---|---|
+| 1 (the pre-15 default) | 4MB | 16 | 3,961 kB | 654 ms |
+| 2 (default) | 8MB | 8 | 7,912 kB | 651 ms |
+| 4 | 16MB | 4 | 15,805 kB | 667 ms |
+| 8 | 32MB | 2 | 31,640 kB | 660 ms |
+
+The multiplier works exactly as advertised (each doubling halves the batches), but on this laptop going from 16 batches to 2 changed nothing measurable: the run-to-run noise (about ±50 ms) was bigger. Only the extreme case, 1,024 batches, was clearly slower. As in Concept 1, the temp files stayed in the operating system's cache; the slow-disk case was not measured.
+
+## HashAggregate spill (PostgreSQL 13+)
+
+Before PostgreSQL 13 a HashAggregate could not spill: if the planner underestimated the number of groups, the hash table simply grew past `work_mem` (from the documentation and the release notes). Since 13 it writes rows for groups that do not fit to partitions and aggregates them in later passes. Grouping 2,000,000 items by order shows what is at stake: in memory, 1,000,000 groups took **417,809 kB**, 51 times the default hash memory.
+
+<Flow
+  title="PostgreSQL: GROUP BY order_id over 2M order_items"
+  height={340}
+  nodes={[
+    { id: 'q', label: 'Query', sub: 'GROUP BY order_id', x: 20, y: 20, w: 180 },
+    { id: 'plan', label: 'Planner', sub: '978,093 groups estimated', x: 290, y: 20, w: 220 },
+    { id: 'alt', label: 'Sort + GroupAggregate', sub: 'the other strategy', x: 580, y: 20, w: 200 },
+    { id: 'scan', label: 'Seq Scan items', sub: '2,000,000 rows', x: 20, y: 150, w: 180 },
+    { id: 'ht', label: 'Hash table of groups', sub: 'work_mem × 2', x: 290, y: 150, w: 220 },
+    { id: 'part', label: 'Partition files', sub: 'rows of new groups', x: 580, y: 150, w: 200 },
+    { id: 'out', label: 'Groups out', sub: '1,000,000 rows', x: 20, y: 280, w: 180 },
+    { id: 're', label: 'Reload partitions', sub: 'one hash table each', x: 290, y: 280, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-plan', from: 'q', to: 'plan' },
+    { id: 'plan-alt', from: 'plan', to: 'alt' },
+    { id: 'plan-scan', from: 'plan', to: 'scan' },
+    { id: 'scan-ht', from: 'scan', to: 'ht' },
+    { id: 'ht-part', from: 'ht', to: 'part', label: 'spill' },
+    { id: 'part-re', from: 'part', to: 're' },
+    { id: 're-out', from: 're', to: 'out' },
+    { id: 'ht-out', from: 'ht', to: 'out', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'work_mem 256MB: all groups in memory',
+      path: 'planner: HashAggregate ✓ cost 68,893 → hash table ✓ 417,809 kB → 605 ms',
+      summary: 'Hash memory is 512MB; one hash table holds every group.',
+      steps: [
+        {
+          title: 'Plan',
+          note: 'HashAggregate cost 56,667.00..68,893.16, no Planned Partitions line: the planner expects one table.',
+          code: "SET work_mem = '256MB';\nEXPLAIN (ANALYZE) SELECT order_id, sum(qty * price) FROM order_items GROUP BY order_id;",
+          active: ['q', 'plan', 'scan'],
+          edges: ['q-plan', 'plan-scan'],
+          subs: { plan: '✓ hash, cost 68,893' },
+        },
+        {
+          title: 'Aggregate',
+          note: 'Batches: 1  Memory Usage: 417809kB. 605 ms (median of 3).',
+          active: ['scan', 'ht', 'out'],
+          edges: ['scan-ht', 'ht-out'],
+          subs: { ht: '✓ 1 batch, 417,809 kB', out: '✓ 605 ms' },
+        },
+      ],
+    },
+    {
+      title: 'work_mem 4MB: 65 batches on disk',
+      path: 'planner: hash ✓ 226,081 vs sort + group ✗ 365,242 → hash table ✗ 64 partitions → 126 MB disk → 730 ms',
+      summary: 'The planner knows it will spill and still prefers hashing.',
+      steps: [
+        {
+          title: 'Plan with partitions',
+          note: 'HashAggregate cost 190,417.00..226,080.66, Planned Partitions: 64. With enable_hashagg = off the alternative was Sort + GroupAggregate at 365,241.85, so hashing won on cost.',
+          code: "SET work_mem = '4MB';",
+          active: ['q', 'plan', 'alt', 'scan'],
+          edges: ['q-plan', 'plan-alt', 'plan-scan'],
+          subs: { plan: '✓ hash 226,081', alt: '✗ cost 365,242' },
+        },
+        {
+          title: 'Fill, then spill',
+          note: 'Groups are added until the 8MB hash memory is full. After that, rows of groups already in the table are aggregated; rows of new groups are written to one of 64 partition files.',
+          active: ['scan', 'ht', 'part'],
+          edges: ['scan-ht', 'ht-part'],
+          subs: { ht: '✗ full at 8,209 kB', part: '64 partitions' },
+        },
+        {
+          title: 'Reload each partition',
+          note: 'Each partition is read back into a fresh hash table. Batches: 65  Memory Usage: 8209kB  Disk Usage: 126152kB. 730 ms (median of 3).',
+          active: ['part', 're', 'out'],
+          edges: ['part-re', 're-out'],
+          subs: { re: '65 hash tables', out: '✗ 730 ms' },
+        },
+      ],
+    },
+    {
+      title: 'The rejected plan was faster',
+      path: 'sort + GroupAggregate ✗ (by cost) → external sort 56,736 kB → 548 ms, faster than the chosen 730 ms',
+      summary: 'Costs are estimates. Here the estimate picked the slower plan.',
+      steps: [
+        {
+          title: 'Force the alternative (diagnosis only)',
+          note: 'With enable_hashagg = off in the session: GroupAggregate over a Sort (external merge, Disk 56736kB). 548 ms (median of 3), against 730 ms for the HashAggregate the planner chose.',
+          code: 'SET enable_hashagg = off;\nEXPLAIN (ANALYZE) SELECT order_id, sum(qty * price) FROM order_items GROUP BY order_id;\nRESET enable_hashagg;',
+          active: ['plan', 'alt', 'out'],
+          edges: ['plan-alt'],
+          subs: { alt: '✓ actually 548 ms', out: 'chosen plan: 730 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+The same pattern at smaller scale, `SELECT customer_id, count(*), sum(amount) FROM orders GROUP BY customer_id` (99,994 groups, estimated 92,710):
+
+| `work_mem` | Planned Partitions | Batches | Memory Usage | Disk Usage | Median of 5 |
+|---|---|---|---|---|---|
+| 1MB | 16 | 81 | 2,105 kB | 31,520 kB | 309 ms |
+| 4MB | 4 | 21 | 8,249 kB | 24,232 kB | 325 ms |
+| 8MB | 4 | 5 | 16,433 kB | 19,672 kB | 288 ms |
+| 16MB | none (expected to fit) | 5 | 32,817 kB | 7,592 kB | 309 ms (noisy: 206–435) |
+| 64MB | none | 1 | 47,121 kB | 0 | **216 ms** |
+
+At 16MB the planner expected the groups to fit in 32MB of hash memory and costed the plan that way (27,602..28,761 instead of 86,665..97,589); the table needed 47 MB, so it spilled anyway. Every spill showed up in the counters: one run at 4MB added 1 file and 24,813,568 bytes to `pg_stat_database.temp_files` / `temp_bytes` for `qe56`, matching the logged `temporary file: … size 24813568`.
+
+<Pitfall>
+`hash_mem_multiplier` raises the limit for **every** hash node in **every** query that runs with it. It is the right knob when sorts are fine and only hash joins and aggregates spill, which is why the default went from 1 to 2 in PostgreSQL 15 (from the release notes). It does not make one query cheaper to run in parallel: each worker still gets its own hash memory, except in a Parallel Hash join, where the workers share one table.
+</Pitfall>
+
+## Real-world scenario: a daily seller report on a busy primary
+
+A report groups the day's 2M order items by order and joins orders, 40 sellers' dashboards trigger it at 09:00, and the primary's memory alarm fires. `log_temp_files` shows nothing.
+
+| Finding | What it means |
+|---|---|
+| `log_temp_files` empty, memory high | nothing spills: someone raised `work_mem` globally; 40 sessions × hash tables of hundreds of MB (1M groups took 417,809 kB in the lab) |
+| Fix | set `work_mem` back to a safe default, and `SET LOCAL work_mem` in the report's transaction only |
+| If it must stay small | a spilling HashAggregate is a legal plan (730 ms vs 605 ms in memory in the lab); check the alternative with `enable_hashagg = off` once: here Sort + GroupAggregate was faster (548 ms) |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Join algorithms](/blogs/databases/indexing/session-9-indexes-for-joins/concept-1-join-algorithms) | How hash, merge and nested loop joins work |
+| [GROUP BY and DISTINCT](/blogs/databases/indexing/session-10-pagination-aggregation/concept-3-group-by-distinct) | Grouping from an index, with no hash table at all |
+| Concept 1 | The same `work_mem` for sorts, where spilling was cheaper |
+| Concept 3 | MySQL's equivalent: internal temporary tables |
+
+## Key takeaways
+
+1. Hash and HashAggregate nodes get `work_mem × hash_mem_multiplier` (8MB by default).
+2. A hash join that does not fit splits both inputs into batches; the executor doubles the batch count if its plan was too optimistic (`Batches: 1024 (originally 512)`).
+3. Since PostgreSQL 13 a HashAggregate spills to partitions instead of growing without limit; `Planned Partitions`, `Batches` and `Disk Usage` show it.
+4. Moderate batching (2–32 batches) cost nothing measurable here; extreme batching (1,024) cost 1.5×.
+5. The planner chooses by estimated cost: it picked a spilling HashAggregate (730 ms) over a faster Sort + GroupAggregate (548 ms).
+
+## Check questions
+
+1. What is the memory limit of a Hash node at the default settings, and of a Sort node?
+2. What does `Batches: 1024 (originally 512)` tell you about the plan?
+3. Why did the planner cost the hash join at 107,723 at 4MB but 74,519 at 64MB, while the plan shape stayed the same?
+4. What would have happened to the 1M-group HashAggregate at 4MB on PostgreSQL 12?
+5. At 16MB the customer grouping had no Planned Partitions line but showed Batches: 5. Explain.
+6. When would you raise `hash_mem_multiplier` rather than `work_mem`?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-6-memory-sort-hash/concept-2-hash-joins-and-aggregates/answers">Worked answers to Q1–Q6</DeepDive>

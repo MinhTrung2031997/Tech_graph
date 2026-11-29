@@ -1,0 +1,293 @@
+---
+title: "Concept 3: MySQL sort_buffer_size and internal temporary tables"
+description: "MySQL sorts in a per-sort buffer (sort_buffer_size, default 256 KB) and groups through internal temporary tables (TempTable engine, limited by tmp_table_size, default 16 MB). Sorting 1M orders spilled 153 chunks and needed 26 merge passes at the default, none at 64 MB, yet the time barely moved (234 ms at 32 KB, 202–227 ms from 4 MB up). The temporary table was a different story: GROUP BY customer_id took 841 ms when tmp_table_size 1 MB forced it to an InnoDB on-disk table and 190 ms in memory at 16 MB; 1M groups took 1,413 ms at 16 MB and 624 ms at 256 MB."
+type: "concept"
+tags: ["query-execution", "mysql", "filesort", "sort-buffer", "temporary-tables", "temptable"]
+status: "draft"
+sources:
+  - "https://dev.mysql.com/doc/refman/8.4/en/order-by-optimization.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/internal-temporary-tables.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/server-system-variables.html#sysvar_sort_buffer_size"
+  - "https://dev.mysql.com/doc/refman/8.4/en/server-system-variables.html#sysvar_tmp_table_size"
+  - "https://dev.mysql.com/doc/refman/8.4/en/performance-schema-events-statements-history-table.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-tracing.html"
+---
+
+<Tldr>
+MySQL has two memory limits where PostgreSQL has one. A **filesort** uses a buffer of `sort_buffer_size` (default 256 KB); when it fills, the sorted chunk is written to a temp file and the chunks are merged (**Sort_merge_passes**). `GROUP BY`, `DISTINCT`, `UNION` and similar use an **internal temporary table**, held in memory by the **TempTable** engine up to `tmp_table_size` (default 16 MB) and converted to an InnoDB table on disk beyond that (**Created_tmp_disk_tables**). Sorting 1,000,000 orders spilled 153 chunks and 26 merge passes at the default and none at 64 MB, but the time hardly moved: 234 ms at 32 KB, 216 ms at the default, 202–227 ms from 4 MB up (median of 5). The temporary table mattered far more: `GROUP BY customer_id` took **841 ms** when `tmp_table_size = 1MB` pushed it to disk and **190 ms** in memory at 16 MB (median of 3).
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Filesort | MySQL's sort operation, whether or not it touches a file. `EXPLAIN ANALYZE` shows `Sort:` |
+| `sort_buffer_size` | Memory for one filesort (default 262,144 bytes); session variable |
+| Chunk | A buffer-full of sorted rows written to a temp file (`num_initial_chunks_spilled_to_disk` in the optimizer trace) |
+| `Sort_merge_passes` | Number of merge passes a filesort made over its chunks; 0 = no spill |
+| Priority queue | The top-N sort for `ORDER BY … LIMIT N` when N rows fit in the sort buffer (`filesort_priority_queue_optimization: chosen true`) |
+| Internal temporary table | A table MySQL creates to evaluate `GROUP BY`, `DISTINCT`, derived tables, `UNION`. `EXPLAIN ANALYZE`: `Aggregate using temporary table` |
+| TempTable | Default engine for in-memory internal temporary tables (`internal_tmp_mem_storage_engine`) |
+| `tmp_table_size` | Largest in-memory internal temporary table (default 16 MB); beyond it the table is converted to InnoDB on disk; session variable |
+| `Created_tmp_tables` / `Created_tmp_disk_tables` | Counters: internal temporary tables created / those that ended up on disk |
+| **✓ / ✗** | Fits in memory / spills to disk |
+
+## The lab
+
+Database `qe56` in `idx-mysql` (setup in the [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab)). Each statement runs under `EXPLAIN ANALYZE` (executed, rows not sent). Per-statement counters come from `performance_schema.events_statements_history`, which records `SORT_MERGE_PASSES`, `CREATED_TMP_TABLES` and `CREATED_TMP_DISK_TABLES` for each statement of your own connection; this avoids `FLUSH STATUS`, which also touches server-wide counters, and before-and-after `SHOW SESSION STATUS` differences, which count every statement in between (reading `information_schema.OPTIMIZER_TRACE` alone added 1 to both `Created_tmp_tables` and `Created_tmp_disk_tables` in the lab). The filesort details come from the optimizer trace:
+
+```sql
+SET sort_buffer_size = 262144;
+SET optimizer_trace = 'enabled=on', optimizer_trace_max_mem_size = 4000000;
+EXPLAIN ANALYZE SELECT id, customer_id, amount FROM orders ORDER BY amount, id;
+SELECT JSON_EXTRACT(TRACE, '$**.filesort_summary') FROM information_schema.OPTIMIZER_TRACE;
+SELECT ROUND(TIMER_WAIT / 1e9, 1) AS ms, SORT_MERGE_PASSES, CREATED_TMP_TABLES, CREATED_TMP_DISK_TABLES
+FROM performance_schema.events_statements_history
+WHERE THREAD_ID = PS_CURRENT_THREAD_ID() AND SQL_TEXT LIKE 'EXPLAIN ANALYZE%'
+ORDER BY EVENT_ID;
+```
+
+## Filesort and sort_buffer_size
+
+<Flow
+  title="MySQL: filesort of 1,000,000 orders"
+  height={340}
+  nodes={[
+    { id: 'q', label: 'Query', sub: 'ORDER BY amount, id', x: 20, y: 20, w: 180 },
+    { id: 'opt', label: 'Optimizer', sub: 'no index: filesort', x: 290, y: 20, w: 220 },
+    { id: 'scan', label: 'Table scan orders', sub: '1,000,000 rows', x: 580, y: 20, w: 200 },
+    { id: 'pq', label: 'Priority queue', sub: 'only with LIMIT', x: 20, y: 150, w: 180 },
+    { id: 'buf', label: 'Sort buffer', sub: 'sort_buffer_size', x: 580, y: 150, w: 200 },
+    { id: 'out', label: 'Sorted output', sub: 'to the client', x: 20, y: 280, w: 180 },
+    { id: 'merge', label: 'Merge passes', sub: 'Sort_merge_passes', x: 290, y: 280, w: 220 },
+    { id: 'tmp', label: 'Chunk file', sub: 'tmpdir', x: 580, y: 280, w: 200 },
+  ]}
+  edges={[
+    { id: 'q-opt', from: 'q', to: 'opt' },
+    { id: 'opt-scan', from: 'opt', to: 'scan' },
+    { id: 'scan-buf', from: 'scan', to: 'buf' },
+    { id: 'scan-pq', from: 'scan', to: 'pq', quiet: true },
+    { id: 'pq-out', from: 'pq', to: 'out', quiet: true },
+    { id: 'buf-out', from: 'buf', to: 'out', quiet: true },
+    { id: 'buf-tmp', from: 'buf', to: 'tmp', label: 'spill' },
+    { id: 'tmp-merge', from: 'tmp', to: 'merge' },
+    { id: 'merge-out', from: 'merge', to: 'out' },
+  ]}
+  cases={[
+    {
+      title: 'sort_buffer_size 64 MB: in memory',
+      path: 'filesort → sort buffer ✓ fits (peak 51,369,793 bytes) → 0 chunks, 0 merge passes → 227 ms',
+      summary: 'Rows of 30 bytes (13-byte key plus id, customer_id, amount) fit in one buffer.',
+      steps: [
+        {
+          title: 'Plan',
+          note: 'No index on amount, so the optimizer adds a filesort over a table scan. The trace: sort_mode <fixed_sort_key, additional_fields>, row_size 30: the columns travel with the key, so no second table read is needed.',
+          code: 'SET sort_buffer_size = 67108864;\nEXPLAIN ANALYZE SELECT id, customer_id, amount FROM orders ORDER BY amount, id;',
+          active: ['q', 'opt', 'scan'],
+          edges: ['q-opt', 'opt-scan'],
+          subs: { opt: 'filesort, row_size 30' },
+        },
+        {
+          title: 'Sort in the buffer',
+          note: 'The buffer is sized from the row estimate (996,111 rows): peak_memory_used 51,369,793 bytes, num_initial_chunks_spilled_to_disk 0, SORT_MERGE_PASSES 0. 227 ms (median of 5).',
+          active: ['scan', 'buf', 'out'],
+          edges: ['scan-buf', 'buf-out'],
+          subs: { buf: '✓ 51.4 MB, no chunks', out: '✓ 227 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Default 256 KB: 153 chunks, 26 merge passes',
+      path: 'sort buffer ✗ full 153 times → chunk file → 26 merge passes → 216 ms',
+      summary: 'The default buffer holds 8,738 rows; the sort spills but stays fast.',
+      steps: [
+        {
+          title: 'Fill, sort, write a chunk',
+          note: 'max_rows_per_buffer 8,738. Each full buffer is sorted (std::stable_sort) and appended to the chunk file: num_initial_chunks_spilled_to_disk 153.',
+          code: 'SET sort_buffer_size = 262144;',
+          active: ['q', 'opt', 'scan', 'buf', 'tmp'],
+          edges: ['q-opt', 'opt-scan', 'scan-buf', 'buf-tmp'],
+          subs: { buf: '✗ full 153 times', tmp: '153 chunks' },
+        },
+        {
+          title: 'Merge',
+          note: 'Chunks are merged several at a time until one stream remains: SORT_MERGE_PASSES 26 for this statement. 216 ms (median of 5), 5% faster than the in-memory run.',
+          active: ['tmp', 'merge', 'out'],
+          edges: ['tmp-merge', 'merge-out'],
+          subs: { merge: '26 passes', out: '✗ spilled, 216 ms' },
+        },
+      ],
+    },
+    {
+      title: 'ORDER BY … LIMIT 10: priority queue',
+      path: 'priority queue ✓ chosen → peak 418 bytes → 99 ms; LIMIT 10,000 at 256 KB: queue ✗ too big → 153 chunks → 129 ms',
+      summary: 'Like PostgreSQL top-N heapsort, as long as N rows fit in the buffer.',
+      steps: [
+        {
+          title: 'LIMIT 10',
+          note: 'Trace: filesort_priority_queue_optimization limit 10, chosen true; peak_memory_used 418 bytes; no chunks. EXPLAIN ANALYZE: Sort: orders.amount, orders.id, limit input to 10 row(s) per chunk. 99 ms (median of 5), mostly the table scan.',
+          code: 'EXPLAIN ANALYZE SELECT id, customer_id, amount FROM orders ORDER BY amount, id LIMIT 10;',
+          active: ['q', 'opt', 'scan', 'pq', 'out'],
+          edges: ['q-opt', 'opt-scan', 'scan-pq', 'pq-out'],
+          subs: { pq: '✓ 418 bytes', out: '✓ 99 ms' },
+        },
+        {
+          title: 'LIMIT 10,000',
+          note: '10,000 rows × 30 bytes do not fit in 256 KB: no priority queue (chosen absent), 153 chunks and 26 merge passes, but each chunk is cut to the first 10,000 rows ("limit input to 10000 row(s) per chunk"), so the merge is cheaper. 129 ms; LIMIT 50,000: 145 ms (median of 5).',
+          active: ['scan', 'pq', 'buf', 'tmp', 'merge', 'out'],
+          edges: ['scan-buf', 'buf-tmp', 'tmp-merge', 'merge-out'],
+          subs: { pq: '✗ does not fit', out: '✗ 129 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| `sort_buffer_size` | Chunks spilled | `SORT_MERGE_PASSES` | Peak memory (bytes) | Median of 5 |
+|---|---|---|---|---|
+| 32 KB (minimum) | 1,161 | 194 | 34,064 | 234 ms |
+| 256 KB (default) | 153 | 26 | 262,144 | 216 ms |
+| 1 MB | 37 | 6 | 1,048,584 | 210 ms |
+| 4 MB | 10 | 1 | 4,194,336 | **202 ms** |
+| 16 MB | 3 | 1 | 16,777,248 | 210 ms |
+| 32 MB | 2 | 1 | 33,554,432 | 223 ms |
+| 64 MB | 0 | 0 | 51,369,793 | 227 ms |
+| 256 MB | 0 | 0 | 51,369,793 | 217 ms |
+
+The same lesson as PostgreSQL's sort, more strongly: 194 merge passes cost 16% over the best setting, and the in-memory sort was not the fastest. The documentation also warns that a large `sort_buffer_size` can slow small sorts down because of the allocation; we did not measure that case.
+
+## Internal temporary tables and tmp_table_size
+
+A `GROUP BY` on a column without an index is evaluated by inserting each row into a temporary table keyed by the group, updating the aggregates as it goes:
+
+```sql
+SET tmp_table_size = 16777216;
+EXPLAIN ANALYZE SELECT customer_id, COUNT(*), SUM(amount) FROM orders GROUP BY customer_id;
+-- -> Table scan on <temporary>  (actual time=192..196 rows=100000 loops=1)
+--     -> Aggregate using temporary table  (actual time=192..192 rows=100000 loops=1)
+--         -> Table scan on orders  (cost=103873 rows=996111) (actual time=0.118..82.3 rows=1e+6 loops=1)
+```
+
+<Flow
+  title="MySQL: GROUP BY customer_id through an internal temporary table"
+  height={340}
+  nodes={[
+    { id: 'q', label: 'Query', sub: 'GROUP BY customer_id', x: 20, y: 20, w: 180 },
+    { id: 'opt', label: 'Optimizer', sub: 'no index: temp table', x: 290, y: 20, w: 220 },
+    { id: 'scan', label: 'Table scan orders', sub: '1,000,000 rows', x: 580, y: 20, w: 200 },
+    { id: 'disk', label: 'InnoDB temp table', sub: 'on disk', x: 290, y: 150, w: 220 },
+    { id: 'tt', label: 'TempTable in RAM', sub: 'up to tmp_table_size', x: 580, y: 150, w: 200 },
+    { id: 'out', label: 'Groups out', sub: '100,000 rows', x: 20, y: 280, w: 180 },
+    { id: 'cnt', label: 'Status counters', sub: 'tmp / tmp_disk tables', x: 290, y: 280, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-opt', from: 'q', to: 'opt' },
+    { id: 'opt-scan', from: 'opt', to: 'scan' },
+    { id: 'scan-tt', from: 'scan', to: 'tt' },
+    { id: 'tt-disk', from: 'tt', to: 'disk', label: 'convert' },
+    { id: 'tt-out', from: 'tt', to: 'out', quiet: true },
+    { id: 'disk-out', from: 'disk', to: 'out', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'tmp_table_size 16 MB (default): in memory',
+      path: 'temporary table ✓ TempTable in RAM (high-water 16,777,376 bytes) → Created_tmp_disk_tables 0 → 190 ms',
+      summary: '100,000 groups fit in the in-memory table.',
+      steps: [
+        {
+          title: 'Aggregate into the temporary table',
+          note: 'Each of the 1,000,000 rows finds or inserts its customer_id row and updates COUNT and SUM. performance_schema memory/temptable/physical_ram for this thread peaked at 16,777,376 bytes (measured at tmp_table_size 64 MB).',
+          code: 'SET tmp_table_size = 16777216;\nEXPLAIN ANALYZE SELECT customer_id, COUNT(*), SUM(amount) FROM orders GROUP BY customer_id;',
+          active: ['q', 'opt', 'scan', 'tt'],
+          edges: ['q-opt', 'opt-scan', 'scan-tt'],
+          subs: { tt: '✓ fits in RAM' },
+        },
+        {
+          title: 'Read the groups back',
+          note: 'Table scan on the temporary table returns 100,000 rows. CREATED_TMP_TABLES 1, CREATED_TMP_DISK_TABLES 0. 190 ms (median of 3); 177 ms at 64 MB.',
+          active: ['tt', 'out', 'cnt'],
+          edges: ['tt-out'],
+          subs: { cnt: 'tmp 1, tmp_disk 0', out: '✓ 190 ms' },
+        },
+      ],
+    },
+    {
+      title: 'tmp_table_size 1 MB: converted to InnoDB on disk',
+      path: 'TempTable ✗ exceeds 1 MB → converted to an InnoDB table → Created_tmp_disk_tables 1 → 841 ms',
+      summary: 'Once the table outgrows the limit, every remaining row updates an on-disk B-tree.',
+      steps: [
+        {
+          title: 'Overflow and convert',
+          note: 'When the in-memory table reaches tmp_table_size, MySQL copies it into an InnoDB internal temporary table and continues there (from the documentation; here temptable_use_mmap is OFF and temptable_max_mmap 0, so overflow goes to InnoDB).',
+          code: 'SET tmp_table_size = 1048576;',
+          active: ['q', 'opt', 'scan', 'tt', 'disk'],
+          edges: ['q-opt', 'opt-scan', 'scan-tt', 'tt-disk'],
+          subs: { tt: '✗ over 1 MB', disk: 'remaining rows here' },
+        },
+        {
+          title: 'Read the groups back',
+          note: 'CREATED_TMP_TABLES 1, CREATED_TMP_DISK_TABLES 1. Aggregate using temporary table (actual time=841..841). 841 ms (median of 3): 4.4 times the in-memory run. At 4 MB: also on disk, 856 ms.',
+          active: ['disk', 'out', 'cnt'],
+          edges: ['disk-out'],
+          subs: { cnt: 'tmp 1, tmp_disk 1', out: '✗ 841 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Query | `tmp_table_size` | `CREATED_TMP_DISK_TABLES` | Median of 3 |
+|---|---|---|---|
+| `GROUP BY customer_id` (100,000 groups) | 1 MB | 1 | 841 ms |
+| | 4 MB | 1 | 856 ms |
+| | 16 MB (default) | 0 | **190 ms** |
+| | 64 MB | 0 | 177 ms |
+| `order_items GROUP BY order_id` (1,000,000 groups) | 16 MB | 1 | 1,413 ms |
+| | 64 MB | 1 | 1,105 ms |
+| | 256 MB | 0 | **624 ms** |
+
+Unlike the filesort, the on-disk temporary table is expensive: it is a B-tree that every remaining input row searches and updates, not a sequential file written once. The 64 MB run of the 1M-group query was faster than the 16 MB one even though both went to disk, most likely because more of the rows were aggregated in memory before the conversion.
+
+Two more limits, from the documentation and not changed here because they are server-wide: `temptable_max_ram` (1 GB on this server) caps the memory of **all** TempTable tables together, and `max_heap_table_size` also limits in-memory tables if you switch `internal_tmp_mem_storage_engine` to `MEMORY`.
+
+<Pitfall>
+Session counters count every statement, including your diagnostics. In the lab, `SELECT LENGTH(TRACE) FROM information_schema.OPTIMIZER_TRACE` added 1 to both `Created_tmp_tables` and `Created_tmp_disk_tables`: reading the optimizer trace materializes an on-disk temporary table. A before-and-after `SHOW SESSION STATUS` around a query plus a trace read is off by one. Use `performance_schema.events_statements_history` for per-statement numbers.
+</Pitfall>
+
+## Real-world scenario: a slow "top customers" report
+
+A brand partner's dashboard shows revenue per customer for the last year (`GROUP BY customer_id` over a million orders). It takes almost a second on MySQL, and `events_statements_history` shows `CREATED_TMP_DISK_TABLES 1` for it: the 841 ms case of this lab.
+
+| Option | Effect, from this page's measurements |
+|---|---|
+| `SET SESSION tmp_table_size = 64*1024*1024` for the report connection | temporary table stays in RAM: 841 → 177 ms |
+| Index on `(customer_id, amount)` | the optimizer can group from the index in order, with no temporary table (not measured here; see [GROUP BY and DISTINCT](/blogs/databases/indexing/session-10-pagination-aggregation/concept-3-group-by-distinct)) |
+| Raise `sort_buffer_size` | does nothing for this query: no filesort is involved; for sorts, 4 MB was already as fast as 64 MB |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) | Data and containers |
+| Concept 1 | PostgreSQL's single `work_mem` for the same sort |
+| Concept 2 | PostgreSQL's HashAggregate, the counterpart of the temporary table |
+| Concept 4 | MongoDB's fixed 100 MB limit |
+
+## Key takeaways
+
+1. MySQL sorts in `sort_buffer_size` and groups in internal temporary tables limited by `tmp_table_size`: two different knobs.
+2. Filesort spills were cheap: 194 merge passes cost 16% over the best time; the in-memory sort was not the fastest.
+3. Temporary tables that convert to InnoDB on disk were expensive: 841 ms vs 190 ms for 100,000 groups.
+4. The optimizer trace (`filesort_summary`) and `events_statements_history` give exact per-statement numbers; `SHOW STATUS` diffs also count your diagnostic statements.
+5. Raise either variable per session for the queries that need it; the real fix is often an index that removes the sort or the temporary table.
+
+## Check questions
+
+1. What do `num_initial_chunks_spilled_to_disk` and `Sort_merge_passes` each count? Give the lab values at the default buffer.
+2. Why did the 64 MB sort report a peak of 51,369,793 bytes even at 256 MB?
+3. Why was the priority queue used for LIMIT 10 but not for LIMIT 10,000 at 256 KB?
+4. Why does a temporary table that goes to disk cost so much more than a filesort that goes to disk?
+5. You run `SHOW SESSION STATUS LIKE 'Created_tmp%'`, then `SELECT 1`, then a read of `information_schema.OPTIMIZER_TRACE`, then the `SHOW` again: +1 disk table. Did `SELECT 1` use a temporary table?
+6. Which variable would you raise for the 1M-group `order_items` report, to what, and at which scope?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-6-memory-sort-hash/concept-3-mysql-sort-and-temp-tables/answers">Worked answers to Q1–Q6</DeepDive>

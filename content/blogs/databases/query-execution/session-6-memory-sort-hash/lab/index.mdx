@@ -1,0 +1,240 @@
+---
+title: "Lab and session quiz: Memory, sorting and hashing"
+description: "Run one sort, one hash join and two aggregates at several memory settings in PostgreSQL (work_mem, hash_mem_multiplier, trace_sort, log_temp_files), MySQL (sort_buffer_size, tmp_table_size, per-statement counters) and MongoDB (the 100 MB limit, allowDiskUse, $group spills), and read exactly where each one spilled and what it cost."
+type: "how-to"
+tags: ["query-execution", "work-mem", "sort", "hash-join", "temporary-tables", "allowDiskUse", "postgresql", "mysql", "mongodb", "lab"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/runtime-config-resource.html#GUC-WORK-MEM"
+  - "https://www.postgresql.org/docs/17/runtime-config-logging.html#GUC-LOG-TEMP-FILES"
+  - "https://dev.mysql.com/doc/refman/8.4/en/internal-temporary-tables.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/order-by-optimization.html"
+  - "https://www.mongodb.com/docs/manual/reference/method/cursor.allowDiskUse/"
+---
+
+<Tldr>
+Uses the containers and the database `qe` from the [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab): `orders` (1,000,000), `customers` (100,000) and `order_items` (2,000,000) in each engine. This lab creates **no** tables or indexes; every setting is per session or per operation and disappears when you disconnect. Quoted results come from database `qe56` on one laptop with other databases busy on the same servers: times varied by ±10–20% between rounds, so each is a median (of 5 unless stated). Compare ratios and counters, not absolute milliseconds.
+</Tldr>
+
+## Setup
+
+```bash
+alias qpg='docker exec -it idx-pg psql -U postgres -d qe'
+alias qmy='docker exec -it idx-mysql mysql -uroot -plab qe'
+alias qmg='docker exec -it idx-mongo mongosh --quiet qe'
+```
+
+In PostgreSQL, turn parallel query off for this session so each plan has one sort or hash node (Session 7 covers workers), and turn on timing:
+
+```sql
+-- qpg
+SET max_parallel_workers_per_gather = 0;
+\timing on
+```
+
+## Exercise 1: one sort, seven work_mem values (Concept 1)
+
+**a. Sort Method and temp blocks.**
+
+```sql
+SET work_mem = '64kB';
+EXPLAIN (ANALYZE, BUFFERS) SELECT id, customer_id, amount FROM orders ORDER BY amount, id;
+-- repeat with 1MB, 4MB, 16MB, 32MB, 64MB, 256MB; run each 5 times and keep the median Execution Time
+```
+
+Read the `Sort` line's cost, `Sort Method`, `Memory` or `Disk`, and `temp written` in `Buffers`. Lab:
+
+| work_mem | Sort Method | Temp blocks written | Sort cost | Median |
+|---|---|---|---|---|
+| 64kB | external merge, Disk 28,416 kB | 15,161 | 204,300 | 429 ms |
+| 1MB | external merge, Disk 28,376 kB | 10,704 | 183,790 | 353 ms |
+| 4MB | external merge, Disk 28,424 kB | 7,113 | 142,770 | 320 ms |
+| 16MB | external merge, Disk 28,368 kB | 3,549 | 142,770 | 301 ms |
+| 32MB | external merge, Disk 28,360 kB | 3,546 | 142,770 | 319 ms |
+| 64MB | quicksort, Memory 63,639 kB | 0 | 122,260 | 329 ms |
+| 256MB | quicksort, Memory 63,639 kB | 0 | 122,260 | no faster than 64MB |
+
+**b. Runs and merge passes.**
+
+```sql
+SET trace_sort = on;
+SET client_min_messages = log;     -- show the LOG lines in psql
+SET work_mem = '64kB';
+EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT id, customer_id, amount FROM orders ORDER BY amount, id;
+-- repeat at 1MB, 4MB, 16MB, 64MB; count the "finished writing run" lines and the "starting merge pass" lines
+RESET trace_sort;
+```
+
+Lab: 977 runs and merge passes 977 → 163 → 28 → 5 at 64kB; 66 runs and 3 passes at 1MB; 16 runs and 2 at 4MB; 4 runs and 1 at 16MB; `internal sort … ended, 63639 KB used` at 64MB. Find the smallest setting that sorts in memory: lab, 62MB sorted in memory (62,871 kB) and 32MB spilled.
+
+**c. Temp file logging.**
+
+```sql
+SET log_temp_files = 0;            -- superuser; log every temp file
+SET work_mem = '4MB';
+EXPLAIN (ANALYZE) SELECT id, customer_id, amount FROM orders ORDER BY amount, id;
+RESET log_temp_files; RESET client_min_messages;
+```
+
+Lab: `LOG:  temporary file: path "base/pgsql_tmp/pgsql_tmp59404.0", size 29106176`. The server log (`docker logs idx-pg 2>&1 | tail`) has the same line followed by `STATEMENT:` and the query.
+
+## Exercise 2: top-N heapsort (Concept 1)
+
+```sql
+SET work_mem = '4MB';
+EXPLAIN (ANALYZE) SELECT id, customer_id, amount FROM orders ORDER BY amount, id LIMIT 10;
+EXPLAIN (ANALYZE) SELECT id, customer_id, amount FROM orders ORDER BY amount, id LIMIT 10000;
+EXPLAIN (ANALYZE) SELECT id, customer_id, amount FROM orders ORDER BY amount, id LIMIT 50000;
+SET work_mem = '8MB';
+EXPLAIN (ANALYZE) SELECT id, customer_id, amount FROM orders ORDER BY amount, id LIMIT 50000;
+```
+
+Lab (median of 5): LIMIT 10 top-N heapsort 25 kB, 69 ms; LIMIT 10,000 heapsort 1,963 kB, 95 ms; LIMIT 50,000 at 4MB **external merge** Disk 28,392 kB, 442 ms; at 8MB top-N heapsort 7,526 kB, 187 ms. Compare the `Limit` cost at 4MB and 8MB: identical (103,150.20..103,275.20).
+
+## Exercise 3: hash joins and hash aggregates (Concept 2)
+
+**a. Batches.**
+
+```sql
+SET work_mem = '64kB';
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT o.channel, sum(oi.qty * oi.price)
+FROM order_items oi JOIN orders o ON o.id = oi.order_id GROUP BY o.channel;
+-- repeat at 1MB, 4MB, 16MB, 32MB, 64MB; then at 4MB with SET hash_mem_multiplier = 1, 4, 8
+RESET hash_mem_multiplier;
+```
+
+Read `Buckets`, `Batches` and `Memory Usage` under `Hash`. Lab: 64kB `Batches: 1024 (originally 512)`, 124 kB, 910 ms; 1MB 32 batches, 622 ms; 4MB 8 batches, 7,912 kB, 660 ms; 16MB 2 batches, 690 ms; 32MB and 64MB 1 batch, 55,067 kB, 625 and 582 ms. Multiplier 1 / 2 / 4 / 8 at 4MB: 16 / 8 / 4 / 2 batches, 654 / 651 / 667 / 660 ms.
+
+**b. What the planner rejected.**
+
+```sql
+SET work_mem = '4MB';
+SET enable_hashjoin = off;  EXPLAIN SELECT o.channel, sum(oi.qty * oi.price) FROM order_items oi JOIN orders o ON o.id = oi.order_id GROUP BY o.channel;
+SET enable_mergejoin = off; EXPLAIN SELECT o.channel, sum(oi.qty * oi.price) FROM order_items oi JOIN orders o ON o.id = oi.order_id GROUP BY o.channel;
+RESET enable_hashjoin; RESET enable_mergejoin;
+```
+
+Lab: Hash Join 107,723 (chosen) vs Merge Join 401,600 vs Nested Loop 973,055.
+
+**c. HashAggregate spill, and the plan that was faster.**
+
+```sql
+SET work_mem = '4MB';
+EXPLAIN (ANALYZE) SELECT order_id, sum(qty * price) FROM order_items GROUP BY order_id;
+SET work_mem = '256MB';
+EXPLAIN (ANALYZE) SELECT order_id, sum(qty * price) FROM order_items GROUP BY order_id;
+SET work_mem = '4MB'; SET enable_hashagg = off;
+EXPLAIN (ANALYZE) SELECT order_id, sum(qty * price) FROM order_items GROUP BY order_id;
+RESET enable_hashagg;
+```
+
+Lab (median of 3): 4MB HashAggregate cost 226,081, `Planned Partitions: 64  Batches: 65  Memory Usage: 8209kB  Disk Usage: 126152kB`, 730 ms; 256MB `Batches: 1  Memory Usage: 417809kB`, 605 ms; forced Sort + GroupAggregate at 4MB, cost 365,242 (rejected), 548 ms: faster than the chosen plan.
+
+Then the smaller grouping, `SELECT customer_id, count(*), sum(amount) FROM orders GROUP BY customer_id`, at 1MB, 4MB, 8MB, 16MB and 64MB. Lab: 81 / 21 / 5 / 5 / 1 batches; at 16MB no `Planned Partitions` line but `Batches: 5` (the planner expected it to fit); 309 / 325 / 288 / 309 / 216 ms.
+
+**d. The counters.** In a new `qpg` session after one 4MB run of the customer grouping:
+
+```sql
+SELECT temp_files, temp_bytes FROM pg_stat_database WHERE datname = current_database();
+```
+
+Lab: +1 file and +24,813,568 bytes, the same size as the logged temp file. Read it from a **new** session: within one transaction the statistics are a cached snapshot, and a backend sends its counters about once a second.
+
+## Exercise 4: MySQL filesort and temporary tables (Concept 3)
+
+```sql
+-- qmy: per-statement counters for this connection
+SET optimizer_trace = 'enabled=on', optimizer_trace_max_mem_size = 4000000;
+SET sort_buffer_size = 32768;
+EXPLAIN ANALYZE SELECT id, customer_id, amount FROM orders ORDER BY amount, id;
+SELECT JSON_EXTRACT(TRACE, '$**.filesort_summary') FROM information_schema.OPTIMIZER_TRACE;
+-- repeat with 262144, 1048576, 4194304, 16777216, 33554432, 67108864
+SELECT ROUND(TIMER_WAIT / 1e9, 1) AS ms, SORT_MERGE_PASSES, CREATED_TMP_TABLES, CREATED_TMP_DISK_TABLES, LEFT(SQL_TEXT, 60)
+FROM performance_schema.events_statements_history
+WHERE THREAD_ID = PS_CURRENT_THREAD_ID() AND SQL_TEXT LIKE 'EXPLAIN ANALYZE%' ORDER BY EVENT_ID;
+```
+
+The history keeps the last 10 statements per connection by default, so read it every few statements. Lab (median of 5):
+
+| sort_buffer_size | Chunks spilled | SORT_MERGE_PASSES | Median |
+|---|---|---|---|
+| 32 KB | 1,161 | 194 | 234 ms |
+| 256 KB | 153 | 26 | 216 ms |
+| 1 MB | 37 | 6 | 210 ms |
+| 4 MB | 10 | 1 | 202 ms |
+| 16 MB | 3 | 1 | 210 ms |
+| 32 MB | 2 | 1 | 223 ms |
+| 64 MB | 0 | 0 | 227 ms (peak 51,369,793 bytes) |
+
+**b. Priority queue.** At 256 KB run `… ORDER BY amount, id LIMIT 10` and `LIMIT 10000` and read `$**.filesort_priority_queue_optimization`. Lab: `[{"limit": 10, "chosen": true}]`, peak 418 bytes, 99 ms; `[{"limit": 10000}]` (not chosen), 153 chunks, 129 ms.
+
+**c. Temporary tables.**
+
+```sql
+SET tmp_table_size = 1048576;
+EXPLAIN ANALYZE SELECT customer_id, COUNT(*), SUM(amount) FROM orders GROUP BY customer_id;
+-- repeat with 4194304, 16777216, 67108864, then read events_statements_history as above
+SELECT EVENT_NAME, HIGH_NUMBER_OF_BYTES_USED FROM performance_schema.memory_summary_by_thread_by_event_name
+WHERE THREAD_ID = PS_CURRENT_THREAD_ID() AND EVENT_NAME LIKE 'memory/temptable%';
+```
+
+Lab (median of 3): 1 MB and 4 MB `CREATED_TMP_DISK_TABLES 1`, 841 and 856 ms; 16 MB and 64 MB `0`, 190 and 177 ms; TempTable RAM high-water 16,777,376 bytes. Then `SELECT order_id, SUM(qty*price) FROM order_items GROUP BY order_id` at 16 MB, 64 MB and 256 MB: on disk 1,413 ms, on disk 1,105 ms, in memory 624 ms.
+
+**d. A counter trap.** Run `SHOW SESSION STATUS LIKE 'Created_tmp%tables'`, `SELECT 1`, the `SHOW` again, then `SELECT LENGTH(TRACE) FROM information_schema.OPTIMIZER_TRACE` and the `SHOW` once more. Lab: no change after `SELECT 1`; +1 to both counters after the trace read.
+
+## Exercise 5: MongoDB's 100 MB (Concept 4)
+
+```js
+// qmg
+db.adminCommand({ getParameter: 1, allowDiskUseByDefault: 1,
+  internalQueryMaxBlockingSortMemoryUsageBytes: 1, internalDocumentSourceGroupMaxMemoryBytes: 1 })
+try { db.orders.find().sort({ amount: 1 }).allowDiskUse(false).itcount() } catch (e) { print(e.code, e.codeName, e.message) }
+const sortStage = e => { let s = e.executionStats.executionStages; while (s.stage !== 'SORT') s = s.inputStage; return s; };
+const show = (name, cur) => { const e = cur.explain('executionStats'); const s = sortStage(e);
+  print(name, e.executionStats.executionTimeMillis, 'ms', s.totalDataSizeSorted, 'usedDisk', s.usedDisk, 'spills', s.spills); };
+show('whole docs', db.orders.find().sort({ amount: 1 }));
+show('projected ', db.orders.find({}, { _id: 1, customer_id: 1, amount: 1 }).sort({ amount: 1 }).allowDiskUse(false));
+show('limit 10  ', db.orders.find().sort({ amount: 1 }).limit(10).allowDiskUse(false));
+```
+
+Run each `show` 5 times. Lab: `292 QueryExceededMemoryLimitNoDiskUseAllowed Executor error during find command: qe56.orders :: caused by :: Sort exceeded memory limit of 104857600 bytes, but did not opt in to external sorting.` (your namespace will be `qe.orders`); whole documents 156,376,666 bytes, usedDisk true, spills 2, 613 ms; projected 78,960,000 bytes, no disk, 609 ms; limit 10 1,528 bytes, 128 ms. A busier earlier round gave 1,382 / 875 / 233 ms: repeat the pair a few times before concluding that the spill costs anything.
+
+**b. $group.**
+
+```js
+const grp = e => { let s = e.executionStats.executionStages; while (s.stage !== 'group') s = s.inputStage; return s; };
+for (const [name, acc] of [['sum', { n: { $sum: 1 }, total: { $sum: '$amount' } }],
+                           ['push amount', { amounts: { $push: '$amount' } }],
+                           ['push ROOT', { orders: { $push: '$$ROOT' } }]]) {
+  const e = db.orders.explain('executionStats').aggregate([{ $group: { _id: '$customer_id', ...acc } }]);
+  const s = grp(e);
+  print(name, e.executionStats.executionTimeMillis, 'ms', 'usedDisk', s.usedDisk, 'spills', s.spills, 'spilledBytes', s.spilledBytes);
+}
+try { db.orders.aggregate([{ $group: { _id: '$customer_id', orders: { $push: '$$ROOT' } } }], { allowDiskUse: false }).itcount() }
+catch (e) { print(e.code, e.message) }
+```
+
+Lab (median of 5): sum 244 ms and push amount 338 ms, no spill; push ROOT 1,033 ms, spills 2, spilledBytes 132,576,666; with `allowDiskUse: false`: `292 PlanExecutor error during aggregation :: caused by :: Exceeded memory limit for $group, but didn't allow external spilling; pass allowDiskUse:true to opt in`.
+
+## Reset
+
+Nothing to drop. Settings end with the session; to undo them without disconnecting:
+
+```sql
+RESET ALL;                                   -- qpg
+SET optimizer_trace = 'enabled=off';         -- qmy: then reconnect to restore the session defaults
+```
+
+## Session quiz
+
+1. A `Sort` node reports `external merge  Disk: 28424kB` at `work_mem = 4MB`. How much `work_mem` does it need to sort in memory, and how do you find out?
+2. Why can a smaller `work_mem` change the plan, not just the execution? Give an example from this session.
+3. A hash join shows `Batches: 1024 (originally 512)`. What happened, and what would you check first?
+4. The planner chose a spilling HashAggregate over Sort + GroupAggregate. How do you check whether that was the right call, and what did the lab show?
+5. `work_mem = 256MB` server-wide, 100 connections, plans with two hash nodes. What is the worst case, and what do you do instead?
+6. In MySQL, which variable governs `ORDER BY` without an index, which governs `GROUP BY` without an index, and which of the two spills hurt more in the lab?
+7. A MongoDB export fails with error 292 after a big seller grows. Name three fixes and what each costs.
+8. Across the three engines, which spill was cheapest and which most expensive in this lab, and why?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-6-memory-sort-hash/lab/answers">Answers to the session quiz</DeepDive>
