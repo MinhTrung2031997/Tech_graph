@@ -1,0 +1,348 @@
+---
+title: "Concept 4: Lock queues, timeouts and constraints on live data"
+description: "A metadata-only ALTER still needs an exclusive lock for a moment. Behind one open transaction, ADD COLUMN waited 5.2 s in PostgreSQL and 5.1 s in MySQL, and a plain SELECT queued behind it for 4.1 s in both. With lock_timeout = 1s (PostgreSQL) or lock_wait_timeout = 1 (MySQL), the ALTER gave up after 1 s and the SELECT ran in 3–8 ms. Adding a foreign key to 2,000,000 order items blocked inserts in PostgreSQL (2.3 s in a held transaction) unless split into NOT VALID + VALIDATE; MySQL either copied the table (inserts waited 6.6 s) or skipped validation entirely. MongoDB's $jsonSchema levels decide what happens to 999,999 old documents."
+type: "concept"
+tags: ["schema-design", "migrations", "locking", "lock-timeout", "foreign-keys", "schema-validation", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/explicit-locking.html"
+  - "https://www.postgresql.org/docs/17/runtime-config-client.html#GUC-LOCK-TIMEOUT"
+  - "https://www.postgresql.org/docs/17/sql-altertable.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/metadata-locking.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/server-system-variables.html#sysvar_lock_wait_timeout"
+  - "https://www.mongodb.com/docs/manual/core/schema-validation/specify-validation-level/"
+---
+
+<Tldr>
+Every ALTER needs a moment of exclusive access to the table, even one that changes only metadata. If any transaction holds even a read lock on the table, the ALTER **waits**, and every query that arrives after it **queues behind the ALTER**. In the lab, one transaction that had read one order and stayed open for 6 s made `ADD COLUMN` wait **5.2 s** in PostgreSQL and **5.1 s** in MySQL, and a primary-key SELECT issued 1 s later waited **4.1 s** in both: a 7 ms change caused a 4-second stall for every reader. The fix is to let the ALTER give up quickly and retry: with `lock_timeout = '1s'` it failed after **1,026 ms** with `canceling statement due to lock timeout`, and the SELECT ran in **8 ms**; MySQL's `lock_wait_timeout = 1` gave `ERROR 1205` and a **3 ms** SELECT. Constraints need the same care. Adding a foreign key from 2,000,000 order items scans them under SHARE ROW EXCLUSIVE on both tables in PostgreSQL: inside a held migration transaction an insert waited **2,312 ms**. `NOT VALID` (3 ms) plus `VALIDATE CONSTRAINT` (223–280 ms, SHARE UPDATE EXCLUSIVE) let inserts through in **2 ms**. MySQL has no NOT VALID: `ALGORITHM=INPLACE` was refused unless `foreign_key_checks=0`, which added the key in **9 ms without checking** (an orphan row stayed), and `COPY` checked everything while inserts waited **6.6 s**. MongoDB's `$jsonSchema` validator is the constraint: `validationLevel: "moderate"` is MongoDB's NOT VALID.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Lock queue | Waiting lock requests on a table, served in order; a waiting exclusive request blocks later shared ones |
+| `lock_timeout` (PostgreSQL) | Maximum time a statement waits for a lock before failing; session setting |
+| Metadata lock (MySQL) | Table-level lock every statement takes; ALTER needs it exclusively at least briefly |
+| `lock_wait_timeout` (MySQL) | Maximum wait for a metadata lock, in seconds (default one year, from the documentation) |
+| `NOT VALID` | PostgreSQL constraint enforced for new rows only until `VALIDATE CONSTRAINT` checks existing ones |
+| `validationLevel` | MongoDB: `strict` validates every insert and update, `moderate` skips updates to documents that were already invalid |
+| **✓ Proceeds** / **✗ Waits** | The query runs at once / it queues behind a lock |
+
+[Indexing Session 8, Concept 3](/blogs/databases/indexing/session-8-when-indexes-hurt/concept-3-concurrently-locking) already covers `CREATE INDEX CONCURRENTLY` and MySQL's metadata-lock queue for index builds; this concept applies the same queue to column changes and constraints.
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: an ALTER behind a long transaction"
+  height={300}
+  nodes={[
+    { id: 'a', label: 'A: open transaction', sub: 'read order 1, idle 6 s', x: 20, y: 20, w: 190 },
+    { id: 'tbl', label: 'orders lock queue', sub: 'granted / waiting', x: 290, y: 20, w: 200 },
+    { id: 'b', label: 'B: migration', sub: 'ADD COLUMN', x: 570, y: 20, w: 210 },
+    { id: 'c', label: 'C: SELECT order 5', sub: 'arrives 1 s later', x: 20, y: 200, w: 190 },
+    { id: 'wait', label: '✗ C waits', sub: 'behind B', x: 290, y: 200, w: 180 },
+    { id: 'go', label: '✓ C proceeds', sub: 'B gave up', x: 530, y: 200, w: 180 },
+  ]}
+  edges={[
+    { id: 'a-tbl', from: 'a', to: 'tbl', label: 'AccessShare' },
+    { id: 'b-tbl', from: 'b', to: 'tbl', label: 'AccessExcl' },
+    { id: 'c-tbl', from: 'c', to: 'tbl', quiet: true },
+    { id: 'tbl-wait', from: 'tbl', to: 'wait' },
+    { id: 'tbl-go', from: 'tbl', to: 'go' },
+  ]}
+  cases={[
+    {
+      title: 'No lock timeout',
+      path: 'A holds AccessShare → B wants AccessExclusive, waits → C wants AccessShare, queues behind B ✗ 4,126 ms',
+      summary: 'Readers are compatible with A but not with the waiting B.',
+      steps: [
+        {
+          title: 'The queue',
+          note: 'pg_locks on orders: A AccessShareLock granted; B AccessExclusiveLock not granted; C AccessShareLock not granted. C does not conflict with A, but it may not overtake B.',
+          code: "-- A\nBEGIN; SELECT count(*) FROM orders WHERE id = 1; SELECT pg_sleep(6); COMMIT;\n-- B, 1 s later\nALTER TABLE orders ADD COLUMN gift_wrap boolean;\n-- C, 1 s after B\nSELECT status FROM orders WHERE id = 5;",
+          active: ['a', 'b', 'c', 'tbl', 'wait'],
+          edges: ['a-tbl', 'b-tbl', 'c-tbl', 'tbl-wait'],
+          subs: { tbl: 'A granted, B and C wait' },
+        },
+        {
+          title: 'Everyone waits for A',
+          note: 'A committed after 6 s; B then ran (5,178 ms after it started, of which a few milliseconds were the ALTER), and C returned 4,126 ms after it started. Every query on orders in those 4 s queued the same way.',
+          active: ['tbl', 'wait'],
+          edges: ['tbl-wait'],
+          subs: { wait: 'C: 4,126 ms' },
+        },
+      ],
+    },
+    {
+      title: 'lock_timeout = 1s',
+      path: 'B waits 1 s ✗ "canceling statement due to lock timeout" → queue clears → C ✓ 8 ms',
+      summary: 'A failed ALTER is cheap; retry it later.',
+      steps: [
+        {
+          title: 'B gives up',
+          note: 'B: ERROR: canceling statement due to lock timeout after 1,026 ms. C, arriving after B had left the queue, took 8 ms. The migration tool retries B with backoff until A-like transactions are not in the way.',
+          code: "SET lock_timeout = '1s';\nALTER TABLE orders ADD COLUMN gift_wrap boolean;   -- ERROR after 1,026 ms",
+          active: ['a', 'b', 'c', 'tbl', 'go'],
+          edges: ['a-tbl', 'b-tbl', 'c-tbl', 'tbl-go'],
+          subs: { go: 'C: 8 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Flow
+  title="PostgreSQL: adding a foreign key to 2,000,000 order items"
+  height={300}
+  nodes={[
+    { id: 'mig', label: 'Migration', sub: 'held 3 s in a transaction', x: 20, y: 20, w: 190 },
+    { id: 'items', label: 'order_items', sub: '2,000,000 rows', x: 290, y: 20, w: 200 },
+    { id: 'orders', label: 'orders', sub: 'referenced table', x: 570, y: 20, w: 210 },
+    { id: 'wait', label: '✗ Insert waits', sub: 'SHARE ROW EXCLUSIVE', x: 240, y: 200, w: 180 },
+    { id: 'go', label: '✓ Insert proceeds', sub: 'SHARE UPDATE EXCL.', x: 460, y: 200, w: 180 },
+    { id: 'rej', label: '✗ Rejected', sub: 'orphan row', x: 660, y: 200, w: 130 },
+  ]}
+  edges={[
+    { id: 'mig-items', from: 'mig', to: 'items', label: 'ALTER' },
+    { id: 'items-orders', from: 'items', to: 'orders', label: 'lookup' },
+    { id: 'items-wait', from: 'items', to: 'wait' },
+    { id: 'items-go', from: 'items', to: 'go' },
+    { id: 'orders-rej', from: 'orders', to: 'rej' },
+  ]}
+  cases={[
+    {
+      title: 'ADD FOREIGN KEY directly',
+      path: 'ADD CONSTRAINT … FOREIGN KEY → scan 2,000,000 rows under SHARE ROW EXCLUSIVE on both tables → insert into order_items ✗ waits 2,312 ms',
+      summary: 'Validation runs under a lock that blocks writes to both tables.',
+      steps: [
+        {
+          title: 'Locks and wait',
+          note: 'pg_locks during the ALTER: ShareRowExclusiveLock on orders and on order_items. The ALTER itself took 227–664 ms; inside a migration transaction held for 3 s, an INSERT into order_items waited 2,312 ms. UPDATE on orders conflicts with the same lock.',
+          code: 'ALTER TABLE order_items ADD CONSTRAINT order_items_order_fk\n  FOREIGN KEY (order_id) REFERENCES orders (id);',
+          active: ['mig', 'items', 'orders', 'wait'],
+          edges: ['mig-items', 'items-orders', 'items-wait'],
+          subs: { wait: '2,312 ms' },
+        },
+      ],
+    },
+    {
+      title: 'NOT VALID, then VALIDATE',
+      path: 'ADD … NOT VALID ✓ 3 ms → VALIDATE ✓ 223–280 ms under SHARE UPDATE EXCLUSIVE → inserts ✓ 2 ms; orphan ✗ VALIDATE fails',
+      summary: 'New rows are checked at once; old rows are checked without blocking writes.',
+      steps: [
+        {
+          title: 'Two steps',
+          note: 'NOT VALID: 3.1 ms. VALIDATE: 223–280 ms. In a held transaction around VALIDATE, an item insert took 2 ms and an order update 1 ms.',
+          code: 'ALTER TABLE order_items ADD CONSTRAINT order_items_order_fk\n  FOREIGN KEY (order_id) REFERENCES orders (id) NOT VALID;\nALTER TABLE order_items VALIDATE CONSTRAINT order_items_order_fk;',
+          active: ['mig', 'items', 'orders', 'go'],
+          edges: ['mig-items', 'items-orders', 'items-go'],
+          subs: { go: '2 ms' },
+        },
+        {
+          title: 'An orphan',
+          note: 'With an item pointing at order 5,000,000 (which does not exist), NOT VALID still succeeded and a new orphan insert was rejected, but VALIDATE failed: insert or update on table "order_items" violates foreign key constraint "order_items_order_fk", Key (order_id)=(5000000) is not present in table "orders". After deleting the orphan, VALIDATE succeeded (convalidated = t).',
+          active: ['items', 'orders', 'rej'],
+          edges: ['items-orders', 'orders-rej'],
+          subs: { rej: 'order 5,000,000' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MySQL InnoDB
+
+<Flow
+  title="MySQL: metadata-lock queue and foreign keys"
+  height={300}
+  nodes={[
+    { id: 'a', label: 'A: open transaction', sub: 'read order 1, idle 6 s', x: 20, y: 20, w: 190 },
+    { id: 'mdl', label: 'Metadata lock', sub: 'orders / order_items', x: 290, y: 20, w: 200 },
+    { id: 'b', label: 'B: migration', sub: 'ALTER TABLE', x: 570, y: 20, w: 210 },
+    { id: 'c', label: 'C: query', sub: 'SELECT or INSERT', x: 20, y: 200, w: 190 },
+    { id: 'wait', label: '✗ C waits', sub: 'metadata lock', x: 290, y: 200, w: 180 },
+    { id: 'go', label: '✓ C proceeds', sub: 'no wait', x: 530, y: 200, w: 180 },
+  ]}
+  edges={[
+    { id: 'a-mdl', from: 'a', to: 'mdl', label: 'shared' },
+    { id: 'b-mdl', from: 'b', to: 'mdl', label: 'exclusive' },
+    { id: 'c-mdl', from: 'c', to: 'mdl', quiet: true },
+    { id: 'mdl-wait', from: 'mdl', to: 'wait' },
+    { id: 'mdl-go', from: 'mdl', to: 'go' },
+  ]}
+  cases={[
+    {
+      title: 'INSTANT ALTER behind a transaction',
+      path: 'A holds shared MDL → B (ALGORITHM=INSTANT) waits → C queues ✗ 4,067 ms; with lock_wait_timeout = 1: B ✗ ERROR 1205, C ✓ 3 ms',
+      summary: 'Instant DDL is instant only once it has the lock.',
+      steps: [
+        {
+          title: 'The queue',
+          note: 'PROCESSLIST showed "Waiting for table metadata lock" for B (ALTER … ADD COLUMN gift_wrap, ALGORITHM=INSTANT) and for C (SELECT status FROM orders WHERE id = 5). C took 4,067 ms, B 5,090 ms.',
+          code: "-- A: BEGIN; SELECT status FROM orders WHERE id = 1 INTO @s; SELECT SLEEP(6); COMMIT;\nALTER TABLE orders ADD COLUMN gift_wrap TINYINT NULL, ALGORITHM=INSTANT;   -- B\nSELECT status FROM orders WHERE id = 5;                                    -- C",
+          active: ['a', 'b', 'c', 'mdl', 'wait'],
+          edges: ['a-mdl', 'b-mdl', 'c-mdl', 'mdl-wait'],
+          subs: { wait: 'C: 4,067 ms' },
+        },
+        {
+          title: 'Give up fast',
+          note: 'B with SET SESSION lock_wait_timeout = 1: ERROR 1205 (HY000): Lock wait timeout exceeded; try restarting transaction. C: 3 ms.',
+          code: 'SET SESSION lock_wait_timeout = 1;\nALTER TABLE orders ADD COLUMN gift_wrap TINYINT NULL, ALGORITHM=INSTANT;   -- ERROR 1205',
+          active: ['a', 'b', 'c', 'mdl', 'go'],
+          edges: ['a-mdl', 'b-mdl', 'c-mdl', 'mdl-go'],
+          subs: { go: 'C: 3 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Adding a foreign key',
+      path: 'INPLACE ✗ needs foreign_key_checks=OFF → COPY ✓ 7,125 ms, INSERT ✗ waits 6,633 ms → checks OFF + INPLACE ✓ 9 ms, orphans kept',
+      summary: 'MySQL offers "check everything while blocking writes" or "check nothing".',
+      steps: [
+        {
+          title: 'INPLACE refused, COPY blocks',
+          note: 'INPLACE: ERROR 1846: ALGORITHM=INPLACE is not supported. Reason: Adding foreign keys needs foreign_key_checks=OFF. Try ALGORITHM=COPY. COPY: 7,125 ms; an INSERT into order_items issued 0.5 s in waited 6,633 ms. With an orphan present, COPY failed: ERROR 1452 Cannot add or update a child row: a foreign key constraint fails.',
+          code: 'ALTER TABLE order_items ADD CONSTRAINT order_items_order_fk\n  FOREIGN KEY (order_id) REFERENCES orders (id), ALGORITHM=COPY;',
+          active: ['b', 'mdl', 'c', 'wait'],
+          edges: ['b-mdl', 'c-mdl', 'mdl-wait'],
+          subs: { wait: 'INSERT 6,633 ms' },
+        },
+        {
+          title: 'Checks off: fast and unchecked',
+          note: 'SET foreign_key_checks = 0, then INPLACE: 9 ms, and the INSERT during it took 12 ms. The orphan (order 5,000,000) was still there afterwards; a new orphan was rejected with ERROR 1452 once checks were back on. Find existing orphans yourself with a LEFT JOIN before trusting the key.',
+          code: "SET SESSION foreign_key_checks = 0;\nALTER TABLE order_items ADD CONSTRAINT order_items_order_fk\n  FOREIGN KEY (order_id) REFERENCES orders (id), ALGORITHM=INPLACE;   -- 9 ms\nSET SESSION foreign_key_checks = 1;\nSELECT i.id FROM order_items i LEFT JOIN orders o ON o.id = i.order_id WHERE o.id IS NULL;",
+          active: ['b', 'mdl', 'c', 'go'],
+          edges: ['b-mdl', 'c-mdl', 'mdl-go'],
+          subs: { go: '9 ms, 1 orphan kept' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB: $jsonSchema on existing data
+
+<Flow
+  title="MongoDB: adding a validator to 1,000,000 orders"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'insert / update', x: 20, y: 20, w: 190 },
+    { id: 'val', label: '$jsonSchema validator', sub: 'level + action', x: 290, y: 20, w: 200 },
+    { id: 'coll', label: 'orders', sub: '999,999 v1, few v2', x: 570, y: 20, w: 210 },
+    { id: 'rej', label: '✗ Rejected', sub: 'code 121', x: 240, y: 200, w: 180 },
+    { id: 'ok', label: '✓ Written', sub: 'valid or exempt', x: 460, y: 200, w: 180 },
+    { id: 'warn', label: '✓ Logged', sub: 'action warn', x: 660, y: 200, w: 130 },
+  ]}
+  edges={[
+    { id: 'app-val', from: 'app', to: 'val', label: 'write' },
+    { id: 'val-coll', from: 'val', to: 'coll', label: 'store' },
+    { id: 'val-rej', from: 'val', to: 'rej' },
+    { id: 'val-ok', from: 'val', to: 'ok' },
+    { id: 'val-warn', from: 'val', to: 'warn' },
+  ]}
+  cases={[
+    {
+      title: 'strict / error',
+      path: 'collMod validator (66 ms, no scan) → v1 insert ✗ 121 → v2 insert ✓ → update of an old v1 document ✗ 121',
+      summary: 'Existing documents are not checked when the validator is added, only when they are written.',
+      steps: [
+        {
+          title: 'Add the validator',
+          note: 'collMod returned in 66 ms on 1,000,000 documents: it does not scan. Finding the documents that would fail took a full scan: 999,999 in 2,016 ms.',
+          code: "db.runCommand({ collMod: 'orders', validator: { $jsonSchema: schema },\n  validationLevel: 'strict', validationAction: 'error' })\ndb.orders.countDocuments({ $nor: [{ $jsonSchema: schema }] })   // 999,999",
+          active: ['val', 'coll'],
+          edges: ['val-coll'],
+          subs: { coll: '999,999 would fail' },
+        },
+        {
+          title: 'Writes',
+          note: 'Insert in the v1 shape: DocumentValidationFailure 121, Document failed validation. Insert in the v2 shape: accepted. Changing only the status of old order 20: also 121, because under strict every updated document must pass.',
+          active: ['app', 'val', 'rej', 'ok', 'coll'],
+          edges: ['app-val', 'val-rej', 'val-ok', 'val-coll'],
+          subs: { rej: 'v1 insert, old update' },
+        },
+      ],
+    },
+    {
+      title: 'moderate',
+      path: 'validationLevel moderate → update of an already-invalid v1 document ✓ → making a valid v2 document invalid ✗ 121',
+      summary: 'MongoDB\'s NOT VALID: old bad documents can still be updated; good ones must stay good.',
+      steps: [
+        {
+          title: 'Old documents exempt',
+          note: 'Order 20 (v1): status update accepted, modifiedCount 1. Order 9 (v2, valid): setting status "lost" (not in the enum) was rejected with 121.',
+          code: "db.runCommand({ collMod: 'orders', validationLevel: 'moderate' })",
+          active: ['app', 'val', 'ok', 'rej'],
+          edges: ['app-val', 'val-ok', 'val-rej'],
+          subs: { ok: 'old v1 updated' },
+        },
+      ],
+    },
+    {
+      title: 'validationAction warn',
+      path: 'validationAction warn → v1 insert ✓ written → server log "Document would fail validation"',
+      summary: 'Observe before enforcing.',
+      steps: [
+        {
+          title: 'Log only',
+          note: 'The v1-shape insert succeeded, and getLog showed a "Document would fail validation" entry. Run warn first to find writers that still produce old shapes, then switch to error.',
+          code: "db.runCommand({ collMod: 'orders', validationAction: 'warn' })",
+          active: ['app', 'val', 'warn'],
+          edges: ['app-val', 'val-warn'],
+          subs: { warn: 'logged' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| ALTER behind a long transaction | waits; later SELECTs queue (4,126 ms) | waits on MDL; later SELECTs queue (4,067 ms) | `collMod` 66 ms (no long transaction in the lab) |
+| Give up quickly | `lock_timeout = '1s'` → error after 1,026 ms | `lock_wait_timeout = 1` → ERROR 1205 | — |
+| Add FK / rule on existing data | `NOT VALID` + `VALIDATE` (writes continue) | COPY (writes wait 6.6 s) or unchecked INPLACE | validator with `moderate` or `warn` |
+| Existing violations | VALIDATE fails, names the key | COPY fails (1452); checks off keeps them | stay until written; `$nor: [$jsonSchema]` finds them |
+
+<Pitfall>
+`lock_timeout` belongs in the migration session, not in the server configuration, and a migration that times out must be **retried**, not abandoned halfway. Run each step in its own short transaction, set `lock_timeout` (PostgreSQL) or `lock_wait_timeout` (MySQL) to a second or two, retry with backoff, and find the transaction that blocks it (`pg_blocking_pids()`, `performance_schema.metadata_locks`). An idle-in-transaction session left by a reporting tool is the usual culprit.
+</Pitfall>
+
+## Real-world scenario: the 10 ms migration that took checkout down
+
+A deploy adds a nullable column to `orders`: metadata only, 7 ms in staging. In production a BI analyst has a transaction open in a SQL client since lunch, having run one SELECT on `orders`. The ALTER waits for it; every checkout query queues behind the ALTER; connection pools fill in seconds and the site returns errors until someone kills the analyst's session 6 minutes later.
+
+| Fix | Effect |
+|---|---|
+| `SET lock_timeout = '2s'` in the migration, with retries | The ALTER fails, checkout never queues |
+| `idle_in_transaction_session_timeout` for BI roles (PostgreSQL) | Forgotten transactions end on their own |
+| Pre-flight check for transactions older than N seconds on the table | Migration waits for a clean moment |
+| Constraints added `NOT VALID`, validated separately | The long scan never holds a write-blocking lock |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Indexing Session 8, Concept 3](/blogs/databases/indexing/session-8-when-indexes-hurt/concept-3-concurrently-locking) | `CREATE INDEX CONCURRENTLY` and the MySQL index-build queue |
+| [Transactions Session 8, Concept 1](/blogs/databases/transactions/session-8-when-transactions-hurt/concept-1-idle-in-transaction) | Idle-in-transaction sessions that block DDL |
+| [Session 6, Concept 5](/blogs/databases/schema-design/session-6-keys-and-identifiers/concept-5-foreign-keys) | What foreign keys cost on every insert and delete |
+
+## Key takeaways
+
+1. Every ALTER needs a moment of exclusive lock; behind an open transaction it waits, and all later queries queue behind it.
+2. Set `lock_timeout` / `lock_wait_timeout` in migration sessions and retry; a 1 s timeout turned a 4 s stall into an 8 ms SELECT.
+3. PostgreSQL: add foreign keys and checks `NOT VALID`, then `VALIDATE` under a lock that allows writes.
+4. MySQL: an FK either copies the table (writes blocked) or is added unchecked with `foreign_key_checks=0`; check for orphans yourself.
+5. MongoDB: a validator checks writes, not existing documents; `moderate` and `warn` let you introduce it gradually.
+
+## Check questions
+
+1. Why did a SELECT, which does not conflict with transaction A, wait 4 s?
+2. What does `lock_timeout` change for the ALTER and for the queries behind it, and what must the migration tool do on timeout?
+3. Why does `VALIDATE CONSTRAINT` not block inserts while `ADD FOREIGN KEY` does?
+4. What are the two ways MySQL can add a foreign key to a large table, and what does each cost or risk?
+5. You add a `$jsonSchema` validator to a collection where most documents are in an old shape. Which level and action do you start with, and why?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-8-schema-changes/concept-4-lock-queues-and-constraints/answers">Worked answers to Q1–Q5</DeepDive>

@@ -1,0 +1,313 @@
+---
+title: "Concept 2: Adding columns and NOT NULL"
+description: "Adding a column is metadata-only in PostgreSQL and MySQL when its default is constant: 2–4 ms in PostgreSQL (fast default, file unchanged), 7 ms with ALGORITHM=INSTANT in MySQL, on 1,000,000 orders. A volatile default rewrote the PostgreSQL table (588 ms for clock_timestamp(), 1,060 ms for gen_random_uuid()); an expression default forced ALGORITHM=COPY in MySQL, where the 65th instant change failed with 'Maximum row versions reached'. SET NOT NULL scanned the table under an ACCESS EXCLUSIVE lock (a SELECT waited 2,073 ms in a held transaction); a validated CHECK made it take 2 ms."
+type: "concept"
+tags: ["schema-design", "migrations", "alter-table", "instant-ddl", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/sql-altertable.html#SQL-ALTERTABLE-NOTES"
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html#online-ddl-column-operations"
+  - "https://dev.mysql.com/doc/refman/8.4/en/information-schema-innodb-tables-table.html"
+  - "https://www.mongodb.com/docs/manual/core/schema-validation/"
+---
+
+<Tldr>
+The cost of adding a column depends on whether existing rows must be **rewritten**. With a constant default, neither PostgreSQL nor MySQL touches the rows: PostgreSQL 11+ stores the default once (`attmissingval`) and returns it for old rows; on 1,000,000 orders `ADD COLUMN currency text NOT NULL DEFAULT 'VND'` took **1.8 ms** and the table file did not change. `DEFAULT now()` is also evaluated once (22 ms, one distinct value). A **volatile** default must be computed per row, so PostgreSQL **rewrote the table**: **588 ms** for `clock_timestamp()` and **1,060 ms** for `gen_random_uuid()` (best of 3), holding an ACCESS EXCLUSIVE lock. MySQL 8.4's `ALGORITHM=INSTANT` added nullable and defaulted columns in **7 ms**; an expression default (`DEFAULT (JSON_OBJECT())`) allowed only `ALGORITHM=COPY`, a `UUID()` default was refused as unsafe for the binary log, and after **64** instant column changes the next one failed with `Maximum row versions reached`. Making an existing column **NOT NULL** needs proof that no NULL exists: PostgreSQL's `SET NOT NULL` scanned the table (79 ms) under ACCESS EXCLUSIVE, so a held migration transaction made a SELECT wait **2,073 ms**; adding `CHECK (… IS NOT NULL) NOT VALID`, validating it under a weaker lock (60 ms, SELECT 0.7 ms meanwhile), then `SET NOT NULL` took **2.1 ms**. MySQL rebuilt the table (1.7 s, writes allowed). MongoDB has nothing to alter: a new field simply appears in new documents.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Rewrite | Every row is copied to a new file (PostgreSQL) or rebuilt table (MySQL) |
+| Fast default (PostgreSQL 11+) | A non-volatile default stored once in the catalog and returned for rows written before the column existed |
+| `ALGORITHM=INSTANT` (MySQL 8.0.29+ for any column position, from the documentation) | Only the data dictionary changes; rows are untouched |
+| Row version (MySQL) | Each INSTANT ADD or DROP COLUMN creates one; a table may have 64 |
+| Volatile function | Can return a different value for every row (`clock_timestamp()`, `random()`, `gen_random_uuid()`) |
+| **✓ Metadata only** / **✗ Rewrite** | Old rows are left alone / every row is copied |
+
+All timings on the 1,000,000-row `orders` table of the [lab](/blogs/databases/schema-design/session-8-schema-changes/lab) (84–98 MB), best of 3, dropping the column between runs. A changed `pg_relation_filenode('orders')` shows that PostgreSQL wrote a new file.
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: ADD COLUMN and SET NOT NULL on 1,000,000 orders"
+  height={300}
+  nodes={[
+    { id: 'mig', label: 'Migration', sub: 'ALTER TABLE orders', x: 20, y: 20, w: 190 },
+    { id: 'cat', label: 'Catalog', sub: 'pg_attribute', x: 290, y: 20, w: 200 },
+    { id: 'heap', label: 'orders heap', sub: '1,000,000 rows', x: 570, y: 20, w: 210 },
+    { id: 'meta', label: '✓ Metadata only', sub: 'file unchanged', x: 240, y: 200, w: 180 },
+    { id: 'rw', label: '✗ Rewrite or scan', sub: 'ACCESS EXCLUSIVE', x: 460, y: 200, w: 180 },
+    { id: 'wait', label: 'SELECT waits', sub: 'behind the lock', x: 660, y: 200, w: 130 },
+  ]}
+  edges={[
+    { id: 'mig-cat', from: 'mig', to: 'cat', label: 'DDL' },
+    { id: 'cat-heap', from: 'cat', to: 'heap', label: 'rows' },
+    { id: 'cat-meta', from: 'cat', to: 'meta' },
+    { id: 'heap-rw', from: 'heap', to: 'rw' },
+    { id: 'heap-wait', from: 'heap', to: 'wait' },
+  ]}
+  cases={[
+    {
+      title: 'Nullable column or constant default',
+      path: 'ADD COLUMN gift_wrap boolean ✓ 4.3 ms; ADD COLUMN currency DEFAULT \'VND\' ✓ 1.8 ms, attmissingval {VND}',
+      summary: 'Old rows are not touched; the default is stored once.',
+      steps: [
+        {
+          title: 'Nullable',
+          note: 'Best 4.3 ms. Old rows simply have no value for the new column, which reads as NULL.',
+          code: 'ALTER TABLE orders ADD COLUMN gift_wrap boolean;',
+          active: ['mig', 'cat', 'meta'],
+          edges: ['mig-cat', 'cat-meta'],
+          subs: { meta: '4.3 ms' },
+        },
+        {
+          title: 'Constant default, even NOT NULL',
+          note: 'Best 1.8 ms; filenode 62112 before and after. pg_attribute: atthasmissing = t, attmissingval = {VND}: rows written before the ALTER return VND without being rewritten. DEFAULT now() also qualifies (22 ms; all 1,000,000 old rows got the same single value).',
+          code: "ALTER TABLE orders ADD COLUMN currency text NOT NULL DEFAULT 'VND';\nSELECT attname, atthasmissing, attmissingval FROM pg_attribute\nWHERE attrelid = 'orders'::regclass AND attname = 'currency';",
+          active: ['mig', 'cat', 'meta'],
+          edges: ['mig-cat', 'cat-meta'],
+          subs: { cat: 'attmissingval {VND}', meta: '1.8 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Volatile default',
+      path: 'ADD COLUMN … DEFAULT clock_timestamp() → value per row → ✗ table rewritten (588 ms), new filenode',
+      summary: 'A value that differs per row has to be written into every row.',
+      steps: [
+        {
+          title: 'clock_timestamp() and gen_random_uuid()',
+          note: 'clock_timestamp(): best 588 ms (845, 588, 627); gen_random_uuid(): best 1,060 ms. Filenode changed (62112 → 62130 → 62137): a full copy of the table and its indexes, under ACCESS EXCLUSIVE, so reads and writes wait for the whole time. On a 100 GB table this is an outage.',
+          code: 'ALTER TABLE orders ADD COLUMN imported_at timestamptz DEFAULT clock_timestamp();\nALTER TABLE orders ADD COLUMN public_ref uuid DEFAULT gen_random_uuid();',
+          active: ['mig', 'cat', 'heap', 'rw'],
+          edges: ['mig-cat', 'cat-heap', 'heap-rw'],
+          subs: { rw: '588 / 1,060 ms' },
+        },
+      ],
+    },
+    {
+      title: 'SET NOT NULL directly',
+      path: 'SET NOT NULL → full scan for NULLs (79 ms) under ACCESS EXCLUSIVE → SELECT in another session ✗ waits',
+      summary: 'Cheap here, proportional to table size, and it blocks reads.',
+      steps: [
+        {
+          title: 'Scan under the strongest lock',
+          note: 'Best 79 ms on 1,000,000 rows. Inside a migration transaction that stayed open 3 s, a SELECT by primary key waited 2,073 ms: pg_locks showed AccessExclusiveLock held by the migration.',
+          code: "ALTER TABLE orders ALTER COLUMN channel SET NOT NULL;\n-- held: BEGIN; ALTER …; SELECT pg_sleep(3); COMMIT;\n-- other session: SELECT count(*) FROM orders WHERE id = 5;   -- 2,073 ms",
+          active: ['mig', 'cat', 'heap', 'rw', 'wait'],
+          edges: ['mig-cat', 'cat-heap', 'heap-rw', 'heap-wait'],
+          subs: { wait: '2,073 ms' },
+        },
+      ],
+    },
+    {
+      title: 'NOT NULL through a validated CHECK',
+      path: 'CHECK NOT VALID ✓ 1.9 ms → VALIDATE (scan, SHARE UPDATE EXCLUSIVE) ✓ 60 ms, SELECT 0.7 ms → SET NOT NULL ✓ 2.1 ms, no scan',
+      summary: 'The scan moves to a lock that lets reads and writes continue.',
+      steps: [
+        {
+          title: 'Add the check without checking',
+          note: 'NOT VALID: new and updated rows are checked from now on; existing rows are not. 1.9 ms.',
+          code: 'ALTER TABLE orders ADD CONSTRAINT channel_nn CHECK (channel IS NOT NULL) NOT VALID;',
+          active: ['mig', 'cat', 'meta'],
+          edges: ['mig-cat', 'cat-meta'],
+          subs: { meta: '1.9 ms' },
+        },
+        {
+          title: 'Validate under a weak lock',
+          note: 'VALIDATE scans the table (60 ms) holding ShareUpdateExclusiveLock. In a held transaction, a SELECT took 0.7 ms and an INSERT 12.8 ms meanwhile.',
+          code: 'ALTER TABLE orders VALIDATE CONSTRAINT channel_nn;',
+          active: ['mig', 'cat', 'heap', 'meta'],
+          edges: ['mig-cat', 'cat-heap'],
+          subs: { heap: 'scan, writes continue' },
+        },
+        {
+          title: 'SET NOT NULL uses the proof',
+          note: '2.1 ms. With client_min_messages = debug1: DEBUG: existing constraints on column "orders.channel" are sufficient to prove that it does not contain nulls. Drop the CHECK afterwards.',
+          code: 'ALTER TABLE orders ALTER COLUMN channel SET NOT NULL;\nALTER TABLE orders DROP CONSTRAINT channel_nn;',
+          active: ['mig', 'cat', 'meta'],
+          edges: ['mig-cat', 'cat-meta'],
+          subs: { meta: '2.1 ms, no scan' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MySQL InnoDB
+
+<Flow
+  title="MySQL: ADD COLUMN algorithms on 1,000,000 orders"
+  height={300}
+  nodes={[
+    { id: 'mig', label: 'Migration', sub: 'ALTER TABLE orders', x: 20, y: 20, w: 190 },
+    { id: 'dd', label: 'Data dictionary', sub: 'row versions', x: 290, y: 20, w: 200 },
+    { id: 'tbl', label: 'Clustered index', sub: '1,000,000 rows', x: 570, y: 20, w: 210 },
+    { id: 'inst', label: '✓ INSTANT', sub: 'dictionary only', x: 240, y: 200, w: 180 },
+    { id: 'rb', label: 'INPLACE / COPY', sub: 'table rebuilt', x: 460, y: 200, w: 180 },
+    { id: 'err', label: '✗ Refused', sub: 'error', x: 660, y: 200, w: 130 },
+  ]}
+  edges={[
+    { id: 'mig-dd', from: 'mig', to: 'dd', label: 'DDL' },
+    { id: 'dd-tbl', from: 'dd', to: 'tbl', label: 'rows' },
+    { id: 'dd-inst', from: 'dd', to: 'inst' },
+    { id: 'tbl-rb', from: 'tbl', to: 'rb' },
+    { id: 'tbl-err', from: 'tbl', to: 'err' },
+  ]}
+  cases={[
+    {
+      title: 'INSTANT add',
+      path: 'ADD COLUMN … ALGORITHM=INSTANT ✓ 7 ms (nullable or constant default); DEFAULT CURRENT_TIMESTAMP ✓ one value for all old rows',
+      summary: 'Instant for nullable, constant-default and CURRENT_TIMESTAMP-default columns.',
+      steps: [
+        {
+          title: 'Nullable and defaulted',
+          note: 'Best 7 ms for both. TOTAL_ROW_VERSIONS in information_schema.INNODB_TABLES rises by one per instant change. DATETIME DEFAULT CURRENT_TIMESTAMP was also instant: COUNT(DISTINCT imported_at) over the old rows was 1, the time of the ALTER.',
+          code: "ALTER TABLE orders ADD COLUMN gift_wrap TINYINT NULL, ALGORITHM=INSTANT;\nALTER TABLE orders ADD COLUMN currency CHAR(3) NOT NULL DEFAULT 'VND', ALGORITHM=INSTANT;\nALTER TABLE orders ADD COLUMN imported_at DATETIME DEFAULT CURRENT_TIMESTAMP, ALGORITHM=INSTANT;",
+          active: ['mig', 'dd', 'inst'],
+          edges: ['mig-dd', 'dd-inst'],
+          subs: { inst: '7 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Expression default',
+      path: 'DEFAULT (JSON_OBJECT()) → INSTANT ✗ → INPLACE ✗ → COPY only; DEFAULT (UUID_TO_BIN(UUID())) ✗ unsafe for binlog',
+      summary: 'Per-row values mean a full table copy, or no ALTER at all.',
+      steps: [
+        {
+          title: 'Errors per algorithm',
+          note: 'INSTANT: ERROR 1845: ALGORITHM=INSTANT is not supported for this operation. Try ALGORITHM=COPY/INPLACE. INPLACE: ERROR 1845: … Try ALGORITHM=COPY. With a UUID() default: ERROR 1674: Statement is unsafe because it uses a system function that may return a different value on the replica (binlog_format ROW on the lab server).',
+          code: "ALTER TABLE orders ADD COLUMN attrs JSON DEFAULT (JSON_OBJECT()), ALGORITHM=INSTANT;\nALTER TABLE orders ADD COLUMN attrs JSON DEFAULT (JSON_OBJECT()), ALGORITHM=INPLACE;\nALTER TABLE orders ADD COLUMN public_ref BINARY(16) DEFAULT (UUID_TO_BIN(UUID())), ALGORITHM=INSTANT;",
+          active: ['mig', 'dd', 'tbl', 'err'],
+          edges: ['mig-dd', 'dd-tbl', 'tbl-err'],
+          subs: { err: '1845 / 1674' },
+        },
+      ],
+    },
+    {
+      title: 'The 64-version limit',
+      path: '64 INSTANT ADD COLUMNs ✓ → 65th ✗ ERROR 4092 → plain ALTER rebuilds and resets the count to 0',
+      summary: 'INSTANT is a budget, not a free pass.',
+      steps: [
+        {
+          title: 'Run out of row versions',
+          note: 'On a 2-row table, 64 instant adds succeeded (TOTAL_ROW_VERSIONS 64). The 65th: ERROR 4092 (HY000): Maximum row versions reached for table sd78/rv_test. No more columns can be added or dropped instantly. Please use COPY/INPLACE. A plain ADD COLUMN then rebuilt the table and TOTAL_ROW_VERSIONS returned to 0. On a 1 TB table that rebuild is the expensive surprise.',
+          code: "ALTER TABLE rv_test ADD COLUMN c65 INT, ALGORITHM=INSTANT;   -- ERROR 4092\nSELECT TOTAL_ROW_VERSIONS FROM information_schema.INNODB_TABLES WHERE NAME = 'sd78/rv_test';",
+          active: ['mig', 'dd', 'tbl', 'err'],
+          edges: ['mig-dd', 'dd-tbl', 'tbl-err'],
+          subs: { dd: '64 of 64 used' },
+        },
+      ],
+    },
+    {
+      title: 'NOT NULL on an existing column',
+      path: 'MODIFY … NOT NULL → INSTANT ✗ → INPLACE ✓ rebuild 1.7 s, writes allowed; column with NULLs ✗ ERROR 1138',
+      summary: 'MySQL rebuilds the table to check and store the new rule.',
+      steps: [
+        {
+          title: 'Rebuild in place',
+          note: 'INSTANT: ERROR 1845. INPLACE, LOCK=NONE: best 1,746 ms (2,080 / 1,746 / 1,976 …). On gift_wrap, which has NULLs: ERROR 1138 (22004): Invalid use of NULL value; backfill first.',
+          code: "ALTER TABLE orders MODIFY channel VARCHAR(10) NOT NULL DEFAULT 'app', ALGORITHM=INPLACE, LOCK=NONE;\nALTER TABLE orders MODIFY gift_wrap TINYINT NOT NULL, ALGORITHM=INPLACE, LOCK=NONE;   -- ERROR 1138",
+          active: ['mig', 'dd', 'tbl', 'rb'],
+          edges: ['mig-dd', 'dd-tbl', 'tbl-rb'],
+          subs: { rb: '1,746 ms, writes OK' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB
+
+<Flow
+  title="MongoDB: a new field"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'New app version', sub: 'writes currency', x: 20, y: 20, w: 190 },
+    { id: 'coll', label: 'orders', sub: 'no table schema', x: 290, y: 20, w: 200 },
+    { id: 'val', label: 'Validator', sub: 'optional $jsonSchema', x: 570, y: 20, w: 210 },
+    { id: 'old', label: 'Old documents', sub: 'field missing', x: 240, y: 200, w: 180 },
+    { id: 'new', label: '✓ New documents', sub: 'field present', x: 460, y: 200, w: 180 },
+  ]}
+  edges={[
+    { id: 'app-coll', from: 'app', to: 'coll', label: 'insert' },
+    { id: 'coll-val', from: 'coll', to: 'val', label: 'check' },
+    { id: 'coll-old', from: 'coll', to: 'old' },
+    { id: 'val-new', from: 'val', to: 'new' },
+  ]}
+  cases={[
+    {
+      title: 'Add a field',
+      path: 'new code writes { currency: "VND" } → no ALTER → old documents lack the field → readers default it',
+      summary: 'The "default" lives in the reader or in a backfill.',
+      steps: [
+        {
+          title: 'Nothing to alter',
+          note: 'There is no ADD COLUMN: a new field appears in new documents. Old documents return no value for it, so readers must apply the default ({ currency: "VND" } when missing) or a backfill must add it (Concept 1: updateMany of 999,999 documents took 5.8–14.2 s and blocked no writer).',
+          code: "db.orders.insertOne({ _id: 2000001, marketplace: 'lazada', status: 'paid', currency: 'VND', total_vnd: 129000 })\ndb.orders.find({ currency: { $exists: false } }).count()   // old documents",
+          active: ['app', 'coll', 'old', 'new', 'val'],
+          edges: ['app-coll', 'coll-old', 'coll-val', 'val-new'],
+          subs: { old: '1,000,000 lack it' },
+        },
+      ],
+    },
+  ]}
+/>
+
+Requiring the field (the MongoDB equivalent of NOT NULL) is a `$jsonSchema` validator with `required`, and its `validationLevel` decides what happens to the old documents: Concept 4.
+
+## Comparison
+
+| Change on 1,000,000 rows | PostgreSQL 17 | MySQL 8.4 | MongoDB 8.0 |
+|---|---|---|---|
+| Nullable column | ✓ 4.3 ms | ✓ INSTANT 7 ms | nothing to do |
+| Constant default, NOT NULL | ✓ 1.8 ms (fast default) | ✓ INSTANT 7 ms | reader default or backfill |
+| `now()` / `CURRENT_TIMESTAMP` default | ✓ 22 ms, one value | ✓ INSTANT, one value | — |
+| Volatile / expression default | ✗ rewrite 588–1,060 ms | ✗ COPY only, or refused (UUID) | — |
+| Existing column to NOT NULL | 79 ms scan under ACCESS EXCLUSIVE, or 2 ms after a validated CHECK | INPLACE rebuild 1.7 s, writes allowed | `$jsonSchema` `required` |
+| Limit | 1,600 columns, dropped ones included (from the documentation) | 64 instant row versions | 16 MB per document |
+
+<Pitfall>
+"Add a column with a default" is instant only for a **constant** default. `DEFAULT gen_random_uuid()` or `DEFAULT clock_timestamp()` in PostgreSQL rewrites the whole table under ACCESS EXCLUSIVE (1,060 ms for 84 MB here, minutes for a large table), and an expression default in MySQL forces a table copy. Add the column without a default (or with a constant), set the default for new rows separately (`ALTER COLUMN … SET DEFAULT`, metadata only), and backfill existing rows in batches.
+</Pitfall>
+
+## Real-world scenario: a public order reference
+
+The team wants an unguessable `public_ref uuid` for order-tracking links and writes `ALTER TABLE orders ADD COLUMN public_ref uuid NOT NULL DEFAULT gen_random_uuid()` against 180 million orders. The migration tool runs it at 10:00; every query on `orders` queues behind the rewrite's ACCESS EXCLUSIVE lock, and checkout stops until someone cancels it.
+
+| Step | Statement | Cost |
+|---|---|---|
+| 1 | `ADD COLUMN public_ref uuid` | metadata only |
+| 2 | `ALTER COLUMN public_ref SET DEFAULT gen_random_uuid()` | metadata only (7 ms in the lab, file unchanged, old rows still NULL); new orders get one |
+| 3 | Batched `UPDATE … SET public_ref = gen_random_uuid() WHERE id BETWEEN … AND public_ref IS NULL` | row locks per batch only |
+| 4 | `CHECK (public_ref IS NOT NULL) NOT VALID`, `VALIDATE`, `SET NOT NULL` | scan under a weak lock, then 2 ms |
+| 5 | Unique index `CONCURRENTLY` | [Indexing Session 8](/blogs/databases/indexing/session-8-when-indexes-hurt/concept-3-concurrently-locking) |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Where the backfill fits in expand/contract |
+| Concept 4 | The same NOT VALID + VALIDATE pattern for foreign keys, and lock queues |
+| [Session 6, Concept 4](/blogs/databases/schema-design/session-6-keys-and-identifiers/concept-4-public-ids) | Choosing the public identifier itself |
+
+## Key takeaways
+
+1. Adding a nullable or constant-default column is metadata-only: 2–4 ms in PostgreSQL, 7 ms INSTANT in MySQL.
+2. A volatile default rewrites the PostgreSQL table under ACCESS EXCLUSIVE; an expression default forces COPY in MySQL.
+3. MySQL allows 64 instant column changes per table; the next one needs a rebuild.
+4. PostgreSQL `SET NOT NULL` scans under ACCESS EXCLUSIVE; a validated `CHECK (col IS NOT NULL)` lets it skip the scan.
+5. MongoDB has no column to add; defaults live in readers or backfills, rules in a validator.
+
+## Check questions
+
+1. Why did `DEFAULT 'VND'` take 1.8 ms but `DEFAULT clock_timestamp()` 588 ms on the same table?
+2. How can you tell from the catalog that PostgreSQL did not rewrite the table?
+3. What happens to a MySQL table after 64 instant column changes, and how would you plan for it?
+4. Why did a SELECT wait 2,073 ms behind `SET NOT NULL`, and how does the CHECK route avoid it?
+5. How do you add a `public_ref uuid NOT NULL` with a random default to a large table without a rewrite?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-8-schema-changes/concept-2-adding-columns/answers">Worked answers to Q1–Q5</DeepDive>

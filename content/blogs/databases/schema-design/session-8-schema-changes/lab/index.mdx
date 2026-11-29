@@ -1,0 +1,454 @@
+---
+title: "Lab and session quiz: Schema changes without downtime"
+description: "Seed 1,000,000 orders and 2,000,000 order items in PostgreSQL, MySQL and MongoDB, then run a full expand/contract migration with one-shot and batched backfills, time metadata-only and rewriting ALTERs, exhaust MySQL's 64 instant row versions, watch a SELECT queue behind an ALTER behind an idle transaction, fix it with lock timeouts, add foreign keys NOT VALID, and introduce a MongoDB $jsonSchema validator with each validation level."
+type: "how-to"
+tags: ["schema-design", "migrations", "online-ddl", "locking", "postgresql", "mysql", "mongodb", "lab"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/sql-altertable.html"
+  - "https://www.postgresql.org/docs/17/runtime-config-client.html#GUC-LOCK-TIMEOUT"
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/metadata-locking.html"
+  - "https://www.mongodb.com/docs/manual/core/schema-validation/"
+---
+
+<Tldr>
+Uses the shared lab containers (PostgreSQL 17 `idx-pg`, MySQL 8.4 `idx-mysql`, MongoDB 8.0 `idx-mongo`), database `sd`, with this session's own `orders` and `order_items` tables. Seeds are deterministic; timings come from a shared laptop under varying load (best of 3 or each run listed) and will differ. Most exercises need **two or three terminals**, or the small shell scripts shown. Run one engine at a time. The quoted results come from the same steps run in another database on the same servers.
+</Tldr>
+
+## Setup
+
+```bash
+alias pg='docker exec -it idx-pg psql -U postgres -d sd'
+alias my='docker exec -it idx-mysql mysql -uroot -plab sd'
+alias mg='docker exec -it idx-mongo mongosh --quiet sd'
+# non-interactive helpers for scripts
+P="docker exec -i idx-pg psql -U postgres -d sd -Atq"
+M="docker exec -i idx-mysql mysql -uroot -plab sd -N"
+```
+
+## Seeds
+
+```sql
+-- pg: 1,000,000 orders, 2,000,000 order items (84 MB + 130 MB)
+CREATE TABLE orders (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  marketplace text        NOT NULL,
+  shop_id     int         NOT NULL,
+  buyer_id    int         NOT NULL,
+  status      text        NOT NULL,
+  total_vnd   bigint      NOT NULL,
+  created_at  timestamptz NOT NULL,
+  note        text
+);
+INSERT INTO orders (marketplace, shop_id, buyer_id, status, total_vnd, created_at, note)
+SELECT (ARRAY['shopee','tiktok','lazada'])[1 + g % 3],
+       1 + g % 500,
+       1 + (g::bigint * 7919) % 200000,
+       (ARRAY['paid','packed','shipped','delivered','cancelled'])[1 + (g / 7) % 5],
+       1000 * (50 + g % 2000),
+       timestamptz '2026-01-01' + g * interval '20 seconds',
+       CASE WHEN g % 4 = 0 THEN 'leave at the guard house' END
+FROM generate_series(0, 999999) AS g;
+CREATE TABLE order_items (
+  id         bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  order_id   bigint NOT NULL,
+  sku        text   NOT NULL,
+  qty        int    NOT NULL,
+  price_vnd  bigint NOT NULL
+);
+INSERT INTO order_items (order_id, sku, qty, price_vnd)
+SELECT 1 + g / 2, 'SKU-' || lpad((g % 100000)::text, 6, '0'), 1 + g % 3, 1000 * (25 + g % 1000)
+FROM generate_series(0, 1999999) AS g;
+CREATE INDEX order_items_order_id ON order_items (order_id);
+CREATE INDEX orders_shop_id ON orders (shop_id);
+VACUUM ANALYZE orders, order_items;
+```
+
+```sql
+-- my: the same data
+CREATE TABLE orders (
+  id          BIGINT AUTO_INCREMENT PRIMARY KEY,
+  marketplace VARCHAR(10)  NOT NULL,
+  shop_id     INT          NOT NULL,
+  buyer_id    INT          NOT NULL,
+  status      VARCHAR(12)  NOT NULL,
+  total_vnd   BIGINT       NOT NULL,
+  created_at  DATETIME(6)  NOT NULL,
+  note        VARCHAR(100) NULL,
+  KEY orders_shop_id (shop_id)
+);
+SET SESSION cte_max_recursion_depth = 2000000;
+INSERT INTO orders (marketplace, shop_id, buyer_id, status, total_vnd, created_at, note)
+WITH RECURSIVE seq(g) AS (SELECT 0 UNION ALL SELECT g + 1 FROM seq WHERE g < 999999)
+SELECT ELT(1 + g % 3, 'shopee', 'tiktok', 'lazada'), 1 + g % 500, 1 + (g * 7919) % 200000,
+       ELT(1 + (g DIV 7) % 5, 'paid', 'packed', 'shipped', 'delivered', 'cancelled'),
+       1000 * (50 + g % 2000), TIMESTAMP '2026-01-01 00:00:00' + INTERVAL (g * 20) SECOND,
+       IF(g % 4 = 0, 'leave at the guard house', NULL)
+FROM seq;
+CREATE TABLE order_items (
+  id        BIGINT AUTO_INCREMENT PRIMARY KEY,
+  order_id  BIGINT      NOT NULL,
+  sku       VARCHAR(20) NOT NULL,
+  qty       INT         NOT NULL,
+  price_vnd BIGINT      NOT NULL,
+  KEY order_items_order_id (order_id)
+);
+INSERT INTO order_items (order_id, sku, qty, price_vnd)
+WITH RECURSIVE seq(g) AS (SELECT 0 UNION ALL SELECT g + 1 FROM seq WHERE g < 1999999)
+SELECT 1 + g DIV 2, CONCAT('SKU-', LPAD(g % 100000, 6, '0')), 1 + g % 3, 1000 * (25 + g % 1000) FROM seq;
+ANALYZE TABLE orders, order_items;
+```
+
+```js
+// s8_orders.js (MongoDB): the same 1,000,000 orders
+db.orders.drop();
+const mk = ['shopee', 'tiktok', 'lazada'], st = ['paid', 'packed', 'shipped', 'delivered', 'cancelled'];
+const t0 = Date.UTC(2026, 0, 1);
+let batch = [];
+for (let g = 0; g < 1000000; g++) {
+  const d = { _id: g + 1, marketplace: mk[g % 3], shop_id: 1 + g % 500, buyer_id: 1 + (g * 7919) % 200000,
+              status: st[Math.floor(g / 7) % 5], total_vnd: 1000 * (50 + g % 2000), created_at: new Date(t0 + g * 20000) };
+  if (g % 4 === 0) d.note = 'leave at the guard house';
+  batch.push(d);
+  if (batch.length === 10000) { db.orders.insertMany(batch, { ordered: false }); batch = []; }
+}
+print(db.orders.countDocuments());
+```
+
+Lab: MySQL `data_length` 76 MB (orders) and 119 MB (items); MongoDB `size` 123 MB; every `shop_id` stored as BSON `int`.
+
+## Exercise 1: Adding columns (Concept 2)
+
+Time each statement three times, dropping the column in between, and compare `pg_relation_filenode('orders')` before and after.
+
+```sql
+-- pg
+SELECT pg_relation_filenode('orders');
+\timing on
+ALTER TABLE orders ADD COLUMN gift_wrap boolean;
+ALTER TABLE orders ADD COLUMN currency text NOT NULL DEFAULT 'VND';
+ALTER TABLE orders ADD COLUMN imported_at timestamptz DEFAULT clock_timestamp();
+ALTER TABLE orders ADD COLUMN public_ref uuid DEFAULT gen_random_uuid();
+SELECT attname, atthasmissing, attmissingval FROM pg_attribute
+WHERE attrelid = 'orders'::regclass AND attname IN ('gift_wrap', 'currency');
+```
+
+Lab best of 3: 4.3 ms, 1.8 ms (filenode unchanged, `attmissingval {VND}`), 588 ms and 1,060 ms (new filenode each). `DEFAULT now()`: 22 ms, one distinct value.
+
+**NOT NULL two ways** (drop the column's NOT NULL and the check between runs):
+
+```sql
+-- pg
+ALTER TABLE orders ADD COLUMN channel text DEFAULT 'app';
+ALTER TABLE orders ALTER COLUMN channel SET NOT NULL;                                   -- scan
+ALTER TABLE orders ALTER COLUMN channel DROP NOT NULL;
+ALTER TABLE orders ADD CONSTRAINT channel_nn CHECK (channel IS NOT NULL) NOT VALID;    -- no scan
+ALTER TABLE orders VALIDATE CONSTRAINT channel_nn;                                      -- scan, weak lock
+SET client_min_messages = debug1;
+ALTER TABLE orders ALTER COLUMN channel SET NOT NULL;                                   -- uses the check
+RESET client_min_messages;
+```
+
+Lab: 79 ms; 1.9 ms; 60 ms; 2.1 ms with `DEBUG: existing constraints on column "orders.channel" are sufficient to prove that it does not contain nulls`. To see the locks, run `BEGIN; <statement>; SELECT pg_sleep(3); COMMIT;` in terminal A and, 1 s later in terminal B, `SELECT mode FROM pg_locks WHERE relation = 'orders'::regclass AND granted;` then a timed `SELECT count(*) FROM orders WHERE id = 5;`. Lab: SET NOT NULL held AccessExclusiveLock and the SELECT took 2,073 ms; VALIDATE (run alone, after the NOT VALID was committed) held ShareUpdateExclusiveLock, SELECT 0.7 ms, INSERT 12.8 ms.
+
+```sql
+-- my
+SELECT TOTAL_ROW_VERSIONS FROM information_schema.INNODB_TABLES WHERE NAME = CONCAT(DATABASE(), '/orders');
+ALTER TABLE orders ADD COLUMN gift_wrap TINYINT NULL, ALGORITHM=INSTANT;
+ALTER TABLE orders ADD COLUMN currency CHAR(3) NOT NULL DEFAULT 'VND', ALGORITHM=INSTANT;
+ALTER TABLE orders ADD COLUMN imported_at DATETIME DEFAULT CURRENT_TIMESTAMP, ALGORITHM=INSTANT;
+SELECT COUNT(DISTINCT imported_at) FROM orders;
+ALTER TABLE orders ADD COLUMN attrs JSON DEFAULT (JSON_OBJECT()), ALGORITHM=INSTANT;
+ALTER TABLE orders ADD COLUMN attrs JSON DEFAULT (JSON_OBJECT()), ALGORITHM=INPLACE;
+ALTER TABLE orders ADD COLUMN public_ref BINARY(16) DEFAULT (UUID_TO_BIN(UUID())), ALGORITHM=INSTANT;
+ALTER TABLE orders ADD COLUMN channel VARCHAR(10) NULL DEFAULT 'app', ALGORITHM=INSTANT;
+ALTER TABLE orders MODIFY channel VARCHAR(10) NOT NULL DEFAULT 'app', ALGORITHM=INSTANT;
+ALTER TABLE orders MODIFY channel VARCHAR(10) NOT NULL DEFAULT 'app', ALGORITHM=INPLACE, LOCK=NONE;
+ALTER TABLE orders MODIFY gift_wrap TINYINT NOT NULL, ALGORITHM=INPLACE, LOCK=NONE;
+```
+
+Lab: instant adds 7 ms (best of 3), one distinct `imported_at`; `attrs`: ERROR 1845 for INSTANT and for INPLACE (COPY only); `public_ref`: ERROR 1674 (unsafe statement, binlog_format ROW); NOT NULL: ERROR 1845 for INSTANT, INPLACE best 1,746 ms; `gift_wrap`: ERROR 1138 Invalid use of NULL value.
+
+**The 64-version budget.**
+
+```bash
+$M -e "CREATE TABLE rv_test (id INT PRIMARY KEY, a INT); INSERT INTO rv_test VALUES (1, 1), (2, 2);"
+for i in $(seq 1 70); do
+  out=$($M -e "ALTER TABLE rv_test ADD COLUMN c$i INT, ALGORITHM=INSTANT" 2>&1 | grep -v Warning)
+  [ -n "$out" ] && { echo "add #$i: $out"; break; }
+done
+$M -e "ALTER TABLE rv_test ADD COLUMN cx INT; SELECT TOTAL_ROW_VERSIONS FROM information_schema.INNODB_TABLES WHERE NAME = CONCAT(DATABASE(), '/rv_test'); DROP TABLE rv_test;"
+```
+
+Lab: `add #65: ERROR 4092 (HY000): Maximum row versions reached for table …/rv_test. No more columns can be added or dropped instantly. Please use COPY/INPLACE.`; after the plain ADD COLUMN, 0.
+
+Clean up the added columns in both engines before Exercise 2 (`ALTER TABLE orders DROP COLUMN …`).
+
+## Exercise 2: Type changes (Concept 3)
+
+```sql
+-- pg: run each 3 times, alternating back; compare filenodes
+\timing on
+ALTER TABLE orders ALTER COLUMN shop_id TYPE bigint;
+ALTER TABLE orders ALTER COLUMN shop_id TYPE int;
+ALTER TABLE orders ALTER COLUMN status TYPE varchar(20);
+ALTER TABLE orders ALTER COLUMN status TYPE varchar(50);
+ALTER TABLE orders ALTER COLUMN status TYPE text;
+```
+
+Lab: int → bigint best 794 ms (rewrite); varchar(20) → varchar(50) 4.1 ms and → text 2.9 ms (no rewrite); text → varchar(20) best 1,146 ms (rewrite). A SELECT by id started 0.3 s into int → bigint waited 713 ms and 430 ms in two runs.
+
+```sql
+-- my
+ALTER TABLE orders MODIFY shop_id BIGINT NOT NULL, ALGORITHM=INSTANT;
+ALTER TABLE orders MODIFY shop_id BIGINT NOT NULL, ALGORITHM=INPLACE;
+ALTER TABLE orders MODIFY shop_id BIGINT NOT NULL, ALGORITHM=COPY;
+ALTER TABLE orders MODIFY shop_id INT NOT NULL, ALGORITHM=COPY;
+ALTER TABLE orders MODIFY status VARCHAR(20) NOT NULL, ALGORITHM=COPY;
+ALTER TABLE orders MODIFY status VARCHAR(60) NOT NULL, ALGORITHM=INPLACE;
+ALTER TABLE orders MODIFY status VARCHAR(64) NOT NULL, ALGORITHM=INPLACE;
+```
+
+Lab: ERROR 1846 "Need to rebuild the table to change column type" and "Cannot change column type INPLACE. Try ALGORITHM=COPY."; COPY best 2,788 ms; VARCHAR(20) → (60) INPLACE 6 ms; (64) ERROR 1846.
+
+**Writers during COPY and INPLACE.** Start the ALTER in the background and insert from a second session 0.7 s later:
+
+```bash
+for ALT in "MODIFY shop_id BIGINT NOT NULL, ALGORITHM=COPY" \
+           "FORCE, ALGORITHM=INPLACE, LOCK=NONE"; do
+  $M -e "SET @t0 = SYSDATE(6); ALTER TABLE orders $ALT;
+         SELECT 'alter ms', ROUND(TIMESTAMPDIFF(MICROSECOND, @t0, SYSDATE(6)) / 1000);" &
+  sleep 0.7
+  $M -e "SET @t0 = SYSDATE(6);
+         INSERT INTO orders (marketplace, shop_id, buyer_id, status, total_vnd, created_at) VALUES ('shopee', 1, 1, 'paid', 100000, NOW(6));
+         SELECT 'insert ms', ROUND(TIMESTAMPDIFF(MICROSECOND, @t0, SYSDATE(6)) / 1000);"
+  wait
+done
+```
+
+Lab: during COPY the INSERT waited 2,434 / 9,320 / 8,747 ms (ALTER 3,092 / 10,093 / 9,387 ms) and a SELECT by id took 0–13 ms; during INPLACE rebuilds of 4.9–5.9 s (a column toggled between NULL and NOT NULL) inserts took 14–56 ms, and during `FORCE, ALGORITHM=INPLACE, LOCK=NONE` (3,402 ms) 12 ms.
+
+```js
+// MongoDB: convert shop_id from int to long in batches
+const types = () => JSON.stringify(db.orders.aggregate([{ $group: { _id: { $type: '$shop_id' }, n: { $sum: 1 } } }]).toArray());
+for (let lo = 0; lo < 500000; lo += 10000)
+  db.orders.updateMany({ _id: { $gt: lo, $lte: lo + 10000 }, shop_id: { $type: 'int' } }, [{ $set: { shop_id: { $toLong: '$shop_id' } } }]);
+print(types(), db.orders.countDocuments({ shop_id: 7 }), db.orders.countDocuments({ shop_id: { $type: 'int', $eq: 7 } }));
+```
+
+Lab: 3,760 ms for 500,000; 500,000 int and 500,000 long; `{ shop_id: 7 }` matched 2,000, the int-only query 1,000 (the lab had one extra test document with shop 7, giving 2,001 and 1,001). The rest took 2,583 ms.
+
+## Exercise 3: Expand, backfill, contract (Concept 1)
+
+```sql
+-- pg: the big-bang rename and the old code
+ALTER TABLE orders RENAME COLUMN total_vnd TO total_minor;
+SELECT total_vnd FROM orders WHERE id = 5;
+ALTER TABLE orders RENAME COLUMN total_minor TO total_vnd;
+-- expand and dual write
+ALTER TABLE orders ADD COLUMN currency char(3) NOT NULL DEFAULT 'VND', ADD COLUMN total_minor bigint;
+ALTER TABLE orders ALTER COLUMN total_vnd DROP NOT NULL;
+CREATE FUNCTION orders_sync_total() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.total_minor IS NULL THEN
+    NEW.total_minor := NEW.total_vnd;
+  ELSIF NEW.currency = 'VND' AND (TG_OP = 'INSERT' OR NEW.total_minor IS DISTINCT FROM OLD.total_minor) THEN
+    NEW.total_vnd := NEW.total_minor;
+  END IF;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER orders_sync_total BEFORE INSERT OR UPDATE ON orders FOR EACH ROW EXECUTE FUNCTION orders_sync_total();
+INSERT INTO orders (marketplace, shop_id, buyer_id, status, total_vnd, created_at)
+VALUES ('shopee', 1, 1, 'paid', 150000, now()) RETURNING total_vnd, total_minor, currency;
+INSERT INTO orders (marketplace, shop_id, buyer_id, status, total_minor, currency, created_at)
+VALUES ('tiktok', 1, 1, 'paid', 99000, 'VND', now()) RETURNING total_vnd, total_minor;
+DELETE FROM orders WHERE id > 1000000;
+```
+
+Lab: `column "total_vnd" does not exist`; both inserts came back with equal old and new totals (150,000 and 99,000).
+
+**One-shot versus batched backfill.** Work on a fresh copy each time so both start from the same state, and update order 5 from a second session 1 s in:
+
+```bash
+for MODE in oneshot batched; do
+  $P <<'SQL'
+DROP TABLE IF EXISTS orders_a;
+CREATE TABLE orders_a (LIKE orders INCLUDING ALL);
+INSERT INTO orders_a OVERRIDING SYSTEM VALUE SELECT * FROM orders;
+CREATE TRIGGER orders_sync_total BEFORE INSERT OR UPDATE ON orders_a FOR EACH ROW EXECUTE FUNCTION orders_sync_total();
+VACUUM ANALYZE orders_a;
+SQL
+  if [ $MODE = oneshot ]; then
+    BF="UPDATE orders_a SET total_minor = total_vnd WHERE total_minor IS NULL;"
+  else
+    BF="DO \$\$ DECLARE lo bigint := 0; BEGIN WHILE lo < 1000000 LOOP
+          UPDATE orders_a SET total_minor = total_vnd WHERE id > lo AND id <= lo + 10000 AND total_minor IS NULL;
+          COMMIT; lo := lo + 10000; END LOOP; END \$\$;"
+  fi
+  $P -c "\timing on" -c "$BF" &
+  sleep 1
+  $P -c "\timing on" -c "UPDATE orders_a SET status = 'packed' WHERE id = 5;"
+  wait
+  $P -c "SELECT pg_size_pretty(pg_relation_size('orders_a'))"
+done
+```
+
+Lab (3 runs each): one-shot 3,831 / 6,086 / 4,387 ms with order 5 waiting 2,828 / 4,973 / 3,411 ms; batched 6,875 / 5,311 / 4,701 ms with order 5 at 13 / 5 / 19 ms; 98 MB → 200 MB either way.
+
+**Contract** on the backfilled copy:
+
+```sql
+-- pg
+\timing on
+ALTER TABLE orders_a ADD CONSTRAINT total_minor_nn CHECK (total_minor IS NOT NULL) NOT VALID;
+ALTER TABLE orders_a VALIDATE CONSTRAINT total_minor_nn;
+ALTER TABLE orders_a ALTER COLUMN total_minor SET NOT NULL;
+ALTER TABLE orders_a DROP CONSTRAINT total_minor_nn;
+DROP TRIGGER orders_sync_total ON orders_a;
+ALTER TABLE orders_a DROP COLUMN total_vnd;
+```
+
+Lab: 13 ms, 1,291 ms, 9 ms, 24 ms, 118 ms, 10 ms.
+
+**MySQL.** Rename (`ERROR 1054 (42S22): Unknown column 'total_vnd' in 'field list'`), then `ALTER TABLE orders ADD COLUMN currency CHAR(3) NOT NULL DEFAULT 'VND', ADD COLUMN total_minor BIGINT NULL, ALGORITHM=INSTANT;` and repeat the backfill comparison on `CREATE TABLE orders_a LIKE orders; INSERT INTO orders_a SELECT * FROM orders;` with a stored procedure:
+
+```sql
+-- my
+DELIMITER //
+CREATE PROCEDURE backfill_total_minor(IN batch INT)
+BEGIN
+  DECLARE lo BIGINT DEFAULT 0;
+  WHILE lo < 1000000 DO
+    UPDATE orders_a SET total_minor = total_vnd WHERE id > lo AND id <= lo + batch AND total_minor IS NULL;
+    COMMIT;
+    SET lo = lo + batch;
+  END WHILE;
+END//
+DELIMITER ;
+-- one-shot: UPDATE orders_a SET total_minor = total_vnd WHERE total_minor IS NULL;
+-- batched:  CALL backfill_total_minor(10000);
+```
+
+Lab: one-shot 7,510 / 7,100 / 6,550 ms, order 5 waited 6,539 / 6,084 / 5,536 ms; batched 8,484 / 8,715 / 8,423 ms, order 5 at 11 / 5 / 8 ms.
+
+**MongoDB schema versioning.**
+
+```js
+const toV2 = [{ $set: { total: { amount: '$total_vnd', currency: 'VND' }, schema_version: 2 } }, { $unset: 'total_vnd' }];
+function orderTotal(o) { return o.schema_version === 2 ? o.total : { amount: o.total_vnd, currency: 'VND' }; }
+db.orders.updateOne({ _id: 9, schema_version: { $exists: false } }, toV2);         // lazy migration on write
+print(JSON.stringify(orderTotal(db.orders.findOne({ _id: 8 }))), JSON.stringify(orderTotal(db.orders.findOne({ _id: 9 }))));
+// backfill on a copy: db.orders.aggregate([{ $match: {} }, { $out: 'orders_a' }]) first
+const t = Date.now();
+db.orders_a.updateMany({ schema_version: { $exists: false } }, toV2);
+print('ms', Date.now() - t);
+```
+
+While the backfill runs, a second mongosh issues ten `updateOne({ _id: 5 + i }, { $set: { status: 'packed' } })` calls 300 ms apart and prints each latency. Lab: one-shot 5,838 and 14,186 ms, batched (10,000 `_id`s per `updateMany`) 7,572 and 10,327 ms; probes 1–22 ms and 1–29 ms.
+
+## Exercise 4: Lock queues and timeouts (Concept 4)
+
+Three sessions: A holds a transaction open, B runs the migration, C is a user query.
+
+```bash
+for LT in "" "SET lock_timeout = '1s';"; do
+  $P -c "ALTER TABLE orders DROP COLUMN IF EXISTS gift_wrap;"
+  $P -c "BEGIN" -c "SELECT count(*) FROM orders WHERE id = 1" -c "SELECT pg_sleep(6)" -c "COMMIT" > /dev/null &
+  sleep 1
+  $P -c "$LT" -c "\timing on" -c "ALTER TABLE orders ADD COLUMN gift_wrap boolean;" &
+  sleep 1
+  $P -c "SELECT pid, mode, granted FROM pg_locks WHERE relation = 'orders'::regclass;"
+  $P -c "\timing on" -c "SELECT status FROM orders WHERE id = 5;"
+  wait
+done
+```
+
+Lab: without a timeout, pg_locks showed A's AccessShareLock granted and B's AccessExclusiveLock and C's AccessShareLock waiting; C 4,126 ms, B 5,178 ms. With `lock_timeout = '1s'`: B `ERROR: canceling statement due to lock timeout` after 1,026 ms, C 8 ms.
+
+MySQL, same three sessions with `SELECT SLEEP(6)` in A, `ALTER TABLE orders ADD COLUMN gift_wrap TINYINT NULL, ALGORITHM=INSTANT` in B (optionally after `SET SESSION lock_wait_timeout = 1`), and `SELECT STATE, INFO FROM information_schema.PROCESSLIST WHERE STATE LIKE '%metadata%'` while waiting. Lab: B and C in "Waiting for table metadata lock"; C 4,067 ms, B 5,090 ms; with the timeout, B `ERROR 1205 (HY000): Lock wait timeout exceeded` and C 3 ms.
+
+## Exercise 5: Foreign keys and validators on live data (Concept 4)
+
+```sql
+-- pg, terminal A (one variant at a time; drop the constraint between them)
+BEGIN;
+ALTER TABLE order_items ADD CONSTRAINT order_items_order_fk FOREIGN KEY (order_id) REFERENCES orders (id);
+SELECT pg_sleep(3);
+COMMIT;
+-- variant 2: first, alone: ALTER TABLE order_items ADD CONSTRAINT … NOT VALID;
+--            then in A: BEGIN; ALTER TABLE order_items VALIDATE CONSTRAINT order_items_order_fk; SELECT pg_sleep(3); COMMIT;
+-- terminal B, 1 s later
+\timing on
+INSERT INTO order_items (order_id, sku, qty, price_vnd) VALUES (5, 'SKU-000001', 1, 99000);
+UPDATE orders SET status = 'packed' WHERE id = 6;
+```
+
+Lab: direct FK, item insert 2,312 ms (ShareRowExclusiveLock on both tables); NOT VALID 3.1 ms, then during VALIDATE insert 2 ms and update 1 ms. With an orphan (`order_id` 5,000,000), VALIDATE failed with `insert or update on table "order_items" violates foreign key constraint "order_items_order_fk"`.
+
+```sql
+-- my
+ALTER TABLE order_items ADD CONSTRAINT order_items_order_fk FOREIGN KEY (order_id) REFERENCES orders (id), ALGORITHM=INPLACE;
+ALTER TABLE order_items ADD CONSTRAINT order_items_order_fk FOREIGN KEY (order_id) REFERENCES orders (id), ALGORITHM=COPY;
+ALTER TABLE order_items DROP FOREIGN KEY order_items_order_fk;
+INSERT INTO order_items (order_id, sku, qty, price_vnd) VALUES (5000000, 'SKU-000001', 1, 99000);   -- an orphan
+SET SESSION foreign_key_checks = 0;
+ALTER TABLE order_items ADD CONSTRAINT order_items_order_fk FOREIGN KEY (order_id) REFERENCES orders (id), ALGORITHM=INPLACE;
+SET SESSION foreign_key_checks = 1;
+SELECT i.id, i.order_id FROM order_items i LEFT JOIN orders o ON o.id = i.order_id WHERE o.id IS NULL;
+INSERT INTO order_items (order_id, sku, qty, price_vnd) VALUES (5000001, 'SKU-000001', 1, 99000);
+```
+
+Lab: INPLACE ERROR 1846 "Adding foreign keys needs foreign_key_checks=OFF"; COPY 7,125 ms with an insert waiting 6,633 ms (and ERROR 1452 when an orphan exists); checks off: 9 ms, the orphan is still listed, the new orphan fails with ERROR 1452.
+
+```js
+// MongoDB: introduce a validator for the v2 shape
+const schema = { bsonType: 'object', required: ['marketplace', 'status', 'total', 'schema_version'],
+  properties: { status: { enum: ['paid', 'packed', 'shipped', 'delivered', 'cancelled', 'returned'] },
+                total: { bsonType: 'object', required: ['amount', 'currency'],
+                         properties: { amount: { bsonType: ['int', 'long', 'decimal'] }, currency: { enum: ['VND', 'THB'] } } },
+                schema_version: { enum: [2] } } };
+db.runCommand({ collMod: 'orders', validator: { $jsonSchema: schema }, validationLevel: 'strict', validationAction: 'error' });
+db.orders.countDocuments({ $nor: [{ $jsonSchema: schema }] });
+db.orders.insertOne({ _id: 3000001, marketplace: 'shopee', status: 'paid', total_vnd: 150000 });                                   // v1 shape
+db.orders.insertOne({ _id: 3000002, marketplace: 'shopee', status: 'paid', total: { amount: 150000, currency: 'VND' }, schema_version: 2 });
+db.orders.updateOne({ _id: 20 }, { $set: { status: 'packed' } });                                                               // old document
+db.runCommand({ collMod: 'orders', validationLevel: 'moderate' });
+db.orders.updateOne({ _id: 20 }, { $set: { status: 'packed' } });
+db.orders.updateOne({ _id: 9 }, { $set: { status: 'lost' } });                                                                  // valid v2 → invalid
+db.runCommand({ collMod: 'orders', validationAction: 'warn' });
+db.orders.insertOne({ _id: 3000003, marketplace: 'shopee', status: 'paid', total_vnd: 150000 });
+db.adminCommand({ getLog: 'global' }).log.filter(l => l.includes('Document would fail validation')).length;
+db.runCommand({ collMod: 'orders', validator: {}, validationLevel: 'off' });
+```
+
+Lab: collMod 66 ms; 999,999 documents would fail (2,016 ms to count); v1 insert and old-document update under strict: `Document failed validation` (code 121); v2 insert accepted; under moderate the old document updated and the valid v2 document could not be made invalid; under warn the v1 insert succeeded and the log had a "Document would fail validation" entry.
+
+## Clean up
+
+```sql
+-- pg
+DROP TABLE IF EXISTS orders_a, order_items, orders CASCADE;
+DROP FUNCTION IF EXISTS orders_sync_total();
+-- my
+DROP TABLE IF EXISTS orders_a, order_items, orders;
+DROP PROCEDURE IF EXISTS backfill_total_minor;
+```
+
+```js
+// mongosh
+db.orders.drop(); db.orders_a.drop();
+```
+
+## Session quiz
+
+1. A rolling deploy renames a column. List what fails, in which order, and how expand/contract avoids each failure.
+2. Which of these ADD COLUMN statements rewrite the table in PostgreSQL, and which are refused or forced to COPY in MySQL: nullable; `DEFAULT 'VND'`; `DEFAULT now()`; `DEFAULT gen_random_uuid()`?
+3. Why can `SET NOT NULL` block reads for a long time on a large PostgreSQL table, and what three-step sequence avoids it?
+4. In MySQL, what happens to concurrent INSERTs under COPY and under INPLACE with `LOCK=NONE`, and why does `INT → BIGINT` never get INPLACE?
+5. A 7 ms ALTER made a SELECT wait 4 s. Explain the lock queue and two independent fixes.
+6. Compare adding a foreign key to a large child table in PostgreSQL and MySQL: locks, duration, and what happens to existing orphans.
+7. Why did the one-shot backfill hurt users while the batched one did not, and what does batching not fix in PostgreSQL?
+8. You must make `total` required in a MongoDB collection where 999,999 documents still have the old shape. Give the sequence of validator settings and the checks between them.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-8-schema-changes/lab/answers">Answers to the session quiz</DeepDive>
