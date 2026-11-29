@@ -1,0 +1,216 @@
+---
+title: "Concept 2: Errors that should not be retried, and the failed set"
+description: "Not every error deserves a retry. An UnrecoverableError ended a job with attempts 5 after a single run. A custom backoff strategy honoured a marketplace's Retry-After (gaps 1,530 and 1,521 ms for a requested 1,500) and returned -1 for an HTTP 403, failing the job after one run. Failed jobs wait in the failed set with their reason and stack traces; job.retry() moved one back to wait, where it ran again with attemptsMade 2."
+type: "concept"
+tags: ["bullmq", "retries", "UnrecoverableError", "failed-jobs", "retry-after"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/retrying-failing-jobs"
+  - "https://docs.bullmq.io/guide/workers"
+  - "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Retry-After"
+---
+
+<Tldr>
+Retrying a request that can never succeed (invalid order id, missing permission) only wastes attempts and delays the alert. BullMQ gives three ways to decide per error: throw **`UnrecoverableError`** to fail immediately (measured: **1 run** out of `attempts: 5`); a **custom backoff strategy** that looks at the error and returns a delay, such as the API's `Retry-After` (measured gaps **1,530 and 1,521 ms** for a requested 1,500), or **`-1` to stop** (an HTTP 403 failed after **1 run**); and the attempts count itself. A failed job stays in `bull:<queue>:failed` with `failedReason`, one stack trace per try and its data, until you retry or remove it. **`job.retry()`** moves it back to wait: it ran again and, without `resetAttemptsMade`, ended with `attemptsMade 2`.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `UnrecoverableError` | Error class exported by BullMQ; throwing it skips all remaining attempts |
+| Custom backoff | `backoff: { type: 'marketplace' }` on the job plus `settings.backoffStrategy(attemptsMade, type, err, job)` on the worker; returns a delay in ms, `0` for an immediate retry, or `-1` for no retry |
+| `Retry-After` | HTTP header (or body field) in a 429/503 response telling the client how long to wait |
+| Failed set | `bull:<queue>:failed`, sorted by `finishedOn`; holds jobs whose last try failed |
+| `failedReason` / `stacktrace` | Hash fields: last error message / JSON array of stack traces (one per try, capped by `stackTraceLimit`) |
+| `job.retry('failed')` | Moves one failed job back to wait; `{ resetAttemptsMade: true }` resets its counter |
+| `queue.retryJobs({ state: 'failed' })` | Moves failed jobs back in batches |
+| **✓ / ✗** | Retried or accepted / not retried |
+
+Measured (the worker's processor throws an error with an HTTP `status`):
+
+| Error | Job options | Strategy returns | Runs | Result |
+|---|---|---|---|---|
+| `UnrecoverableError('Shopee 400: order … does not exist')` | `attempts: 5`, fixed 500 | (not called) | 1 | failed, `atm 1` |
+| TikTok Shop 429, `retryAfterMs` 1,500 | `attempts: 3`, custom | 1,500 | 3, gaps 1,530 and 1,521 ms | failed after the 3rd |
+| TikTok Shop 403 | `attempts: 5`, custom | -1 | 1 | failed, `atm 1` |
+| same 403 job after `job.retry()` | | -1 | 2 in total | failed again, `atm 2`, `ats 2` |
+
+## Which errors get another try
+
+<Flow
+  title="BullMQ: deciding what to do with an error"
+  height={360}
+  nodes={[
+    { id: "proc", label: "processor", sub: "calls TikTok Shop", x: 20, y: 20, w: 170 },
+    { id: "decide", label: "shouldRetryJob", sub: "attempts left?", x: 315, y: 20, w: 170 },
+    { id: "strategy", label: "backoff strategy", sub: "your function", x: 610, y: 20, w: 170 },
+    { id: "wait", label: "wait list", sub: "bull:orders:wait", x: 20, y: 160, w: 170 },
+    { id: "delayed", label: "delayed zset", sub: "until the delay ends", x: 315, y: 160, w: 170 },
+    { id: "failed", label: "failed zset", sub: "reason + stack traces", x: 610, y: 160, w: 170 },
+    { id: "ops", label: "you", sub: "job.retry()", x: 20, y: 300, w: 170 },
+  ]}
+  edges={[
+    { id: "p-d", from: "proc", to: "decide", label: "throws" },
+    { id: "d-s", from: "decide", to: "strategy", label: "delay?" },
+    { id: "s-dl", from: "strategy", to: "delayed", quiet: true },
+    { id: "dl-w", from: "delayed", to: "wait", label: "due" },
+    { id: "w-p", from: "wait", to: "proc", label: "fetch" },
+    { id: "d-f", from: "decide", to: "failed", quiet: true },
+    { id: "s-f", from: "strategy", to: "failed", label: "-1" },
+    { id: "f-o", from: "failed", to: "ops", quiet: true },
+    { id: "o-w", from: "ops", to: "wait", label: "retry()" },
+  ]}
+  cases={[
+    {
+      title: "UnrecoverableError",
+      path: "processor ✗ throws UnrecoverableError → shouldRetryJob ✗ unrecoverable → strategy ✗ not called → failed ✓ after 1 of 5 attempts",
+      summary: "The processor knows the request can never succeed and says so.",
+      subs: { decide: "attempts: 5" },
+      steps: [
+        {
+          title: "Throw the special error",
+          note: "The order does not exist on Shopee: retrying cannot help. The processor throws new UnrecoverableError('Shopee 400: order SHP-240001 does not exist').",
+          code: "import { UnrecoverableError } from 'bullmq';\nif (res.status === 400) throw new UnrecoverableError(`Shopee 400: order ${id} does not exist`);",
+          active: ["proc", "decide"],
+          edges: ["p-d"],
+          subs: { proc: "✗ Unrecoverable" },
+        },
+        {
+          title: "Straight to failed",
+          note: "shouldRetryJob sees err.name === 'UnrecoverableError' and returns no retry, although 4 attempts remain. moveToFinished(failed): 1 run, atm 1, failedReason set.",
+          active: ["decide", "failed", "strategy"],
+          edges: ["d-f"],
+          subs: { strategy: "✗ not called", failed: "\"1\", atm 1" },
+        },
+      ],
+    },
+    {
+      title: "429 with Retry-After",
+      path: "processor ✗ 429 → attempts left ✓ → strategy ✓ returns 1,500 → delayed ✓ → retry 1,530 ms later → … → failed after 3 tries",
+      summary: "The server says when to come back; the strategy obeys.",
+      subs: { decide: "attempts: 3" },
+      steps: [
+        {
+          title: "Rate limited",
+          note: "TikTok Shop answers 429 and asks for 1.5 s. The processor throws an error carrying status 429 and retryAfterMs 1500.",
+          active: ["proc", "decide"],
+          edges: ["p-d"],
+          subs: { proc: "✗ 429, retry in 1.5 s" },
+        },
+        {
+          title: "The strategy reads the error",
+          note: "The job was added with backoff: { type: 'marketplace' }, an unknown built-in type, so BullMQ calls the worker's settings.backoffStrategy(attemptsMade, type, err, job). It returns err.retryAfterMs = 1500.",
+          code: "settings: { backoffStrategy: (attemptsMade, type, err) => {\n  if (err.status === 429) return err.retryAfterMs;\n  if (err.status >= 400 && err.status < 500) return -1;\n  return 1000 * attemptsMade;\n} }",
+          active: ["decide", "strategy", "delayed"],
+          edges: ["d-s", "s-dl"],
+          subs: { strategy: "✓ 1,500 ms", delayed: "due +1,500 ms" },
+        },
+        {
+          title: "Retried on time",
+          note: "Measured gaps 1,530 and 1,521 ms. In the lab the API kept answering 429, so after the third try the job failed; in production the second try usually succeeds.",
+          active: ["delayed", "wait", "proc"],
+          edges: ["dl-w", "w-p"],
+          subs: { wait: "retry fetched" },
+        },
+      ],
+    },
+    {
+      title: "403: the strategy says stop",
+      path: "processor ✗ 403 → attempts left ✓ → strategy ✓ returns -1 → no retry → failed ✓ after 1 of 5",
+      summary: "One function can classify every HTTP error for a whole queue.",
+      subs: { decide: "attempts: 5" },
+      steps: [
+        {
+          title: "Permission error",
+          note: "The shop revoked the app's permission: TikTok Shop answers 403. Retrying in a second, or in a minute, gives the same answer.",
+          active: ["proc", "decide", "strategy"],
+          edges: ["p-d", "d-s"],
+          subs: { proc: "✗ 403" },
+        },
+        {
+          title: "-1 means no retry",
+          note: "The strategy returns -1 for any other 4xx. shouldRetryJob turns -1 into 'do not retry': moveToFinished(failed) after 1 run, atm 1, with 4 attempts unused.",
+          active: ["strategy", "failed"],
+          edges: ["s-f"],
+          subs: { failed: "\"2\", atm 1" },
+        },
+      ],
+    },
+    {
+      title: "Retry from the failed set by hand",
+      path: "failed ✓ job kept with data → job.retry() ✓ → wait ✓ → processor runs again → still 403 ✗ → failed, atm 2",
+      summary: "The failed set is your dead-letter queue: inspect, fix, retry.",
+      subs: { failed: "\"2\", atm 1" },
+      steps: [
+        {
+          title: "Inspect",
+          note: "The job is in bull:orders:failed with its data, failedReason 'TikTok Shop API 403' and stacktrace. queue.getFailed() lists such jobs; a dashboard shows them.",
+          active: ["failed", "ops"],
+          edges: ["f-o"],
+        },
+        {
+          title: "job.retry('failed')",
+          note: "After the permission is fixed, job.retry() runs a script that removes the id from failed, clears finishedOn and processedOn, and pushes it to wait.",
+          code: "const job = await queue.getJob('2');\nawait job.retry('failed');          // or: await job.retry('failed', { resetAttemptsMade: true })",
+          active: ["ops", "wait"],
+          edges: ["o-w"],
+          subs: { failed: "(empty)", wait: "[\"2\"]" },
+        },
+        {
+          title: "It runs again",
+          note: "In the lab the 403 was not fixed, so the second run failed too: state failed, attemptsMade 2, attemptsStarted 2. attemptsMade was not reset: with attempts: 5 it would now have 3 tries left, not 5.",
+          active: ["wait", "proc", "decide", "strategy", "failed"],
+          edges: ["w-p", "p-d", "d-s", "s-f"],
+          subs: { failed: "\"2\", atm 2" },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Pitfall>
+A failed set is only useful if someone looks at it. With the default retention it grows forever (Session 1, Concept 4); with `removeOnFail: true` failures vanish without a trace. Keep failed jobs for a bounded time (`removeOnFail: { age: 604800 }`, one week), alert on the `failed` count rising, and decide who owns replaying them.
+</Pitfall>
+
+## Classifying errors
+
+| HTTP status / error | Retry? | How |
+|---|---|---|
+| Network error, timeout, 502, 503, 504 | yes, with backoff | exponential + jitter (Concept 1) |
+| 429 Too Many Requests | yes, when the server says | custom strategy returning `Retry-After` |
+| 400, 404, 422 (bad request, unknown order) | no | `UnrecoverableError` or strategy returns `-1` |
+| 401, 403 (token expired, permission revoked) | not automatically | fail; fix the credentials; `retry()` the failed jobs |
+| Bug in your code (TypeError) | no | fails every try; fix the code, then retry the failed set |
+
+## Real-world scenario: a revoked Lazada token
+
+A brand's order-sync job calls the Lazada API with each shop's OAuth token, `attempts: 8`, exponential 2,000 ms. When one shop's owner revoked the app on a Friday evening, every job for that shop failed with 401, each one retried 8 times over about four minutes, and the failed set filled with 3,000 jobs by Monday morning. Nobody was alerted because individual failures looked "transient". With a strategy returning `-1` for 401/403, the first failure would have been final, an alert on "failed jobs per shop" would have fired within minutes, and after the owner re-authorized, one `queue.retryJobs({ state: 'failed' })` would have replayed the weekend.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Attempts and backoff for errors that are worth retrying |
+| Concept 4 | Retrying a job that already had side effects |
+| [Session 2, Concept 4](/blogs/message-queues/bullmq/session-2-workers/concept-4-stalled-jobs) | Another way into the failed set: `job stalled more than allowable limit` |
+
+## Key takeaways
+
+1. Throw `UnrecoverableError` for errors that can never succeed: 1 run out of 5 attempts.
+2. A custom backoff strategy sees the error: return `Retry-After` for 429, `-1` to stop.
+3. A strategy returning -1 failed a 403 after 1 run; a 429 was retried after 1,530 and 1,521 ms.
+4. The failed set keeps data, reason and stack traces: it is BullMQ's dead-letter queue.
+5. `job.retry()` moves a failed job back to wait; `attemptsMade` is kept unless you reset it.
+6. Retention and an owner for the failed set matter as much as the retry settings.
+
+## Check questions
+
+1. What is the difference between throwing `UnrecoverableError` and returning `-1` from a backoff strategy?
+2. Why must the job be added with `backoff: { type: 'marketplace' }` for the custom strategy to run?
+3. A 429 response says `Retry-After: 30`. What should the strategy return, and what if the header is missing?
+4. After `job.retry()`, a job with `attempts: 5` that had used all 5 tries fails at once on the next error. Why, and how do you avoid it?
+5. Why is a 401 not automatically retried in the classification table, although a new token would fix it?
+6. Name two risks of `removeOnFail: true`.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-3-retries-and-failures/concept-2-unrecoverable-errors-and-the-failed-set/answers">Worked answers to Q1–Q6</DeepDive>

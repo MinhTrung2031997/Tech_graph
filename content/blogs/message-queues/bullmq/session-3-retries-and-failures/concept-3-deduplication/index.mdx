@@ -1,0 +1,293 @@
+---
+title: "Concept 3: Duplicate webhooks: jobId and deduplication"
+description: "Marketplaces send the same webhook more than once. Five webhooks for one order, 200 ms apart, plus a sixth after the job finished: with the order id as custom jobId and completed jobs kept, BullMQ ran the job once and silently dropped the sixth, a real later update. With removeOnComplete, or with the deduplication option (simple mode), it ran 4 times (1, 3, 5, 6). Throttle mode (ttl 2,000 ms) ran 2 of 15 adds in 3 s; debounce mode ran only the last of 5."
+type: "concept"
+tags: ["bullmq", "deduplication", "idempotency", "webhooks", "jobId"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/jobs/job-ids"
+  - "https://docs.bullmq.io/guide/jobs/deduplication"
+---
+
+<Tldr>
+Shopee, TikTok Shop and Lazada all deliver webhooks **at least once**: the same event can arrive twice, and an order changes status several times within seconds. BullMQ offers two ways to collapse duplicates at `add()` time. A **custom `jobId`** makes `add()` a no-op while a job with that id **exists anywhere**, including the `completed` set: with completed jobs kept, five webhooks for order SHP-240001 ran the job **once**, and a sixth webhook after it finished was **silently dropped**. The **`deduplication` option** keeps a separate key `bull:<queue>:de:<id>`: in **simple** mode it blocks duplicates only while the job is waiting or active, so the same sequence ran **4 times** (adds 1, 3, 5, 6), exactly like `jobId` with `removeOnComplete: true`. **Throttle** mode (`ttl: 2000`) let through **2 of 15** adds sent over 3 s; **debounce** mode (`delay` + `ttl` + `extend` + `replace`) ran only the **last of 5**, with the newest data.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Custom `jobId` | `add(name, data, { jobId })`: the job key becomes `bull:<queue>:<jobId>`; `add()` does nothing if that key exists |
+| `deduplication: { id }` | Simple mode: key `bull:<queue>:de:<id>` (value = job id, no TTL) set at add, deleted when the job completes or fails |
+| `ttl` | Throttle mode: the dedup key expires after `ttl` ms, whatever the job's state |
+| `extend` | Each duplicate add resets the TTL |
+| `replace` | A duplicate that arrives while the job is still **delayed** replaces it (new data); with `delay`, this is debounce |
+| `duplicated` / `deduplicated` | Events written when an add is ignored (jobId / dedup option) |
+| **✓ / ✗** | A job is created / the add is ignored |
+
+The test: 5 adds for order SHP-240001 at 200 ms intervals (data `v: 1` to `5`), each job taking 300 ms, then one more add (`v: 6`) after the job finished:
+
+| Mode | Jobs run (data `v`) |
+|---|---|
+| `jobId: 'SHP-240001'`, completed jobs kept (default) | **1** (only v1; adds 2–6 return the same id) |
+| `jobId`, `removeOnComplete: true` | 1, 3, 5, 6 |
+| `deduplication: { id }` (simple) | 1, 3, 5, 6 |
+| `deduplication: { id, ttl: 2000 }`, 15 adds over 3 s, 50 ms jobs | 1, 11 |
+| `delay: 1000`, `deduplication: { id, ttl: 1000, extend: true, replace: true }` | **5** only |
+
+## Custom jobId
+
+<Flow
+  title="BullMQ: add() with the order id as jobId"
+  height={360}
+  nodes={[
+    { id: "webhook", label: "webhook handler", sub: "Queue.add()", x: 20, y: 20, w: 170 },
+    { id: "script", label: "add script", sub: "EXISTS job key?", x: 315, y: 20, w: 170 },
+    { id: "events", label: "events stream", sub: "duplicated", x: 610, y: 20, w: 170 },
+    { id: "hash", label: "job hash", sub: "bull:orders:SHP-240001", x: 20, y: 160, w: 170 },
+    { id: "wait", label: "wait list", sub: "bull:orders:wait", x: 315, y: 160, w: 170 },
+    { id: "worker", label: "worker", sub: "300 ms per job", x: 610, y: 160, w: 170 },
+    { id: "completed", label: "completed zset", sub: "keeps the key alive", x: 315, y: 300, w: 170 },
+    { id: "dropped", label: "add ignored", sub: "data discarded", x: 610, y: 300, w: 170 },
+  ]}
+  edges={[
+    { id: "wh-s", from: "webhook", to: "script", label: "add" },
+    { id: "s-ev", from: "script", to: "events", label: "XADD" },
+    { id: "s-h", from: "script", to: "hash", quiet: true },
+    { id: "s-w", from: "script", to: "wait", label: "LPUSH" },
+    { id: "w-wk", from: "wait", to: "worker", label: "fetch" },
+    { id: "wk-c", from: "worker", to: "completed", quiet: true },
+    { id: "s-d", from: "script", to: "dropped", quiet: true },
+  ]}
+  cases={[
+    {
+      title: "Duplicates while queued",
+      path: "add v1 ✓ EXISTS ✗ → job created → adds v2–v5 ✗ EXISTS ✓ → duplicated, data discarded → 1 run",
+      summary: "The job id doubles as a lock against concurrent duplicates.",
+      subs: { hash: "(absent)", wait: "[ ]" },
+      steps: [
+        {
+          title: "First webhook",
+          note: "add('sync-order', { v: 1 }, { jobId: 'SHP-240001' }): EXISTS bull:orders:SHP-240001 = 0, so the script creates the hash and LPUSHes the id. No INCR: the id is yours.",
+          active: ["webhook", "script", "hash", "wait"],
+          edges: ["wh-s", "s-h", "s-w"],
+          subs: { hash: "v: 1", wait: "[\"SHP-240001\"]" },
+        },
+        {
+          title: "Four more within a second",
+          note: "Adds v2 to v5 (200 ms apart) find the key: the script writes a 'duplicated' event and returns 'SHP-240001'. The hash keeps v: 1; v2 to v5 are discarded, even the ones that arrived while v1 was running.",
+          active: ["webhook", "script", "events", "dropped", "hash"],
+          edges: ["wh-s", "s-ev", "s-d"],
+          subs: { events: "duplicated × 4", dropped: "v2–v5 discarded" },
+        },
+      ],
+    },
+    {
+      title: "A real update after completion (kept)",
+      path: "job v1 ✓ completed and kept → add v6 ✗ EXISTS ✓ (key in completed) → duplicated → update lost",
+      summary: "A kept job blocks its id forever: later events for the same order are dropped.",
+      subs: { hash: "v: 1", wait: "[\"SHP-240001\"]" },
+      steps: [
+        {
+          title: "v1 completes",
+          note: "The worker runs v1 (300 ms) and moves it to completed. With the default retention the hash bull:orders:SHP-240001 stays.",
+          active: ["wait", "worker", "completed", "hash"],
+          edges: ["w-wk", "wk-c"],
+          subs: { wait: "[ ]", completed: "SHP-240001" },
+        },
+        {
+          title: "The status changed: v6",
+          note: "800 ms later a genuinely new webhook arrives (the order moved from paid to ready_to_ship). EXISTS finds the completed job's key: 'duplicated', return 'SHP-240001', nothing queued. Measured: runs = SHP-240001:1 only. Nothing errors; the update is simply gone.",
+          active: ["webhook", "script", "hash", "dropped", "events"],
+          edges: ["wh-s", "s-ev", "s-d"],
+          subs: { dropped: "v6 lost", events: "duplicated" },
+        },
+      ],
+    },
+    {
+      title: "jobId with removeOnComplete: true",
+      path: "v1 ✓ → v2 ✗ (v1 active) → v1 done, key deleted → v3 ✓ → v4 ✗ → v5 ✓ → v6 ✓ → 4 runs",
+      summary: "Deleting finished jobs frees the id: duplicates collapse only while one is queued or running.",
+      subs: { hash: "(absent)", wait: "[ ]" },
+      steps: [
+        {
+          title: "v1 queued, v2 dropped",
+          note: "v1 creates the job; v2, 200 ms later, finds it active and is ignored.",
+          active: ["webhook", "script", "hash", "wait", "dropped"],
+          edges: ["wh-s", "s-h", "s-w", "s-d"],
+          subs: { hash: "v: 1", dropped: "v2" },
+        },
+        {
+          title: "Freed at completion",
+          note: "v1 finishes at 300 ms; removeOnComplete deletes bull:orders:SHP-240001. v3 at 400 ms creates a new job with the same id; v4 is dropped while v3 runs; v5 and v6 each find the key gone. Measured runs: v1, v3, v5, v6.",
+          active: ["worker", "completed", "script", "wait"],
+          edges: ["w-wk", "s-w"],
+          subs: { completed: "✗ not kept", hash: "recreated: v3, v5, v6" },
+        },
+      ],
+    },
+  ]}
+/>
+
+## The deduplication option
+
+<Flow
+  title="BullMQ: add() with deduplication"
+  height={360}
+  nodes={[
+    { id: "webhook", label: "webhook handler", sub: "Queue.add()", x: 20, y: 20, w: 170 },
+    { id: "script", label: "add script", sub: "checks the de key", x: 315, y: 20, w: 170 },
+    { id: "dekey", label: "dedup key", sub: "bull:orders:de:SHP-…", x: 610, y: 20, w: 170 },
+    { id: "delayed", label: "delayed zset", sub: "debounce waits here", x: 20, y: 160, w: 170 },
+    { id: "wait", label: "wait list", sub: "bull:orders:wait", x: 315, y: 160, w: 170 },
+    { id: "events", label: "events stream", sub: "deduplicated", x: 610, y: 160, w: 170 },
+    { id: "worker", label: "worker", sub: "runs the job", x: 20, y: 300, w: 170 },
+    { id: "finish", label: "moveToFinished", sub: "deletes the de key", x: 315, y: 300, w: 170 },
+  ]}
+  edges={[
+    { id: "wh-s", from: "webhook", to: "script", label: "add" },
+    { id: "s-k", from: "script", to: "dekey", label: "GET / SET" },
+    { id: "s-w", from: "script", to: "wait", label: "LPUSH" },
+    { id: "s-dl", from: "script", to: "delayed", quiet: true },
+    { id: "s-ev", from: "script", to: "events", quiet: true },
+    { id: "dl-w", from: "delayed", to: "wait", label: "due" },
+    { id: "w-wk", from: "wait", to: "worker", quiet: true },
+    { id: "wk-f", from: "worker", to: "finish", label: "done" },
+    { id: "f-k", from: "finish", to: "dekey", quiet: true },
+  ]}
+  cases={[
+    {
+      title: "Simple: until the job finishes",
+      path: "add v1 ✓ de key ✗ absent → SET de = job id (no TTL) → v2 ✗ key present → deduplicated → v1 finishes → DEL de key → v3 ✓ … runs 1, 3, 5, 6",
+      summary: "Duplicates are collapsed only while a job for that id is pending.",
+      subs: { dekey: "(absent)", wait: "[ ]" },
+      steps: [
+        {
+          title: "First add sets the key",
+          note: "add(..., { deduplication: { id: 'SHP-240001' } }): the key is absent, so the script SETs bull:orders:de:SHP-240001 = '1' (the new job's id), without TTL (PTTL -1 measured), and queues job 1.",
+          active: ["webhook", "script", "dekey", "wait"],
+          edges: ["wh-s", "s-k", "s-w"],
+          subs: { dekey: "\"1\", PTTL -1", wait: "[\"1\"]" },
+        },
+        {
+          title: "Duplicate while pending",
+          note: "v2 finds the key: the script writes 'deduplicated' with the existing job id and returns it. No job created. Unlike a custom jobId, the jobs keep auto ids (1, 3, 5, 6).",
+          active: ["webhook", "script", "dekey", "events"],
+          edges: ["wh-s", "s-k", "s-ev"],
+          subs: { events: "deduplicated" },
+        },
+        {
+          title: "Finish frees the id",
+          note: "When job 1 completes, moveToFinished checks the job's 'deid' field and DELs the key if it still points to this job. Measured after completion: GET returned null. The next add (v3) creates job 3; v6 after the end creates job 6. Completed jobs are kept but no longer block anything.",
+          active: ["wait", "worker", "finish", "dekey"],
+          edges: ["w-wk", "wk-f", "f-k"],
+          subs: { dekey: "✓ deleted", finish: "runs: 1, 3, 5, 6" },
+        },
+      ],
+    },
+    {
+      title: "Throttle: ttl 2,000 ms",
+      path: "add 1 ✓ SET de key PX 2000 → adds 2–10 ✗ key present → key expires at 2 s → add 11 ✓ → adds 12–15 ✗ → 2 runs of 15",
+      summary: "At most one job per time window, whether or not the previous one finished.",
+      subs: { dekey: "(absent)" },
+      steps: [
+        {
+          title: "Key with a TTL",
+          note: "deduplication: { id, ttl: 2000 }: the first add SETs the key with PX 2000 and queues job 1. The job takes 50 ms, but the key stays until its TTL ends: finishing does not delete a key that still has a TTL.",
+          active: ["webhook", "script", "dekey", "wait"],
+          edges: ["wh-s", "s-k", "s-w"],
+          subs: { dekey: "\"1\", PX 2000" },
+        },
+        {
+          title: "Window closed",
+          note: "Adds 2 to 10 (every 200 ms) find the key and are deduplicated, even though job 1 finished long ago.",
+          active: ["webhook", "script", "dekey", "events"],
+          edges: ["wh-s", "s-k", "s-ev"],
+          subs: { events: "deduplicated × 9" },
+        },
+        {
+          title: "Next window",
+          note: "At 2 s the key expires. Add 11 creates job 11 and a new 2 s window. Measured over 15 adds in 3 s: runs 1 and 11. Good for 'refresh this shop's stock at most every 2 s'; wrong for events that each carry new data.",
+          active: ["script", "dekey", "wait", "worker"],
+          edges: ["s-k", "s-w", "w-wk"],
+          subs: { dekey: "\"11\", PX 2000", worker: "ran 1, 11" },
+        },
+      ],
+    },
+    {
+      title: "Debounce: delay + replace",
+      path: "add v1 ✓ delayed 1 s → v2 ✓ replace: v1 removed from delayed, v2 delayed, TTL extended → … → v5 → quiet for 1 s → v5 ✓ runs alone",
+      summary: "Wait for the burst to end, then run once with the newest data.",
+      subs: { dekey: "(absent)", delayed: "(empty)" },
+      steps: [
+        {
+          title: "Delayed, not queued",
+          note: "add(..., { delay: 1000, deduplication: { id, ttl: 1000, extend: true, replace: true } }): job 1 goes to the delayed set; the key points to it with PX 1000.",
+          active: ["webhook", "script", "dekey", "delayed"],
+          edges: ["wh-s", "s-k", "s-dl"],
+          subs: { delayed: "job 1 (v1), +1 s", dekey: "\"1\", PX 1000" },
+        },
+        {
+          title: "Each new add replaces the waiting one",
+          note: "v2 arrives 200 ms later: the key points to job 1, still delayed, so the script ZREMs job 1, deletes its keys, writes 'removed' and 'deduplicated', creates job 2 (v2) delayed 1 s, and resets the key's TTL (extend). Same for v3, v4, v5.",
+          active: ["webhook", "script", "dekey", "delayed", "events"],
+          edges: ["wh-s", "s-k", "s-dl", "s-ev"],
+          subs: { delayed: "job 5 (v5), +1 s", events: "removed, deduplicated" },
+        },
+        {
+          title: "The burst is over",
+          note: "No add for 1 s: job 5 becomes due, is promoted and runs with v5. Measured: runs = 5:5 only. Ideal for 'push this SKU's stock after the burst of updates settles'.",
+          active: ["delayed", "wait", "worker", "finish"],
+          edges: ["dl-w", "w-wk", "wk-f"],
+          subs: { delayed: "(empty)", worker: "ran only job 5" },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Pitfall>
+Deduplication at `add()` reduces duplicate work; it does not make processing exactly-once. A webhook that arrives **after** the job finished is a new job in simple mode, so the order sync can still run twice for the same event; a stalled job is run again by design (Session 2). The processor itself must be idempotent (Concept 4).
+</Pitfall>
+
+## Which one for which webhook
+
+| Situation | Choice |
+|---|---|
+| Same event delivered twice by the marketplace | simple dedup on the **event id** (not the order id) |
+| Order changes status several times; only the latest matters | debounce on the order id |
+| "Recompute this shop's dashboard at most every 2 s" | throttle on the shop id |
+| A job must exist at most once ever (one welcome email per customer) | custom `jobId`, completed jobs kept (or a database unique key) |
+| A new event for the same order must always be processed | not a custom `jobId` with kept jobs |
+
+## Real-world scenario: orders stuck in "paid"
+
+A brand's ERP showed 2–3% of TikTok Shop orders as "paid" days after they had shipped. The order-sync producer used `jobId: order.id` "to avoid duplicates" and kept completed jobs for a week. The first webhook (paid) created the job; the second (ready to ship) and third (shipped) arrived after it completed and were dropped as duplicates, without an error. The orders that looked fine were the ones whose status changed before the first job finished. Fix: deduplicate on the **webhook's event id** (simple mode), and make the processor fetch the order's current status from the API rather than trusting the webhook payload.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1, Concept 1](/blogs/message-queues/bullmq/session-1-jobs-in-redis/concept-1-the-keys-of-a-queue) | The `EXISTS` check inside the add script |
+| Concept 4 | Why the processor must still be idempotent |
+| [Session 4 lab](/blogs/message-queues/bullmq/session-4-delays-priorities-schedules/lab) | Delays and rate limits, which debounce builds on |
+
+## Key takeaways
+
+1. Webhooks arrive at least once; deduplicate at `add()` to avoid needless work.
+2. A custom `jobId` blocks its id as long as the job exists, including in `completed`: a later real update was silently dropped.
+3. The `deduplication` option uses a separate key: simple mode blocks only while the job is pending (runs 1, 3, 5, 6).
+4. Throttle (`ttl`) allows one job per window: 2 of 15 adds in 3 s.
+5. Debounce (`delay` + `replace` + `extend`) runs only the last add of a burst, with its data.
+6. None of these make the processor exactly-once.
+
+## Check questions
+
+1. Why did the sixth webhook disappear with a custom `jobId`, and why did it run with simple deduplication?
+2. With simple deduplication, adds every 200 ms and jobs of 300 ms, explain why the runs were 1, 3, 5, 6.
+3. Which key does throttle mode create, and why is it not deleted when the job completes?
+4. In debounce mode, what happens to job 1's data when v2 arrives, and which events are written?
+5. Should you deduplicate on the order id or on the webhook event id? Give one case for each.
+6. Why is deduplication at `add()` not enough to prevent a shipment from being booked twice?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-3-retries-and-failures/concept-3-deduplication/answers">Worked answers to Q1–Q6</DeepDive>
