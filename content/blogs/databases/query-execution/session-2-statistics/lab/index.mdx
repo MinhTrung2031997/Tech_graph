@@ -1,0 +1,210 @@
+---
+title: "Lab and session quiz: Statistics"
+description: "Read pg_stats for the course dataset, run ANALYZE at several statistics targets and watch the estimates move between runs, recompute equality, range and IN estimates by hand, make MySQL switch from index dives to index statistics and add histograms to non-indexed columns, and see MongoDB pick different indexes for the same filter depending on where the first matches sit."
+type: "how-to"
+tags: ["query-execution", "statistics", "analyze", "histogram", "postgresql", "mysql", "mongodb", "lab"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/view-pg-stats.html"
+  - "https://www.postgresql.org/docs/17/row-estimation-examples.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-statistics.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-persistent-stats.html"
+  - "https://www.mongodb.com/docs/manual/core/query-plans/"
+---
+
+<Tldr>
+Same containers and data as the rest of the course: database `qe` in `idx-pg` (PostgreSQL 17), `idx-mysql` (MySQL 8.4) and `idx-mongo` (MongoDB 8.0), loaded with the seed scripts printed in the [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab). The numbers quoted come from one laptop, in a database named `qe12`, on servers shared with other workloads. Times will differ; so will most **estimates**, because every `ANALYZE` draws a new random sample: that is the point of Exercise 2. Real counts must match.
+</Tldr>
+
+## Before you start
+
+Aliases from Session 1:
+
+```bash
+alias qpg='docker exec -it idx-pg psql -U postgres -d qe'
+alias qmy='docker exec -it idx-mysql mysql -uroot -plab qe'
+alias qmg='docker exec -it idx-mongo mongosh --quiet qe'
+```
+
+This lab expects the indexes created in Session 1: in PostgreSQL `orders_created_at_idx` and `orders_amount_idx`; in MySQL `orders_created_at_idx` and `orders_status_idx`; in MongoDB `status_1` and `created_at_1`.
+
+## Extra objects created in this session
+
+| Engine | Object | Used in | Left in place? |
+|---|---|---|---|
+| PostgreSQL | table `order_notes` (100,000 rows, 60% NULL `note`) | Exercises 1, 3 | yes |
+| PostgreSQL | `ALTER TABLE orders ALTER COLUMN customer_id SET STATISTICS 1000` | Exercise 2 | no: reset to -1 |
+| MySQL | `CREATE INDEX orders_customer_id_idx ON orders (customer_id)` | Exercise 4 | no: dropped |
+| MySQL | `ALTER TABLE orders STATS_SAMPLE_PAGES = …` | Exercise 4 | no: reset to DEFAULT |
+| MySQL | histograms on `orders.amount`, `orders.channel`, `orders.sku` | Exercise 4 | yes |
+| MongoDB | none (plan cache cleared several times) | Exercise 5 | n/a |
+
+## Exercise 1: read pg_stats (Concept 1)
+
+```sql
+-- qpg
+ANALYZE VERBOSE orders;
+SELECT attname, null_frac, n_distinct, correlation,
+       array_length(most_common_vals::text::text[], 1) AS mcv_entries,
+       array_length(histogram_bounds::text::text[], 1) AS hist_bounds
+FROM pg_stats WHERE tablename = 'orders' ORDER BY attname;
+SELECT most_common_vals, most_common_freqs FROM pg_stats WHERE tablename = 'orders' AND attname = 'status';
+SELECT count(DISTINCT customer_id), count(DISTINCT amount), count(DISTINCT sku) FROM orders;
+
+CREATE TABLE order_notes AS
+SELECT id AS order_id,
+       CASE WHEN id % 10 < 6 THEN NULL WHEN id % 10 < 9 THEN 'gift wrap' ELSE 'call before delivery' END AS note
+FROM generate_series(1, 100000) AS id;
+ANALYZE order_notes;
+SELECT null_frac, n_distinct, most_common_vals, most_common_freqs FROM pg_stats WHERE tablename = 'order_notes' AND attname = 'note';
+EXPLAIN ANALYZE SELECT * FROM order_notes WHERE note IS NULL;
+
+-- correlation: two index scans of about 50,000 rows
+SET max_parallel_workers_per_gather = 0; SET enable_bitmapscan = off; SET enable_seqscan = off;
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE created_at < '2025-01-19 06:00';
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE amount < 25;
+RESET ALL;
+```
+
+Lab: `30000 rows in sample`, 65.6 ms. `status` 5 MCVs, no histogram; `customer_id` n_distinct 93,205 (true 99,994); `id` and `created_at` -1. `order_notes`: null_frac 0.59746665, `IS NULL` estimated 59,747 (real 60,000). Index scans: `created_at` cost 1,957, 645 buffers, 4.7–6.0 ms; `amount` cost 41,846, 50,148 buffers, 27–35 ms.
+
+## Exercise 2: sample size and targets (Concept 2)
+
+```sql
+-- qpg: run each block three times
+\timing on
+SET default_statistics_target = 10;    ANALYZE VERBOSE orders;
+SET default_statistics_target = 100;   ANALYZE VERBOSE orders;
+SET default_statistics_target = 1000;  ANALYZE VERBOSE orders;
+SET default_statistics_target = 10000; ANALYZE VERBOSE orders;
+RESET default_statistics_target;
+-- after each ANALYZE:
+SELECT attname, n_distinct, array_length(most_common_vals::text::text[], 1) AS mcv,
+       array_length(histogram_bounds::text::text[], 1) AS hist
+FROM pg_stats WHERE tablename = 'orders' AND attname IN ('customer_id', 'amount', 'status');
+
+-- one column only
+ALTER TABLE orders ALTER COLUMN customer_id SET STATISTICS 1000;
+ANALYZE VERBOSE orders;
+EXPLAIN SELECT * FROM orders WHERE customer_id = 42;
+ALTER TABLE orders ALTER COLUMN customer_id SET STATISTICS -1;
+ANALYZE orders;
+```
+
+Lab: rows in sample 3,000 / 30,000 / 300,000 / 1,000,000; pages read 3,000 / 10,102 / 10,102 / 10,102; time 41–61 ms / 66–92 ms / 596–757 ms / 1,851–2,693 ms. `customer_id` n_distinct at the default ranged from 89,747 to 94,566 over 12 runs and the share of `cancelled` from 0.0477 to 0.0529. With `customer_id` at 1,000: 300,000 rows sampled, 471 ms, n_distinct 98,340, 1,001 bounds, 365 MCVs, while `amount` kept 101 bounds.
+
+## Exercise 3: estimates by hand (Concept 3)
+
+```sql
+-- qpg: read your own statistics first; they differ from the lab's
+SELECT attname, null_frac, n_distinct, most_common_vals, most_common_freqs FROM pg_stats
+WHERE tablename = 'orders' AND attname IN ('status', 'sku', 'amount');
+SELECT histogram_bounds FROM pg_stats WHERE tablename = 'orders' AND attname = 'amount';
+SET max_parallel_workers_per_gather = 0;
+EXPLAIN ANALYZE SELECT * FROM orders WHERE status = 'cancelled';
+EXPLAIN ANALYZE SELECT * FROM orders WHERE sku = 'SKU-000123';
+EXPLAIN ANALYZE SELECT * FROM orders WHERE customer_id = 42;
+EXPLAIN ANALYZE SELECT * FROM orders WHERE amount < 25;
+EXPLAIN ANALYZE SELECT * FROM orders WHERE amount <= 25;
+EXPLAIN ANALYZE SELECT * FROM orders WHERE amount >= 100 AND amount < 200;
+EXPLAIN ANALYZE SELECT * FROM orders WHERE status IN ('cancelled', 'shipped');
+EXPLAIN ANALYZE SELECT * FROM orders WHERE sku IN ('SKU-001305', 'SKU-000123', 'SKU-000124');
+EXPLAIN SELECT * FROM order_notes WHERE note = 'leave at door';
+```
+
+Write each estimate down before running `EXPLAIN`. Lab (from the statistics on the Concept 3 page): 51,967; 199; 11; 50,469; 50,490; 197,413; 103,667; 931; 1. Real: 50,000; 207; 12; 50,052; 50,052; 199,937; 100,000; 621; 0. If `SKU-001305` is not in your MCV list, pick any SKU that is.
+
+## Exercise 4: MySQL dives, statistics and histograms (Concept 4)
+
+```sql
+-- qmy: dives vs index statistics
+SELECT @@eq_range_index_dive_limit, @@innodb_stats_persistent_sample_pages;
+EXPLAIN SELECT * FROM orders WHERE status = 'cancelled';
+EXPLAIN SELECT * FROM orders WHERE status = 'nope';
+EXPLAIN ANALYZE SELECT * FROM orders WHERE status IN ('refunded', 'disputed')
+  AND created_at >= '2025-06-01' AND created_at < '2025-07-01';
+SET SESSION eq_range_index_dive_limit = 1;
+EXPLAIN SELECT * FROM orders WHERE status = 'cancelled';
+EXPLAIN ANALYZE SELECT * FROM orders WHERE status IN ('refunded', 'disputed')
+  AND created_at >= '2025-06-01' AND created_at < '2025-07-01';   -- run 3 times
+SET SESSION eq_range_index_dive_limit = DEFAULT;
+
+-- index statistics from sampled pages
+CREATE INDEX orders_customer_id_idx ON orders (customer_id);
+ALTER TABLE orders STATS_SAMPLE_PAGES = 20;    ANALYZE TABLE orders;
+SELECT index_name, stat_value, sample_size FROM mysql.innodb_index_stats
+WHERE database_name = 'qe' AND table_name = 'orders' AND stat_name = 'n_diff_pfx01';
+ALTER TABLE orders STATS_SAMPLE_PAGES = 2000;  ANALYZE TABLE orders;
+-- repeat the SELECT on innodb_index_stats, then clean up:
+DROP INDEX orders_customer_id_idx ON orders;
+ALTER TABLE orders STATS_SAMPLE_PAGES = DEFAULT; ANALYZE TABLE orders;
+
+-- histograms on non-indexed columns
+EXPLAIN SELECT * FROM orders WHERE amount < 25;
+EXPLAIN SELECT * FROM orders WHERE channel = 'web';
+ANALYZE TABLE orders UPDATE HISTOGRAM ON amount, channel, sku WITH 100 BUCKETS;
+SELECT COLUMN_NAME, HISTOGRAM->>'$."histogram-type"', HISTOGRAM->>'$."sampling-rate"', JSON_LENGTH(HISTOGRAM->'$.buckets')
+FROM information_schema.COLUMN_STATISTICS WHERE SCHEMA_NAME = 'qe';
+EXPLAIN SELECT * FROM orders WHERE amount < 25;
+EXPLAIN SELECT * FROM orders WHERE channel = 'web';
+
+-- the join the histogram did not change
+EXPLAIN ANALYZE SELECT count(*), sum(i.price) FROM orders o JOIN order_items i ON i.order_id = o.id WHERE o.amount < 1;
+EXPLAIN ANALYZE SELECT /*+ JOIN_ORDER(o, i) */ count(*), sum(i.price) FROM orders o JOIN order_items i ON i.order_id = o.id WHERE o.amount < 1;
+```
+
+Lab: dive estimates 101,628 for `cancelled`, 1 for `nope`; the refunded/disputed query used `orders_status_idx` with rows=2 in 0.008–1.7 ms. With the limit at 1: `cancelled` 249,027 (996,111 / 4); the refunded/disputed query switched to the `created_at` range (171,414 estimated, 82,192 read), 35–38 ms, and once to a table scan, 283 ms. Cardinality of `orders_status_idx`: 4 at 20 pages, 5 at 2,000; `orders_customer_id_idx` 97,720–99,930 at 20 pages, 100,000 at 2,000. Histograms: 79 ms, sampling-rate 0.0299; `filtered` for `amount < 25` 33.33 → 5.00, for `channel = 'web'` 10.00 → 33.31. Join: nested loop 789–820 ms (1,053 ms on a cold first run) with or without the histogram; forced hash join 291–293 ms.
+
+## Exercise 5: MongoDB races (Concept 5)
+
+```js
+// qmg
+const win = (a, b) => ({ status: 'cancelled', created_at: { $gte: ISODate(a), $lt: ISODate(b) } });
+for (const [name, q] of [['jan', win('2025-01-01', '2025-01-08')], ['jun', win('2025-06-01', '2025-06-08')], ['dec', win('2025-12-01', '2025-12-08')]]) {
+  db.orders.getPlanCache().clear();
+  const e = db.orders.find(q).explain('allPlansExecution');
+  print(name, e.queryPlanner.winningPlan.inputStage.indexName, e.executionStats.totalDocsExamined, e.executionStats.nReturned);
+  e.executionStats.allPlansExecution.forEach(p => print('  ', p.executionStages.inputStage.indexName, p.executionStages.works, p.nReturned, p.score));
+}
+const jan = win('2025-01-01', '2025-01-08');
+const runs = f => { const a = []; for (let i = 0; i < 9; i++) { const s = Date.now(); f(); a.push(Date.now() - s); } a.sort((x, y) => x - y); return a[4]; };
+db.orders.getPlanCache().clear(); db.orders.find(jan).toArray();
+print('cached plan', runs(() => db.orders.find(jan).toArray()), 'ms; created_at_1', runs(() => db.orders.find(jan).hint({ created_at: 1 }).toArray()), 'ms');
+db.orders.getPlanCache().list().map(e => [e.planCacheShapeHash, e.isActive, e.works, e.cachedPlan.inputStage.indexName]);
+Object.keys(db.orders.find(jan).explain('queryPlanner').queryPlanner);
+db.orders.getPlanCache().clear();
+db.orders.find({ amount: { $lt: 1 } }).toArray(); db.orders.find({ status: 'cancelled' }).limit(5).toArray();
+db.orders.getPlanCache().list().length;
+```
+
+Lab: January → `status_1` (101 works, 101 returned, score 2.0002, against `created_at_1` 6 returned, 1.0596), 50,000 documents examined; June and December → `created_at_1` (2,003 and 2,013 works), 19,178 documents. Medians of 9: 28 ms cached against 15 ms with `created_at_1`, and 23 against 8 ms in a second set. Cache entry: active, works 101, `status_1`. No rows or cost field in `queryPlanner`. Single-candidate queries: 0 cache entries.
+
+## Reset
+
+`order_notes` and the MySQL histograms are not used by later sessions; drop them for a clean start:
+
+```sql
+-- qpg
+DROP TABLE order_notes;
+ANALYZE orders;           -- default target again (Exercise 2 reset it, this makes sure)
+-- qmy
+ANALYZE TABLE orders DROP HISTOGRAM ON amount, channel, sku;
+```
+
+```js
+// qmg
+db.orders.getPlanCache().clear();
+```
+
+## Session quiz
+
+1. Where does `rows=51967` for `status = 'cancelled'` come from, and why is it not 50,000?
+2. Why does `ANALYZE orders` read every page of the table at the default target but only 3,000 pages at target 10?
+3. You raise one column's statistics target to 1,000. What happens to the sample, to that column's statistics, and to the others'?
+4. Compute the estimate for `amount < 25` from the lab statistics, step by step.
+5. Why did lowering `eq_range_index_dive_limit` change the plan of a query on two statuses that no order has?
+6. What does MySQL assume for a range on a non-indexed column, and what changed after `UPDATE HISTOGRAM`?
+7. Why did MongoDB pick `status_1` for the first week of January and `created_at_1` for the first week of June?
+8. A plan flips between two runs of `ANALYZE` with no data change. Give the mechanism, and two ways to stop it.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-2-statistics/lab/answers">Answers to the session quiz</DeepDive>
