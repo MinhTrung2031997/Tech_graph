@@ -1,0 +1,68 @@
+---
+title: "Answers: BullMQ re-runs a job only after its lock expires"
+description: "Worked answers to the Comparing Session 2 Concept 3 check questions."
+companion: "answers"
+tags: ["bullmq", "locks", "stalled-jobs", "answers"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/workers/stalled-jobs"
+  - "https://docs.bullmq.io/guide/going-to-production"
+---
+
+<Tldr>
+BullMQ cannot see a process die; it sees a lock that stopped being renewed. Every number in these answers comes from the lock's TTL and the two-pass stalled check.
+</Tldr>
+
+## Q1. Why 60 s, not 30 s
+
+**Question:** why did the 10 active jobs wait about 60 s, not 30 s, with the default settings?
+
+Two timers add up. The lock of each active job lives until 30 s after its last renewal (`lockDuration` 30,000 ms, renewed every 15 s). The stalled check runs every 30 s (`stalledInterval`) and is **two-pass**: each run first moves jobs that are in the `stalled` set **and** have no lock back to wait, then puts every currently active id into the `stalled` set for the next run. So a job is moved on the first check that comes after (a) it has been marked by a previous check and (b) its lock has expired. With both timers at 30 s, that was 60.14–60.16 s after the kill; with both at 5 s, 10.17–10.20 s. Both are about two check intervals.
+
+> **Common mistake:** expecting a crashed worker's jobs back after `lockDuration`. Plan for up to about two `stalledInterval`s on top.
+
+## Q2. Why B could not take them at once
+
+**Question:** worker B started at once. Why could it not take over the 10 active jobs immediately?
+
+From Redis's point of view, the 10 jobs were being worked on: their ids were in `active` and their lock keys held worker A's token. A dead worker and a slow worker look the same until the lock expires. If B took a job whose lock was still valid, a live A (only paused, for example in a long garbage collection) would run it at the same time. The lock is what prevents two workers running one job; the price is waiting for it after a real crash.
+
+> **Common mistake:** "clearing" stuck active jobs by hand during an incident while the old workers might still be alive. Check first that they are gone.
+
+## Q3. lockDuration 5 s and a 10 s CPU-bound job
+
+**Question:** what goes wrong if you set `lockDuration` to 5 s and a job runs a 10 s CPU-bound loop?
+
+Lock renewal is a timer in the worker's Node.js event loop. A synchronous 10 s loop blocks the event loop, so the renewal at 2.5 s never runs and the lock expires at 5 s. The next stalled checks move the job back to wait and **another worker starts it while the first is still running**. When the first finishes, it tries to complete a job whose lock it no longer owns and gets an error such as `Missing lock for job`. The job runs twice, or more, and with `maxStalledCount` 1 it may be failed as stalled. Fixes: keep `lockDuration` well above the longest event-loop block, or run CPU-heavy jobs in sandboxed processors (a separate process or worker thread) so the main loop keeps renewing the lock.
+
+> **Common mistake:** shortening the lock to speed up crash recovery without measuring the longest event-loop pause.
+
+## Q4. Bounded by concurrency, sometimes 0
+
+**Question:** why are duplicates bounded by the concurrency, and why were there sometimes 0?
+
+Only jobs in `active` at the moment of the kill can be re-run, and one worker has at most `concurrency` (10) jobs active. A re-run is a **duplicate** only if the job had already performed its side effect before the kill. Jobs that had just been taken and not yet reached their side effect re-run harmlessly. In the default runs, 3, 0 and 1 of the 10 had written their effect (the 0 run was stopped before the re-run happened); in the 5 s runs, 10, 4 and 10.
+
+> **Common mistake:** raising concurrency for throughput without noticing it also raises the number of jobs that can be redone after a crash.
+
+## Q5. A job that kills its worker every time
+
+**Question:** a job crashes its worker every time it runs (a corrupt PDF). What does BullMQ do on the second stall, and why is that useful?
+
+Each time the stalled check moves a job back, it increments the job's stalled counter (`stc`). When the counter exceeds `maxStalledCount` (default 1), the job is marked failed with reason `job stalled more than allowable limit` instead of being retried forever (seen in the `moveStalledJobsToWait` script of BullMQ 6.7). Without that limit, a "poison" job would crash worker after worker, each time after a minute's delay. The failed set then shows exactly which job it was, so you can inspect its data.
+
+> **Common mistake:** setting `maxStalledCount` very high to "never lose a job". A poison job then takes down the worker pool repeatedly.
+
+## Q6. Ranking the recovery
+
+**Question:** rank Kafka, RabbitMQ and BullMQ by how quickly a killed consumer's in-flight work was redone in this session, with the measured times.
+
+| Rank | System | In-flight work redone after | Why |
+|---|---|---|---|
+| 1 | RabbitMQ | within 0.1 s | The OS closed the TCP connection; the broker requeued unacked messages at once |
+| 2 | Kafka | 29.5–30.1 s | The coordinator waited `session.timeout.ms` (30 s) before reassigning the partitions |
+| 3 | BullMQ | 60.1 s (10.2 s with 5 s settings) | Lock expiry plus two stalled checks |
+
+The order flips for a consumer that **hangs** instead of dying: RabbitMQ then waits for the heartbeat timeout (60 s) or the delivery timeout (30 min), Kafka for `max.poll.interval.ms` (5 min) or the session timeout, and BullMQ for the lock to expire (from the documentation). Note also what is redone: RabbitMQ and BullMQ redo at most prefetch or concurrency messages, while Kafka redoes everything since the last commit, here up to 3,004.
+
+> **Common mistake:** comparing only recovery time. The amount of work redone differs by two orders of magnitude.

@@ -1,0 +1,82 @@
+---
+title: "Answers: Crash recovery side by side"
+description: "Worked answers to the Comparing Session 2 Concept 4 check questions."
+companion: "answers"
+tags: ["kafka", "rabbitmq", "bullmq", "comparison", "outbox", "answers"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#semantics"
+  - "https://www.rabbitmq.com/docs/confirms"
+  - "https://docs.bullmq.io/guide/workers/stalled-jobs"
+  - "https://microservices.io/patterns/data/transactional-outbox.html"
+---
+
+<Tldr>
+Detection (how the system learns the consumer died) sets the recovery time; the unit of tracking (offset, delivery, job) sets how much is redone; and only the consumer's own idempotency makes the redone work harmless.
+</Tldr>
+
+## Q1. Most work, fastest, kept flowing
+
+**Question:** which system redid the most work after the crash, which recovered fastest, and which kept its other work flowing? Use the measured numbers.
+
+- **Most work redone: Kafka**, up to 3,003 orders with auto-commit, because its unit is the committed position, updated every 5 s.
+- **Fastest: RabbitMQ**, in-flight deliveries back within 0.1 s because the TCP close is immediate.
+- **Kept other work flowing: BullMQ and RabbitMQ.** The restarted BullMQ worker processed the 6,990 waiting jobs within 0.2 s, while only the 10 locked jobs waited 60 s. RabbitMQ never stopped the queue. In Kafka the dead consumer's partitions, which here were all of them, stopped completely for 30 s.
+
+> **Common mistake:** reading "recovery time" as downtime. In BullMQ only the dead worker's active jobs wait; in Kafka whole partitions wait.
+
+## Q2. Exactly-once for an HTTP call
+
+**Question:** why can no broker setting give exactly-once side effects for an HTTP call?
+
+The call and the acknowledgement are two separate actions in two separate systems. Whichever comes first, a crash between them leaves one done and the other not:
+
+| Order | Crash between | Result |
+|---|---|---|
+| Call, then ack | Call done, ack not | Redelivered: the call runs twice |
+| Ack, then call | Ack done, call not | Never redelivered: the call never runs |
+
+No broker can see inside the HTTP server to know whether the call took effect. Only the receiving side can deduplicate (an idempotency key), or you record the outcome in the same transaction as your own state. Kafka's transactions cover only writes to Kafka.
+
+> **Common mistake:** buying a broker feature called "exactly-once" for side effects outside it.
+
+## Q3. The setting that loses orders
+
+**Question:** for each system, name the setting that turned at-least-once into losses in this session, or say why there was none.
+
+- **Kafka:** auto-commit with a handler that returns before its work is done (fire-and-forget): 6,996 and 6,998 lost. Committing before processing has the same effect.
+- **RabbitMQ:** `noAck: true`: 6,912, 6,782 and 6,790 lost.
+- **BullMQ:** none in this session. The job and its state live in Redis, not in the worker, so a dead worker cannot take a job with it. BullMQ can lose jobs when **Redis** loses writes (no AOF, failover to a lagging replica, eviction), which Session 4 measures.
+
+> **Common mistake:** concluding BullMQ "never loses jobs". It inherits Redis's durability.
+
+## Q4. Why not 5 s locks by default
+
+**Question:** BullMQ's 5 s settings recovered 6× faster. Why are they not the default?
+
+The lock is renewed by a timer in the worker's event loop. Any job that blocks the event loop longer than the lock (CPU-heavy PDF rendering, a large synchronous JSON parse, a long garbage-collection pause) lets its lock expire while the job is still running; the stalled check then hands it to another worker and it runs twice concurrently, or is failed as stalled. A 30 s lock tolerates such pauses; 5 s does not. Shorten it only after measuring the longest event-loop block, or move CPU-bound work to sandboxed processors.
+
+> **Common mistake:** tuning for crash recovery and creating duplicate runs during normal operation.
+
+## Q5. The dual write in the order service
+
+**Question:** an order service writes the order to PostgreSQL and then publishes `order.paid`. The process dies between the two. What happens, and how does the outbox fix it?
+
+The order is committed in PostgreSQL, but `order.paid` is never published: billing, the warehouse and the label job never hear of it. (Publishing first and then writing has the opposite failure: an event for an order that does not exist.) With the **transactional outbox**, the service inserts the order **and** an `outbox` row (`event_type`, `payload`, `created_at`) in one database transaction: either both exist or neither. A relay reads unpublished outbox rows (polling with `SELECT … FOR UPDATE SKIP LOCKED`, or CDC from the WAL), publishes them, and marks them sent. The relay can crash too, so it publishes **at least once**, and consumers must still be idempotent.
+
+> **Common mistake:** wrapping the database write and the publish in a "try/catch with retry". The crash can come between the try and the retry.
+
+## Q6. A crash-tolerant reservation consumer
+
+**Question:** design the reservation consumer for 11.11 so that a crash costs neither stock accuracy nor more than a few seconds, on the system of your choice.
+
+Example on Kafka:
+
+1. **Idempotent effect:** reserve in PostgreSQL with `INSERT INTO reservations (order_id, sku, qty) … ON CONFLICT (order_id) DO NOTHING` and decrement stock in the same transaction only if the insert happened. A redelivered order changes nothing.
+2. **No early commits:** await the transaction inside the handler; commit offsets after it (auto-commit is then safe, or commit every N messages).
+3. **Short detection:** handle SIGTERM with `consumer.disconnect()` (instant rebalance on deploys); set `session.timeout.ms` to about 10 s for real crashes (the lab measured a 10.0 s gap with that setting), with heartbeats well inside it.
+4. **Enough partitions and consumers** that one consumer's partitions pausing for 10 s is a small share of the traffic.
+
+On RabbitMQ: manual acks after the transaction, prefetch 20–50, the same idempotent insert; recovery is immediate. On BullMQ: `jobId = reserve:<order_id>` (deduplicates adds), the same idempotent insert, `await worker.close()` on SIGTERM, and `lockDuration` sized above the longest event-loop block.
+
+> **Common mistake:** relying on recovery speed alone. Without the idempotent insert, every crash still double-reserves the redone orders.

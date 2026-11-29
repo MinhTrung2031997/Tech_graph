@@ -1,0 +1,227 @@
+---
+title: "Lab and session quiz: Delivery when a consumer crashes"
+description: "Kill a Kafka consumer, a RabbitMQ consumer and a BullMQ worker with SIGKILL in the middle of 10,000 orders, restart them, and count duplicates and losses for each acknowledgement setting; then make the side effect idempotent and watch the duplicates disappear."
+type: "how-to"
+tags: ["kafka", "rabbitmq", "bullmq", "at-least-once", "idempotency", "lab"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#consumerconfigs_enable.auto.commit"
+  - "https://www.rabbitmq.com/docs/confirms"
+  - "https://docs.bullmq.io/guide/workers/stalled-jobs"
+---
+
+<Tldr>
+One harness runs the same crash test on all three systems: load 10,000 orders, start a consumer whose handler writes a side effect first, `kill -9` it as soon as 3,000 side effects exist, start it again, wait until nothing new arrives, and count duplicates and losses. A run takes about 10 s on RabbitMQ and 60–90 s on Kafka and BullMQ, because those two wait for a session timeout or a lock. Containers and the Node project come from the [Session 1 lab](/blogs/message-queues/comparing/session-1-log-vs-queue-vs-job-store/lab).
+</Tldr>
+
+## Setup
+
+```bash
+bash mq-setup.sh mq          # from Session 1, if the containers are not running
+```
+
+Put the two scripts below next to `common.mjs` from Session 1.
+
+`s2-consumer.mjs`: the consumer under test. Its mode decides how it acknowledges.
+
+```js
+// Every message: side effect first (append the order id to a file, or SADD for the idempotent sink),
+// then 1 ms of further work, then acknowledge the way <mode> says.
+// Usage: node s2-consumer.mjs <kafka|rabbit|bullmq> <mode> <effects-file>
+//   kafka : auto | auto-async | manual | auto-idem      rabbit: autoack | ack | ack1 | ack-idem
+//   bullmq: default | lock5 | idem
+import fs from 'node:fs';
+import IORedis from 'ioredis';
+import { KAFKA, AMQP, REDIS, sleep } from './common.mjs';
+const [sys, mode, file] = process.argv.slice(2);
+const redis = new IORedis(REDIS);
+// Side effect: the "real work" whose duplicates or absence we count afterwards.
+async function effect(id, redelivered) {
+  let applied = 1;
+  if (mode.includes('idem')) applied = await redis.sadd(`effects:${sys}`, id);   // 0 = duplicate absorbed
+  fs.appendFileSync(file, `${id} ${applied} ${redelivered ? 1 : 0} ${Date.now()}\n`);
+}
+if (sys === 'kafka') {
+  const { KafkaJS } = await import('@confluentinc/kafka-javascript');
+  const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: [KAFKA], logLevel: KafkaJS.logLevel.ERROR } });
+  const manual = mode.startsWith('manual');
+  const c = kafka.consumer({ kafkaJS: { groupId: process.env.GROUP ?? 'crash-test', fromBeginning: true, autoCommit: !manual,
+    ...(process.env.SESSION_MS ? { sessionTimeout: Number(process.env.SESSION_MS) } : {}) } });
+  await c.connect(); await c.subscribe({ topic: 'crash-k' });
+  const buffer = [];   // only used by "auto-async": the handler returns before the work is done
+  if (mode === 'auto-async') (async () => {
+    for (;;) { const m = buffer.shift(); if (!m) { await sleep(1); continue; } await effect(JSON.parse(m).order_id); await sleep(1); }
+  })();
+  await c.run({ partitionsConsumedConcurrently: 3, eachMessage: async ({ topic, partition, message }) => {
+    if (mode === 'auto-async') { buffer.push(message.value.toString()); return; }
+    await effect(JSON.parse(message.value).order_id);
+    await sleep(1);
+    if (manual) await c.commitOffsets([{ topic, partition, offset: String(Number(message.offset) + 1) }]);
+  } });
+} else if (sys === 'rabbit') {
+  const amqp = (await import('amqplib')).default;
+  const conn = await amqp.connect(AMQP); const ch = await conn.createChannel();
+  const noAck = mode === 'autoack';
+  if (!noAck) await ch.prefetch(mode === 'ack1' ? 1 : 10);
+  // amqplib does not await this callback: up to <prefetch> messages are handled at the same time.
+  await ch.consume('crash-r', async m => {
+    await effect(JSON.parse(m.content).order_id, m.fields.redelivered);
+    await sleep(1);
+    if (!noAck) ch.ack(m);
+  }, { noAck });
+} else {
+  const { Worker } = await import('bullmq');
+  const opts = { connection: REDIS, concurrency: 10 };
+  if (mode.includes('lock5')) Object.assign(opts, { lockDuration: 5000, stalledInterval: 5000 });
+  new Worker('crash-b', async job => { await effect(job.data.order_id, job.attemptsStarted > 1); await sleep(1); }, opts);
+}
+```
+
+`s2-crash.mjs`: loads the orders, kills and restarts the consumer, counts.
+
+```js
+// Load 10,000 orders, start a consumer, SIGKILL it after 3,000 side effects, restart it,
+// wait until nothing new arrives, then count duplicates and losses from the effects file.
+// Usage: node s2-crash.mjs <kafka|rabbit|bullmq> <mode>
+import fs from 'node:fs';
+import { spawn } from 'node:child_process';
+import IORedis from 'ioredis';
+import { KAFKA, AMQP, REDIS, order, sleep } from './common.mjs';
+const [sys, mode] = process.argv.slice(2); const N = 10000;
+const file = `effects-${sys}-${mode}.txt`; fs.writeFileSync(file, '');
+const redis = new IORedis(REDIS); await redis.del(`effects:${sys}`);
+const ids = Array.from({ length: N }, (_, i) => i);
+if (sys === 'kafka') {
+  const { KafkaJS } = await import('@confluentinc/kafka-javascript');
+  const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: [KAFKA], logLevel: KafkaJS.logLevel.NOTHING } });
+  const admin = kafka.admin(); await admin.connect();
+  await admin.deleteTopics({ topics: ['crash-k'] }).catch(() => {}); await sleep(2000);
+  await admin.createTopics({ topics: [{ topic: 'crash-k', numPartitions: 3 }] }); await admin.disconnect();
+  const p = kafka.producer(); await p.connect();
+  for (let i = 0; i < N; i += 1000) await p.send({ topic: 'crash-k', messages: ids.slice(i, i + 1000).map(j => ({ key: String(j % 20), value: order(j) })) });
+  await p.disconnect();
+} else if (sys === 'rabbit') {
+  const amqp = (await import('amqplib')).default;
+  const conn = await amqp.connect(AMQP); const ch = await conn.createConfirmChannel();
+  await ch.assertQueue('crash-r', { durable: true }); await ch.purgeQueue('crash-r');
+  for (const j of ids) ch.sendToQueue('crash-r', Buffer.from(order(j)), { persistent: true });
+  await ch.waitForConfirms(); await conn.close();
+} else {
+  const { Queue } = await import('bullmq');
+  const q = new Queue('crash-b', { connection: REDIS }); await q.obliterate({ force: true });
+  for (let i = 0; i < N; i += 1000) await q.addBulk(ids.slice(i, i + 1000).map(j => ({ name: 'order.paid', data: JSON.parse(order(j)) })));
+  await q.close();
+}
+const lines = () => fs.readFileSync(file, 'utf8').split('\n').filter(Boolean);
+process.env.GROUP = `crash-${Date.now()}`;   // fresh Kafka consumer group per run
+const start = () => spawn('node', ['s2-consumer.mjs', sys, mode, file], { stdio: 'inherit' });
+let c = start(); const t0 = Date.now();
+while (lines().length < 3000) await sleep(5);
+const killTime = Date.now(); c.kill('SIGKILL'); await sleep(50);
+const atKill = lines().length; const killedAt = Date.now() - t0;
+c = start(); const t1 = Date.now();
+// Wait until nothing new arrives: 8 s for RabbitMQ, 60 s for Kafka (session timeout) and BullMQ (locks).
+let last = lines().length, lastChange = Date.now(); const quiet = sys === 'rabbit' ? 8000 : 60000;
+let firstAfterRestart = null;
+while (Date.now() - lastChange < quiet) {
+  await sleep(100); const n = lines().length;
+  if (n !== last) { if (firstAfterRestart === null) firstAfterRestart = Date.now() - t1; last = n; lastChange = Date.now(); }
+  if (sys === 'bullmq' && new Set(lines().map(l => l.split(' ')[0])).size === N && Date.now() - lastChange > 2000 && Date.now() - t1 > 40000) break;
+}
+c.kill('SIGKILL');
+const all = lines(); const count = new Map();
+for (const l of all) { const id = l.split(' ')[0]; count.set(id, (count.get(id) ?? 0) + 1); }
+const dups = [...count.values()].reduce((s, v) => s + v - 1, 0);
+const absorbed = all.filter(l => l.split(' ')[1] === '0').length;
+const redelivered = all.filter(l => l.split(' ')[2] === '1').length;
+const rt = all.filter(l => l.split(' ')[2] === '1').map(l => Number(l.split(' ')[3]) - killTime);
+let extra = '';
+if (sys === 'bullmq') {
+  const { Queue } = await import('bullmq'); const q = new Queue('crash-b', { connection: REDIS });
+  extra = JSON.stringify(await q.getJobCounts('wait', 'active', 'completed', 'failed')); await q.close();
+}
+console.log(JSON.stringify({ sys, mode, idemSetSize: await redis.scard(`effects:${sys}`), killedAfterMs: killedAt,
+  effectsAtKill: atKill, effectsTotal: all.length, unique: count.size, duplicates: dups, lost: N - count.size,
+  absorbedByIdempotentSink: absorbed, flaggedRedelivered: redelivered, firstEffectAfterRestartMs: firstAfterRestart,
+  redeliveredAfterKillMs: rt.length ? [Math.min(...rt), Math.max(...rt)] : null }), extra);
+process.exit(0);
+```
+
+## Exercise 1: Kafka (Concept 1)
+
+**Predict:** for each mode, duplicates and losses, and how long the restarted consumer waits before reading.
+
+**Run** (each mode two or three times):
+
+```bash
+node s2-crash.mjs kafka auto
+node s2-crash.mjs kafka auto-async
+node s2-crash.mjs kafka manual
+node s2-crash.mjs kafka auto-idem
+SESSION_MS=10000 node s2-crash.mjs kafka manual      # shorter session timeout
+```
+
+**Compare:** lab values: `auto` 3,003 / 3,002 / 50 duplicates, 0 lost, `firstEffectAfterRestartMs` about 29,500–30,000; `auto-async` 6,996 / 6,998 lost (or 3,004 duplicates if the kill comes before the first auto-commit); `manual` 1 / 84 / 1 duplicates; `auto-idem` `absorbedByIdempotentSink` 543 / 880 / 90 and `idemSetSize` 10000; with `SESSION_MS=10000`, 3 duplicates and the first message after 10,031 ms.
+
+## Exercise 2: RabbitMQ (Concept 2)
+
+**Predict:** duplicates for prefetch 10 and prefetch 1; what `noAck` does; how soon the restarted consumer gets its first message.
+
+```bash
+node s2-crash.mjs rabbit autoack
+node s2-crash.mjs rabbit ack
+node s2-crash.mjs rabbit ack1
+node s2-crash.mjs rabbit ack-idem
+```
+
+While a run is in progress you can watch the queue in another terminal: `docker exec mq-rabbit rabbitmqctl list_queues name messages_ready messages_unacknowledged`.
+
+**Compare:** lab values: `autoack` 6,912 / 6,782 / 6,790 lost; `ack` 7 / 8 / 10 duplicates with `flaggedRedelivered` 10; `ack1` 1 duplicate each time (and the kill comes after about 5 s instead of 0.7 s); `ack-idem` 6 / 6 / 4 absorbed; `firstEffectAfterRestartMs` about 100 in every safe mode.
+
+## Exercise 3: BullMQ (Concept 3)
+
+**Predict:** when the 10 active jobs of the killed worker run again, with the defaults and with 5 s settings.
+
+```bash
+node s2-crash.mjs bullmq default
+node s2-crash.mjs bullmq lock5
+node s2-crash.mjs bullmq idem
+```
+
+Watch the stuck jobs during the wait: `docker exec mq-redis redis-cli LRANGE bull:crash-b:active 0 -1` and `docker exec mq-redis redis-cli SMEMBERS bull:crash-b:stalled`.
+
+**Compare:** lab values: `default` 3 / 0 / 1 duplicates, `redeliveredAfterKillMs` about [60140, 60160] (in one run the harness stopped at 60 s with `"active":10` still listed); `lock5` 10 / 4 / 10 duplicates at about [10170, 10200]; `idem` 0 / 3 / 10 absorbed, `idemSetSize` 10000; 0 lost in every run.
+
+## Exercise 4: fill in the comparison (Concept 4)
+
+| | Kafka | RabbitMQ | BullMQ |
+|---|---|---|---|
+| In-flight work redone after | | | |
+| Redone at most | | | |
+| Setting that loses orders | | | |
+| Duplicates with the idempotent sink | | | |
+
+Lab values: 30 s (10 s with a 10 s session) / 0.1 s / 60.1 s (10.2 s); everything since the last commit / the prefetch / the concurrency; early commit / `noAck` / none with a healthy Redis; 0 extra effects in all three.
+
+## Reset
+
+```bash
+docker exec mq-redis redis-cli DEL effects:kafka effects:rabbit effects:bullmq
+docker exec mq-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --delete --topic crash-k
+docker exec mq-rabbit rabbitmqctl delete_queue crash-r
+```
+
+The harness recreates everything it needs on each run; the effects files `effects-*.txt` can be deleted afterwards.
+
+## Session quiz
+
+1. Kafka produced 3,003 duplicates in one run and 50 in another with the same settings. What decided it?
+2. Name the Kafka and RabbitMQ settings that lost about 7,000 orders, and explain why each one loses more than the single message in flight.
+3. Why did RabbitMQ redeliver within 0.1 s while Kafka waited 30 s and BullMQ 60 s?
+4. Why are RabbitMQ's duplicates bounded by the prefetch and BullMQ's by the concurrency, but Kafka's by neither?
+5. BullMQ never lost a job here. Under what conditions can it lose one?
+6. What exactly made the idempotent sink work, and what would break it?
+7. A consumer handles SIGTERM by disconnecting from Kafka. What changes after a deploy, compared with the 30 s gap measured here?
+8. Which side of the system does the transactional outbox protect, and why do consumers still need idempotency with it?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-2-delivery-under-consumer-crash/lab/answers">Answers to the session quiz</DeepDive>

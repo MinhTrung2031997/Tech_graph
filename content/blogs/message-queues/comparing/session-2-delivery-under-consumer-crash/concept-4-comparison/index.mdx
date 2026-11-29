@@ -1,0 +1,290 @@
+---
+title: "Concept 4: Crash recovery side by side"
+description: "The same test on all three: 10,000 orders, consumer SIGKILLed after 3,000 side effects, restarted. Correctly configured, none lost an order. Kafka redid everything since the last commit (50–3,003 orders with auto-commit) after a 30 s session timeout; RabbitMQ redid at most the prefetch (7–10) within 0.1 s; BullMQ redid at most the concurrency (0–10) after 60.1 s. Misconfigured, Kafka lost 6,998 and RabbitMQ 6,912. An idempotent consumer made every case exactly-once in effect."
+type: "concept"
+tags: ["kafka", "rabbitmq", "bullmq", "comparison", "at-least-once", "idempotency", "outbox"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#semantics"
+  - "https://www.rabbitmq.com/docs/confirms"
+  - "https://docs.bullmq.io/guide/workers/stalled-jobs"
+  - "https://microservices.io/patterns/data/transactional-outbox.html"
+---
+
+<Tldr>
+All three systems give **at-least-once** delivery when used correctly, and all three lost thousands of orders or none depending on one setting. Same test everywhere: 10,000 orders, side effect first, `kill -9` after 3,000, restart, count. **Kafka** resumed at the last committed offset after its **30 s session timeout** and redid **50–3,003** orders with auto-commit (**1–3** committing per message); a handler that returned before its work **lost 6,996–6,998**. **RabbitMQ** requeued the unacked deliveries **within 0.1 s** and redid at most the prefetch: **7–10** duplicates with prefetch 10, **1** with prefetch 1; `noAck` **lost 6,782–6,912**. **BullMQ** never lost a job in nine runs but left the dead worker's **10** active jobs waiting **60.1 s** (lock expiry plus two stalled checks; **10.2 s** with 5 s settings), **0–10** of them duplicates. In every system an **idempotent side effect** turned the redeliveries into **0 extra effects**. Exactly-once is something your consumer does, not something the broker delivers.
+</Tldr>
+
+## The numbers
+
+Three runs per setting; "duplicates" means the side effect ran twice for an order, "lost" that it never ran.
+
+| | Kafka | RabbitMQ | BullMQ |
+|---|---|---|---|
+| What the broker tracks | A committed offset per partition | Every unacked delivery | Every job, its state and lock |
+| How it notices the crash | Missed heartbeats: `session.timeout.ms` | TCP connection closed | Lock expired + two stalled checks |
+| In-flight work redone after | 29.5–30.1 s (10.0 s with a 10 s session timeout) | within 0.1 s | 60.1 s (10.2 s with 5 s settings) |
+| Redone at most | Everything since the last commit | The prefetch | The concurrency |
+| Default-style setting | Auto-commit: 3,003 · 3,002 · 50 duplicates | Manual ack, prefetch 10: 7 · 8 · 10 | Defaults, concurrency 10: 3 · 0 · 1 |
+| Tighter setting | Commit per message: 1 · 84 · 1 (3 with 3 partitions in flight) | Prefetch 1: 1 · 1 · 1 | 5 s lock/check: 10 · 4 · 10 (faster, not fewer) |
+| How it loses orders | Committing before the work is done: 6,996 · 6,998 lost | `noAck`: 6,912 · 6,782 · 6,790 lost | Not with a working Redis (Session 4 kills Redis) |
+| With an idempotent sink | 543 · 880 · 90 absorbed, 0 extra | 6 · 6 · 4 absorbed, 0 extra | 0 · 3 · 10 absorbed, 0 extra |
+
+| Term | Meaning |
+|---|---|
+| At-most-once | Never redone, may be lost (commit or ack before the work) |
+| At-least-once | Never lost, may be redone (commit or ack after the work) |
+| Exactly-once effect | At-least-once delivery + a side effect that ignores repeats |
+| Detection | How the system learns the consumer is gone |
+| **✓ / ✗** | Happens / does not happen |
+
+## Kafka: wait for the session, replay from the commit
+
+<Flow
+  title="Kafka: after kill -9"
+  height={290}
+  nodes={[
+    { id: 'kill', label: 'Consumer killed', sub: '3,000 effects done', x: 20, y: 20, w: 170 },
+    { id: 'coord', label: 'Coordinator', sub: 'session 30 s', x: 250, y: 20, w: 170 },
+    { id: 'restart', label: 'Restart at commit', sub: 'committed offset', x: 480, y: 20, w: 170 },
+    { id: 'hbOk', label: '✓ expelled', sub: '—', x: 240, y: 150, w: 90 },
+    { id: 'hbNo', label: '✗ member', sub: '—', x: 340, y: 150, w: 120 },
+    { id: 'dup', label: 'Duplicates', sub: '—', x: 480, y: 150, w: 140 },
+    { id: 'lost', label: 'Lost', sub: '—', x: 640, y: 150, w: 140 },
+  ]}
+  edges={[
+    { id: 'kill-coord', from: 'kill', to: 'coord', label: 'silence' },
+    { id: 'coord-restart', from: 'coord', to: 'restart', label: 'rebalance' },
+    { id: 'coord-hbOk', from: 'coord', to: 'hbOk', quiet: true },
+    { id: 'coord-hbNo', from: 'coord', to: 'hbNo', quiet: true },
+    { id: 'restart-dup', from: 'restart', to: 'dup', quiet: true },
+    { id: 'restart-lost', from: 'restart', to: 'lost', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Auto-commit, handler awaits its work',
+      path: 'kill → member ✗ still in group for 30 s → ✓ expelled → restart at last auto-commit → 50–3,003 duplicates, 0 lost',
+      summary: 'Default behaviour: safe, with up to 5 s of work redone.',
+      steps: [
+        {
+          title: 'Nobody notices for 30 s',
+          note: 'The dead consumer sends no heartbeats but has not left. Its partitions are idle until the session times out.',
+          active: ['kill', 'coord', 'hbNo'],
+          edges: ['kill-coord', 'coord-hbNo'],
+          subs: { hbNo: '✗ 29.5–30 s' },
+        },
+        {
+          title: 'Expelled, rebalanced',
+          note: 'After 30 s the coordinator removes the member and gives its partitions to the restarted consumer, which starts at the committed offsets.',
+          active: ['coord', 'hbOk', 'restart'],
+          edges: ['coord-hbOk', 'coord-restart'],
+        },
+        {
+          title: 'Everything since the last commit',
+          note: 'Duplicates 3,003 and 3,002 (killed before the first 5 s auto-commit), 50 (killed just after one). 0 lost.',
+          active: ['restart', 'dup', 'lost'],
+          edges: ['restart-dup', 'restart-lost'],
+          subs: { dup: '50–3,003', lost: '0' },
+        },
+      ],
+    },
+    {
+      title: 'Auto-commit, handler returns before its work',
+      path: 'offsets committed ✓ ahead of the work → kill → restart at the end ✓ → 0 duplicates, 6,996–6,998 lost',
+      summary: 'The commit says done; the work was still in memory.',
+      steps: [
+        {
+          title: 'Restart at the end of the log',
+          note: 'Auto-commit had committed all 10,000 offsets while only about 3,000 effects had run. After the session timeout the new consumer found nothing to read.',
+          active: ['kill', 'coord', 'restart', 'lost', 'dup'],
+          edges: ['kill-coord', 'coord-restart', 'restart-lost', 'restart-dup'],
+          subs: { lost: '6,996–6,998', dup: '0' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## RabbitMQ: requeue the unacked, at once
+
+<Flow
+  title="RabbitMQ: after kill -9"
+  height={290}
+  nodes={[
+    { id: 'kill', label: 'Consumer killed', sub: '3,000 effects done', x: 20, y: 20, w: 170 },
+    { id: 'tcp', label: 'Broker', sub: 'connection state', x: 250, y: 20, w: 170 },
+    { id: 'requeue', label: 'Requeue unacked', sub: 'redelivered = true', x: 480, y: 20, w: 170 },
+    { id: 'closed', label: '✓ closed', sub: '—', x: 240, y: 150, w: 90 },
+    { id: 'none', label: '✗ 0 unacked', sub: '—', x: 340, y: 150, w: 120 },
+    { id: 'dup', label: 'Duplicates', sub: '—', x: 480, y: 150, w: 140 },
+    { id: 'lost', label: 'Lost', sub: '—', x: 640, y: 150, w: 140 },
+  ]}
+  edges={[
+    { id: 'kill-tcp', from: 'kill', to: 'tcp', label: 'FIN' },
+    { id: 'tcp-requeue', from: 'tcp', to: 'requeue', label: 'requeue' },
+    { id: 'tcp-closed', from: 'tcp', to: 'closed', quiet: true },
+    { id: 'tcp-none', from: 'tcp', to: 'none', quiet: true },
+    { id: 'requeue-dup', from: 'requeue', to: 'dup', quiet: true },
+    { id: 'requeue-lost', from: 'requeue', to: 'lost', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Manual ack, prefetch 10',
+      path: 'kill → TCP ✓ closed at once → 10 unacked requeued ✓ → 7–10 duplicates, 0 lost',
+      summary: 'Default safe setting: at most the prefetch redone, immediately.',
+      steps: [
+        {
+          title: 'The OS closes the socket',
+          note: 'The process is gone, so the kernel closes its TCP connection. The broker sees it immediately.',
+          active: ['kill', 'tcp', 'closed'],
+          edges: ['kill-tcp', 'tcp-closed'],
+          subs: { closed: '✓ at once' },
+        },
+        {
+          title: 'Ten deliveries back to ready',
+          note: 'All unacked deliveries of that connection go back to the queue flagged redelivered. The restarted consumer got its first message within 0.1 s.',
+          active: ['tcp', 'requeue'],
+          edges: ['tcp-requeue'],
+          subs: { requeue: '10 requeued' },
+        },
+        {
+          title: 'Bounded by the prefetch',
+          note: '7, 8 and 10 of the 10 had written their effect: the duplicates. 0 lost.',
+          active: ['requeue', 'dup', 'lost'],
+          edges: ['requeue-dup', 'requeue-lost'],
+          subs: { dup: '7–10', lost: '0' },
+        },
+      ],
+    },
+    {
+      title: 'noAck: true',
+      path: 'kill → TCP ✓ closed → ✗ nothing unacked to requeue → 0 duplicates, 6,782–6,912 lost',
+      summary: 'Messages were forgotten when sent; the dead process took them along.',
+      steps: [
+        {
+          title: 'Nothing to give back',
+          note: 'With automatic acks the broker deleted each message as it sent it, and had pushed almost the whole queue into the consumer\'s buffers. Nothing was unacked.',
+          active: ['kill', 'tcp', 'none', 'lost', 'dup'],
+          edges: ['kill-tcp', 'tcp-none'],
+          subs: { none: '✗ nothing', lost: '6,782–6,912', dup: '0' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## BullMQ: wait for the lock, then two checks
+
+<Flow
+  title="BullMQ: after kill -9"
+  height={290}
+  nodes={[
+    { id: 'kill', label: 'Worker killed', sub: '3,000 effects done', x: 20, y: 20, w: 170 },
+    { id: 'check', label: 'Stalled check', sub: 'every 30 s', x: 250, y: 20, w: 170 },
+    { id: 'back', label: 'Back to wait', sub: 'attemptsStarted 2', x: 480, y: 20, w: 170 },
+    { id: 'lockNo', label: '✗ lock gone', sub: '—', x: 240, y: 150, w: 100 },
+    { id: 'lockOk', label: '✓ lock valid', sub: '—', x: 350, y: 150, w: 110 },
+    { id: 'dup', label: 'Duplicates', sub: '—', x: 480, y: 150, w: 140 },
+    { id: 'lost', label: 'Lost', sub: '—', x: 640, y: 150, w: 140 },
+  ]}
+  edges={[
+    { id: 'kill-check', from: 'kill', to: 'check', label: 'locks' },
+    { id: 'check-back', from: 'check', to: 'back', label: 'move' },
+    { id: 'check-lockNo', from: 'check', to: 'lockNo', quiet: true },
+    { id: 'check-lockOk', from: 'check', to: 'lockOk', quiet: true },
+    { id: 'back-dup', from: 'back', to: 'dup', quiet: true },
+    { id: 'back-lost', from: 'back', to: 'lost', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Defaults: lock 30 s, check every 30 s',
+      path: 'kill → lock ✓ still valid (check 1 marks) → ✗ lock gone (check 2 moves) → re-run at 60.1 s → 0–3 duplicates, 0 lost',
+      summary: 'Nothing is lost; the dead worker\'s jobs wait about a minute.',
+      steps: [
+        {
+          title: 'Locks still valid',
+          note: 'The 10 active jobs keep their locks for up to 30 s after the last renewal. The first stalled check adds them to the suspects set but cannot move them.',
+          active: ['kill', 'check', 'lockOk'],
+          edges: ['kill-check', 'check-lockOk'],
+          subs: { lockOk: '✓ suspect' },
+        },
+        {
+          title: 'Lock gone on the next check',
+          note: '30 s later the check finds the suspects without locks and moves them back to wait.',
+          active: ['check', 'lockNo', 'back'],
+          edges: ['check-lockNo', 'check-back'],
+          subs: { lockNo: '✗ moved', back: '10 jobs, 60.1 s' },
+        },
+        {
+          title: 'Bounded by the concurrency',
+          note: '0–3 of the 10 had run their side effect: the duplicates. 0 lost; the other 6,990 jobs were processed by the new worker meanwhile.',
+          active: ['back', 'dup', 'lost'],
+          edges: ['back-dup', 'back-lost'],
+          subs: { dup: '0–3', lost: '0' },
+        },
+      ],
+    },
+    {
+      title: 'lockDuration 5 s, stalledInterval 5 s',
+      path: 'kill → ✓ marked → ✗ lock gone after ≤5 s → re-run at 10.2 s → 4–10 duplicates, 0 lost',
+      summary: 'Six times faster, same guarantees, if no job blocks the event loop for 5 s.',
+      steps: [
+        {
+          title: 'Same two passes, shorter timers',
+          note: 'Re-run 10.17–10.20 s after the kill. 10, 4 and 10 duplicates; 0 lost.',
+          active: ['kill', 'check', 'lockOk', 'lockNo', 'back', 'dup', 'lost'],
+          edges: ['kill-check', 'check-lockOk', 'check-lockNo', 'check-back', 'back-dup', 'back-lost'],
+          subs: { back: '10 jobs, 10.2 s', dup: '4–10', lost: '0' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Exactly-once effects: the idempotent consumer and the outbox
+
+No broker can make "call the warehouse API" and "acknowledge the message" one atomic step. So every design here is **at-least-once delivery plus an idempotent effect**:
+
+| Effect | Make it idempotent with |
+|---|---|
+| Insert into your database | `INSERT … ON CONFLICT (order_id) DO NOTHING`, or a `processed_messages` table with a unique key written in the same transaction as the effect |
+| Call an external API | The API's idempotency key (`Idempotency-Key: invoice:ORD-00004711`), or a "sent" record checked before and written in the same transaction as your own state |
+| Update a counter (stock) | Record the event id with the update in one transaction; skip if present |
+
+The other half is the **producer side**: writing an order to your database and publishing `order.paid` are also two writes. The **transactional outbox** writes the event into an `outbox` table in the same database transaction as the order; a relay (a poller using `FOR UPDATE SKIP LOCKED`, or CDC reading the WAL) then publishes it, at least once. See [Replication Session 7, Concept 5](/blogs/databases/replication/session-7-logical-replication-cdc/concept-5-delivery-and-outbox) for CDC delivery and the outbox, and [Transactions Session 5, Concept 4](/blogs/databases/transactions/session-5-locks-and-indexes/concept-4-nowait-skip-locked-timeouts) for `SKIP LOCKED`.
+
+<Pitfall>
+Do not choose a system to avoid duplicates. All three produced them in their safe configurations, and the only configurations without duplicates lost thousands of orders instead. Make the side effects idempotent; then pick the system for its recovery time and for how much it redoes.
+</Pitfall>
+
+## Real-world scenario: an OOM kill on 11.11
+
+At 00:05 on 11.11 the stock-reservation consumer is OOM-killed while handling 3,000 orders per second. With **Kafka** and auto-commit, its partitions stop for 30 s (about 90,000 orders of lag) and up to 5 s of orders (15,000) are reserved again. With **RabbitMQ** and prefetch 50, another consumer gets the 50 unacked orders within milliseconds. With **BullMQ** and concurrency 50, the other 49 workers carry on, and the dead worker's 50 jobs wait a minute. With an idempotent reservation (`order_id` unique in the reservations table), none of this changes the stock count. Without it, Kafka's restart over-reserves 15,000 orders' worth of stock during the busiest hour of the year.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concepts 1–3 | Each system's flow in detail |
+| [Session 1](/blogs/message-queues/comparing/session-1-log-vs-queue-vs-job-store/lab) | Why Kafka tracks a position and the others track messages |
+| [Session 3](/blogs/message-queues/comparing/session-3-ordering-and-scaling/lab) | Redelivery and concurrency also reorder messages |
+| [Kafka course, Session 6](/blogs/message-queues/kafka/session-6-exactly-once/lab) | Kafka transactions: exactly-once inside Kafka only |
+
+## Key takeaways
+
+1. All three are at-least-once when configured correctly; none lost an order in those runs.
+2. One wrong setting lost about 7,000 of 10,000 orders: early commits in Kafka, `noAck` in RabbitMQ.
+3. Kafka redoes everything since the last commit after a 30 s session timeout; RabbitMQ redoes at most the prefetch at once; BullMQ at most the concurrency after about two stalled checks.
+4. The idempotent sink gave exactly-once effects on all three.
+5. The outbox closes the producer side: write the event with the data, publish it afterwards.
+
+## Check questions
+
+1. Which system redid the most work after the crash, which recovered fastest, and which kept its other work flowing? Use the measured numbers.
+2. Why can no broker setting give exactly-once side effects for an HTTP call?
+3. For each system, name the setting that turned at-least-once into losses in this session, or say why there was none.
+4. BullMQ's 5 s settings recovered 6× faster. Why are they not the default?
+5. An order service writes the order to PostgreSQL and then publishes `order.paid`. The process dies between the two. What happens, and how does the outbox fix it?
+6. Design the reservation consumer for 11.11 so that a crash costs neither stock accuracy nor more than a few seconds, on the system of your choice.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-2-delivery-under-consumer-crash/concept-4-comparison/answers">Worked answers to Q1–Q6</DeepDive>
