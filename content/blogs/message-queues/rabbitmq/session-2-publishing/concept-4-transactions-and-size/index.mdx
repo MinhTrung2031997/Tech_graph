@@ -1,0 +1,225 @@
+---
+title: "Concept 4: Transactions and message size"
+description: "AMQP transactions (tx.select, tx.commit, tx.rollback) make a channel's publishes visible only at commit: three messages published in a transaction left the queue empty until tx.commit, and tx.rollback discarded them. Committing after every message ran at 3,190 msg/s, committing every 100 at 65,235 msg/s, close to the confirm strategies. Message size shifts the limit from messages to bytes: 1 KB messages ran at 91,319 msg/s (89 MB/s), 1 MiB messages at 760 msg/s (760 MB/s); a 16 MiB body was accepted and one byte more closed the channel with 406."
+type: "concept"
+tags: ["rabbitmq", "transactions", "tx-select", "message-size", "max-message-size", "throughput"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/semantics#tx"
+  - "https://www.rabbitmq.com/docs/confirms#publisher-confirms"
+  - "https://www.rabbitmq.com/docs/configure#config-items"
+---
+
+<Tldr>
+**Transactions** are the AMQP 0-9-1 way to batch publishes: after `tx.select`, publishes on the channel are held until **`tx.commit`** and discarded by **`tx.rollback`**. Measured: 3 messages published inside a transaction, queue depth **0** before commit; after `tx.rollback` still **0**; after publishing 3 more and `tx.commit`, **3**. Throughput with persistent 1 KB messages: commit after **every** message **3,190 msg/s**, commit every **100** messages **65,235 msg/s**, in the same range as confirming one by one (2,499–3,493) and in batches of 100 (55,574–72,341). Confirms do the same job asynchronously and are the documented recommendation. **Size**: per-message cost dominates small messages, bytes dominate large ones: 1 KB **91,319 msg/s** (89 MB/s), 16 KB **34,580 msg/s** (540 MB/s), 256 KB **1,921 msg/s** (480 MB/s), 1 MiB **760 msg/s** (760 MB/s). The limit is `max_message_size` = 16,777,216 bytes: a body of exactly 16 MiB was acked; 16 MiB + 1 byte closed the channel with **406 PRECONDITION_FAILED - message size 16777217 is larger than configured max size 16777216**.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `tx.select` | Put a channel in transactional mode (amqplib has no helper; the lab sends the method with `channel.rpc`) |
+| `tx.commit` | Make every publish (and ack) since the last commit take effect; synchronous reply `commit-ok` |
+| `tx.rollback` | Discard every publish (and ack) since the last commit |
+| Transaction scope | One channel; not atomic across queues on failure, no isolation guarantees beyond "publishes appear at commit" (from the documentation) |
+| `max_message_size` | Largest accepted body: 16,777,216 bytes (16 MiB) in this broker's configuration |
+| `frame_max` | 131,072 bytes: bodies are split into body frames of at most 131,064 bytes of payload (frame_max minus 8 bytes of frame overhead) |
+| **✓ / ✗** | Visible in the queue, accepted / discarded, refused |
+
+## Transactions: publishes appear at commit
+
+<Flow
+  title="RabbitMQ transactions: held until tx.commit, discarded by tx.rollback"
+  height={320}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: 'tx channel', x: 10, y: 120, w: 140 },
+    { id: 'buf', label: 'Channel tx buffer', sub: 'uncommitted', x: 210, y: 120, w: 170 },
+    { id: 'q', label: 'm.shopee', sub: 'depth 0', x: 450, y: 30, w: 150 },
+    { id: 'gone', label: '✗ Discarded', sub: 'rollback', x: 450, y: 220, w: 150 },
+    { id: 'ok', label: '✓ commit-ok', sub: 'synchronous', x: 650, y: 30, w: 140 },
+  ]}
+  edges={[
+    { id: 'pub-buf', from: 'pub', to: 'buf', label: 'publish' },
+    { id: 'buf-q', from: 'buf', to: 'q', label: 'commit' },
+    { id: 'buf-gone', from: 'buf', to: 'gone', label: 'rollback' },
+    { id: 'q-ok', from: 'q', to: 'ok' },
+  ]}
+  cases={[
+    {
+      title: 'Publish three, roll back',
+      path: 'tx.select ✓ → 3 publishes held ✓ → queue depth 0 → tx.rollback → discarded ✗ → depth 0',
+      summary: 'Nothing published in a transaction is visible before the commit.',
+      steps: [
+        {
+          title: 'Three publishes inside a transaction',
+          note: 'The channel is transactional. Three persistent messages are published; 200 ms later checkQueue on another channel reports messageCount = 0: the broker holds them for the channel.',
+          code: "await tx.rpc(defs.TxSelect, {}, defs.TxSelectOk);\nfor (let i = 0; i < 3; i++) tx.publish('m.direct', 'shopee', Buffer.from('r' + i), { persistent: true });",
+          active: ['pub', 'buf', 'q'],
+          edges: ['pub-buf'],
+          subs: { buf: '3 held', q: 'depth 0' },
+        },
+        {
+          title: 'tx.rollback',
+          note: 'Rollback discards the three. Depth stays 0. The channel stays in transactional mode for the next transaction.',
+          code: 'await tx.rpc(defs.TxRollback, {}, defs.TxRollbackOk);',
+          active: ['buf', 'gone', 'q'],
+          edges: ['buf-gone'],
+          subs: { buf: '0 held', gone: '✗ 3 discarded', q: 'depth 0' },
+        },
+      ],
+    },
+    {
+      title: 'Publish three, commit',
+      path: '3 publishes held ✓ → tx.commit → enqueued ✓ → commit-ok ✓ → depth 3',
+      summary: 'The commit is synchronous: when it returns, the messages are in the queue.',
+      steps: [
+        {
+          title: 'Publish and commit',
+          note: 'Three more publishes, then tx.commit. The commit returns commit-ok after the messages are enqueued (and written, since they are persistent and the queue durable). checkQueue: messageCount = 3.',
+          code: "for (let i = 0; i < 3; i++) tx.publish('m.direct', 'shopee', Buffer.from('c' + i), { persistent: true });\nawait tx.rpc(defs.TxCommit, {}, defs.TxCommitOk);",
+          active: ['pub', 'buf', 'q', 'ok'],
+          edges: ['pub-buf', 'buf-q', 'q-ok'],
+          subs: { buf: '0 held', q: '✓ depth 3', ok: '✓ commit-ok' },
+        },
+      ],
+    },
+    {
+      title: 'Commit after every message',
+      path: 'publish ✓ → tx.commit → wait for commit-ok → next publish: 3,190 msg/s',
+      summary: 'One synchronous round trip per message, like confirming one by one.',
+      steps: [
+        {
+          title: '2,000 messages, one commit each',
+          note: 'Median of 3: 627 ms for 2,000 messages, 3,190 msg/s. Committing every 100 messages: 307 ms for 20,000, 65,235 msg/s. Confirms measured in the same session: one by one 2,499–3,493 msg/s, batches of 100 55,574–72,341 msg/s. On classic queues here, transactions cost about the same as the equivalent confirm strategy; confirms also allow the fully asynchronous mode (about 91,500 msg/s), which transactions cannot.',
+          code: "for (let i = 0; i < n; i++) { tx.publish('', Q, body, { persistent: true }); await tx.rpc(defs.TxCommit, {}, defs.TxCommitOk); }",
+          active: ['pub', 'buf', 'q', 'ok'],
+          edges: ['pub-buf', 'buf-q', 'q-ok'],
+          subs: { pub: '3,190 msg/s', ok: '✓ 1 commit per msg' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Message size
+
+100 MB of persistent messages per run, asynchronous confirms, median of 3:
+
+| Body size | Messages per run | Median | Throughput | Bandwidth |
+|---|---|---|---|---|
+| 1 KB | 102,400 | 1,121 ms | 91,319 msg/s | 89 MB/s |
+| 16 KB | 6,400 | 185 ms | 34,580 msg/s | 540 MB/s |
+| 256 KB | 400 | 208 ms | 1,921 msg/s | 480 MB/s |
+| 1 MiB | 100 | 132 ms | 760 msg/s | 760 MB/s |
+
+<Flow
+  title="RabbitMQ message size: frames on the wire and the 16 MiB limit"
+  height={320}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: 'body size', x: 10, y: 120, w: 130 },
+    { id: 'frames', label: 'Frames', sub: 'method + header + body', x: 200, y: 120, w: 180 },
+    { id: 'check', label: 'Size check', sub: 'max 16,777,216 B', x: 440, y: 120, w: 160 },
+    { id: 'q', label: 'Queue', sub: 'accepted', x: 660, y: 30, w: 130 },
+    { id: 'err', label: '✗ 406', sub: 'channel closed', x: 660, y: 220, w: 130 },
+  ]}
+  edges={[
+    { id: 'pub-frames', from: 'pub', to: 'frames', label: 'publish' },
+    { id: 'frames-check', from: 'frames', to: 'check' },
+    { id: 'check-q', from: 'check', to: 'q' },
+    { id: 'check-err', from: 'check', to: 'err' },
+  ]}
+  cases={[
+    {
+      title: '1 KB body',
+      path: '3 frames (method, header, 1 body) ✓ → size ✓ → queue ✓',
+      summary: 'Small messages: per-message work dominates.',
+      steps: [
+        {
+          title: 'One body frame',
+          note: 'basic.publish, a content header with the properties, and one body frame of 1,024 bytes. 91,319 msg/s but only 89 MB/s: the broker spends its time per message (routing, enqueue, index entry, confirm), not per byte.',
+          code: "cc.publish('', 'sz.orders', Buffer.alloc(1024, 'x'), { persistent: true }, cb);",
+          active: ['pub', 'frames', 'check', 'q'],
+          edges: ['pub-frames', 'frames-check', 'check-q'],
+          subs: { frames: '1 body frame', check: '✓ 1,024 B', q: '✓ 91,319 msg/s' },
+        },
+      ],
+    },
+    {
+      title: '1 MiB body',
+      path: '9 body frames ✓ → size ✓ → shared message store ✓ → 760 msg/s, 760 MB/s',
+      summary: 'Large messages: bytes dominate.',
+      steps: [
+        {
+          title: 'Split into body frames',
+          note: 'With frame_max = 131,072 a body frame carries at most 131,064 bytes, so 1,048,576 bytes need 9 body frames (8 full + 1 small). The body is above 4,096 bytes, so it goes to the shared message store (Concept 1). Measured 760 msg/s, 760 MB/s; 256 KB bodies ran at 480 MB/s and 16 KB at 540 MB/s, all limited by bytes rather than messages.',
+          code: "cc.publish('', 'sz.orders', Buffer.alloc(1048576, 'x'), { persistent: true }, cb);",
+          active: ['pub', 'frames', 'check', 'q'],
+          edges: ['pub-frames', 'frames-check', 'check-q'],
+          subs: { frames: '9 body frames', check: '✓ 1,048,576 B', q: '✓ 760 MB/s' },
+        },
+      ],
+    },
+    {
+      title: 'Exactly 16 MiB, then one byte more',
+      path: '16,777,216 B ✓ acked · 16,777,217 B ✗ 406 PRECONDITION_FAILED → channel closed',
+      summary: 'The limit is inclusive, and exceeding it closes the channel.',
+      steps: [
+        {
+          title: '16 MiB: accepted',
+          note: 'A body of exactly 16,777,216 bytes was acked.',
+          code: "big.publish('', 'sz.big', Buffer.alloc(16 * 1024 * 1024), { persistent: true }, cb);   // ack",
+          active: ['pub', 'frames', 'check', 'q'],
+          edges: ['pub-frames', 'frames-check', 'check-q'],
+          subs: { check: '✓ 16,777,216 B', q: '✓ acked' },
+        },
+        {
+          title: 'One byte more: channel closed',
+          note: 'The broker closes the channel: 406 PRECONDITION_FAILED - message size 16777217 is larger than configured max size 16777216. The publish callback received "channel closed", and every other unconfirmed message on that channel failed with it.',
+          code: "big.publish('', 'sz.big', Buffer.alloc(16 * 1024 * 1024 + 1), { persistent: true }, cb);   // 406",
+          active: ['pub', 'frames', 'check', 'err'],
+          edges: ['pub-frames', 'frames-check', 'check-err'],
+          subs: { check: '✗ 16,777,217 B', err: '✗ channel closed' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What to send through the broker
+
+| Payload | Recommendation |
+|---|---|
+| Order events, commands (under a few KB) | Send as messages; per-message cost dominates, so batch confirms |
+| Documents over about 100 KB (invoices as PDF, label images) | Store the file in object storage, send its key in the message ("claim check"); the broker is not a file store |
+| Anything near 16 MiB | Never: one oversized message closes the channel and fails every unconfirmed publish on it |
+
+## Real-world scenario: shipping labels as message bodies
+
+A fulfilment service generated shipping-label PDFs (300–800 KB) and published them to RabbitMQ for a printing service. At 11.11 volume, the broker's throughput in messages dropped to the hundreds per second while bandwidth hit its ceiling, queues of large messages filled the disk quickly, and one 17 MB multi-label PDF closed the publishing channel, failing dozens of unconfirmed label messages with it. The redesign stores each PDF in object storage and publishes a 300-byte message with the object key and order id: messages per second rise to tens of thousands and the 16 MiB limit is irrelevant.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | Confirms: the asynchronous alternative to transactions |
+| Concept 1 | Large bodies go to the shared message store |
+| [Kafka Session 6](/blogs/message-queues/kafka/session-6-exactly-once/lab) | Kafka transactions are a different feature: atomic writes across partitions plus consumer offsets |
+
+## Key takeaways
+
+1. In a transaction, publishes appear at `tx.commit` and are discarded by `tx.rollback`: depth 0 before commit, 3 after.
+2. Commit per message ran at 3,190 msg/s, per 100 messages at 65,235 msg/s, close to the equivalent confirm strategies; only confirms offer a fully asynchronous mode.
+3. Small messages are limited by per-message work (1 KB: 91,319 msg/s, 89 MB/s), large ones by bytes (1 MiB: 760 MB/s).
+4. `max_message_size` is 16 MiB inclusive; one byte more closes the channel with 406.
+5. Send large files by reference, not as message bodies.
+
+## Check questions
+
+1. Three messages were published in a transaction and the queue showed depth 0. Why, and what makes them visible?
+2. Committing after every message ran at 3,190 msg/s. Why is it in the same range as confirming one by one?
+3. What can confirms do that transactions cannot?
+4. Why did 1 KB messages reach 91,319 msg/s but only 89 MB/s, while 1 MiB messages reached 760 MB/s?
+5. How many body frames does a 1 MiB message need with `frame_max` = 131,072?
+6. What happens to the other unconfirmed messages on a channel when one publish exceeds `max_message_size`?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-2-publishing/concept-4-transactions-and-size/answers">Worked answers to Q1–Q6</DeepDive>

@@ -1,0 +1,197 @@
+---
+title: "Lab and session quiz: Publishing"
+description: "Restart RabbitMQ with persistent and transient messages in a durable queue, inspect the queue segment files and the shared message store by message size, compare publisher confirm strategies, trigger nacks with a length-limited queue, catch returns with mandatory, use AMQP transactions, and hit the 16 MiB message size limit."
+type: "how-to"
+tags: ["rabbitmq", "publishing", "publisher-confirms", "persistence", "transactions", "lab"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/confirms#publisher-confirms"
+  - "https://www.rabbitmq.com/docs/persistence-conf"
+  - "https://amqp-node.github.io/amqplib/channel_api.html#confirmchannel"
+---
+
+<Tldr>
+This lab uses the broker `mq-rabbit` and the Node.js project `mq-lab` with its `lib.mjs` from the [Session 1 lab](/blogs/message-queues/rabbitmq/session-1-exchanges-and-queues/lab). Start from a fresh broker (`docker rm -f mq-rabbit && bash mq-rabbit.sh`) so the file sizes are not mixed with older data. Exercise 1 restarts the container; everything else runs against a live broker. Timings in the lab were medians of 3 on a laptop shared with other containers; counts, frame orders and byte sizes should match yours.
+</Tldr>
+
+## Exercise 1: what survives a restart, and where it lives (Concept 1)
+
+**Predict:** 10,000 persistent and 10,000 transient messages in one durable queue. How many are there after `docker restart mq-rabbit`?
+
+```js
+// ex1-persist.mjs: node ex1-persist.mjs load, restart the broker, then node ex1-persist.mjs count
+import { connect } from './lib.mjs';
+const conn = await connect();
+if (process.argv[2] === 'load') {
+  const ch = await conn.createConfirmChannel();
+  await ch.assertQueue('p.orders', { durable: true });
+  for (let i = 0; i < 10000; i++) ch.publish('', 'p.orders', Buffer.alloc(1024, 'p'), { persistent: true, messageId: 'p' + i });
+  for (let i = 0; i < 10000; i++) ch.publish('', 'p.orders', Buffer.alloc(1024, 't'), { persistent: false, messageId: 't' + i });
+  await ch.waitForConfirms();
+  console.log('before restart', (await ch.checkQueue('p.orders')).messageCount);
+} else {
+  const ch = await conn.createChannel(); let p = 0, t = 0;
+  for (;;) { const m = await ch.get('p.orders', { noAck: true }); if (!m) break; m.properties.messageId.startsWith('p') ? p++ : t++; }
+  console.log('after restart: persistent', p, 'transient', t);
+}
+await conn.close();
+```
+
+```bash
+node ex1-persist.mjs load
+docker restart mq-rabbit
+until docker exec mq-rabbit rabbitmq-diagnostics -q check_port_connectivity >/dev/null 2>&1; do sleep 1; done
+node ex1-persist.mjs count
+```
+
+**Compare:** lab `before restart 20000`, restart in 4 s, `after restart: persistent 10000 transient 0`.
+
+Now the files. This script publishes 10,000 persistent messages of a given size through a fanout exchange bound to N queues and prints the store sizes:
+
+```js
+// ex1-disk.mjs: node ex1-disk.mjs <bytes> <queues>   e.g. node ex1-disk.mjs 1024 1, then 8192 1, 8192 3, 1024 3
+import { connect, sleep } from './lib.mjs';
+import { execSync } from 'node:child_process';
+const [size, nq] = process.argv.slice(2).map(Number);
+const du = () => execSync(`docker exec mq-rabbit sh -c 'cd /var/lib/rabbitmq/mnesia/rabbit@*/msg_stores/vhosts/*/ && du -sb msg_store_persistent queues'`).toString().replace(/\s+/g, ' ');
+const conn = await connect(); const ch = await conn.createConfirmChannel();
+const qs = Array.from({ length: nq }, (_, i) => `dk.${size}.${nq}.${i}`);
+await ch.assertExchange('d.fan.' + nq, 'fanout', { durable: true });
+for (const q of qs) { await ch.assertQueue(q, { durable: true }); await ch.bindQueue(q, 'd.fan.' + nq, ''); }
+await sleep(1000); console.log('before', du());
+for (let i = 0; i < 10000; i++) ch.publish('d.fan.' + nq, '', Buffer.alloc(size, 'x'), { persistent: true });
+await ch.waitForConfirms(); await sleep(3000); console.log('after ', du());
+for (const q of qs) await ch.deleteQueue(q);
+await conn.close();
+```
+
+List one queue's segment files while it still holds its messages (comment out the `deleteQueue` line first):
+
+```bash
+docker exec mq-rabbit sh -c 'cd /var/lib/rabbitmq/mnesia/rabbit@*/msg_stores/vhosts/*/ && find . -type f -size +0 | xargs ls -l'
+```
+
+**Compare** (byte counts may differ from yours by a few KB): 1,024 B × 1 queue: `queues` grew about 12.2 MB, `msg_store_persistent` 0, files `0.qi` 131,136 / `0.qs` 4,874,304 bytes. 8,192 B × 1: `msg_store_persistent` +83,750,000 bytes in `0.rdq`…`4.rdq`. 8,192 B × 3: the store grew by the same 83,750,000 bytes. 1,024 B × 3: `queues` +36.66 MB.
+
+## Exercise 2: confirm strategies and nacks (Concept 2)
+
+**Predict:** rank the four strategies by throughput, and guess how many ack frames 20,000 async publishes produce.
+
+```js
+// ex2-confirms.mjs: 20,000 persistent 1 KB messages per strategy.
+import { connect, now, ms } from './lib.mjs';
+const conn = await connect(); const admin = await conn.createChannel();
+const Q = 'c.orders', N = 20000, body = Buffer.alloc(1024, 'x'), opts = { persistent: true };
+await admin.assertQueue(Q, { durable: true });
+const run = async (label, n, fn) => { await admin.purgeQueue(Q); const t = now(); await fn(n); const d = ms(t);
+  console.log(label.padEnd(32), (n / d * 1000).toFixed(0), 'msg/s, queued', (await admin.checkQueue(Q)).messageCount); };
+const plain = await conn.createChannel();
+await run('no confirms (loop returns)', N, async n => { for (let i = 0; i < n; i++) if (!plain.publish('', Q, body, opts)) await new Promise(r => plain.once('drain', r)); });
+const cc = await conn.createConfirmChannel(); let frames = 0, multi = 0;
+cc.on('ack', f => { frames++; if (f.multiple) multi++; });
+await run('confirm one by one', 2000, async n => { for (let i = 0; i < n; i++) { cc.publish('', Q, body, opts); await cc.waitForConfirms(); } });
+frames = multi = 0;
+await run('confirm in batches of 100', N, async n => { for (let i = 0; i < n; i++) { cc.publish('', Q, body, opts); if (i % 100 === 99) await cc.waitForConfirms(); } await cc.waitForConfirms(); });
+console.log('  ack frames', frames, 'with multiple', multi); frames = multi = 0;
+await run('async, all in flight', N, async n => { await Promise.all(Array.from({ length: n }, () =>
+  new Promise((res, rej) => cc.publish('', Q, body, opts, e => e ? rej(e) : res())))); });
+console.log('  ack frames', frames, 'with multiple', multi);
+await admin.deleteQueue(Q); await conn.close();
+```
+
+**Compare:** lab (one run of three): no confirms 199,178–240,917 msg/s with 19,052–19,918 queued when the loop returned; one by one 2,499–3,493; batches 55,574–72,341 with about 430 ack frames per 20,000 messages; async about 91,500 with 16–21 frames, all `multiple`.
+
+Nacks from a full queue:
+
+```js
+// ex2-nack.mjs: a queue limited to 3 messages, reject-publish vs drop-head.
+import { connect } from './lib.mjs';
+const conn = await connect(); const admin = await conn.createChannel(); const cc = await conn.createConfirmChannel();
+cc.on('nack', f => console.log('basic.nack tag', f.deliveryTag)); cc.on('ack', f => console.log('basic.ack tag', f.deliveryTag, 'multiple', f.multiple));
+for (const [q, args] of [['n.limited', { 'x-max-length': 3, 'x-overflow': 'reject-publish' }], ['n.drophead', { 'x-max-length': 3 }]]) {
+  await admin.assertQueue(q, { durable: true, arguments: args });
+  const r = await Promise.all([1, 2, 3, 4, 5].map(i => new Promise(res => cc.publish('', q, Buffer.from('m' + i), { persistent: true }, e => res(e ? 'nack' : 'ack')))));
+  const depth = (await admin.checkQueue(q)).messageCount; const first = await admin.get(q, { noAck: true });
+  console.log(q, r.join(' '), 'depth', depth, 'oldest', first.content.toString());
+  await admin.deleteQueue(q);
+}
+await conn.close();
+```
+
+**Compare:** `n.limited ack ack ack nack nack depth 3 oldest m1` (the two nacks arrived before the multiple ack for tag 3); `n.drophead ack ack ack ack ack depth 3 oldest m3`.
+
+## Exercise 3: mandatory and returns (Concept 3)
+
+```js
+// ex3-mandatory.mjs: frame order, mandatory with an alternate exchange, and the cost of returns.
+import { connect, sleep, now, ms } from './lib.mjs';
+const conn = await connect(); const admin = await conn.createChannel(); const cc = await conn.createConfirmChannel();
+let returns = 0; const log = [];
+cc.on('return', m => { returns++; if (returns <= 1) log.push(`return ${m.fields.replyCode} ${m.fields.replyText} ${m.fields.routingKey}`); });
+cc.on('ack', f => { if (log.length < 4) log.push(`ack ${f.deliveryTag}`); });
+await admin.assertExchange('m.direct', 'direct', { durable: true });
+await admin.assertQueue('m.shopee', { durable: true }); await admin.bindQueue('m.shopee', 'm.direct', 'shopee');
+cc.publish('m.direct', 'lazada', Buffer.from('a'), { mandatory: true }); await cc.waitForConfirms();
+console.log(log.join(' | '));
+await admin.assertExchange('m.ae', 'fanout', { durable: true });
+await admin.assertQueue('m.unrouted', { durable: true }); await admin.bindQueue('m.unrouted', 'm.ae', '');
+await admin.assertExchange('m.main', 'direct', { durable: true, alternateExchange: 'm.ae' });
+returns = 0; cc.publish('m.main', 'lazada', Buffer.from('x'), { mandatory: true }); await cc.waitForConfirms(); await sleep(200);
+console.log('with AE: returns', returns, 'm.unrouted', (await admin.checkQueue('m.unrouted')).messageCount);
+for (const key of ['shopee', 'lazada']) {
+  await admin.purgeQueue('m.shopee'); returns = 0; const t = now();
+  for (let i = 0; i < 10000; i++) cc.publish('m.direct', key, Buffer.alloc(1024), { mandatory: true });
+  await cc.waitForConfirms(); console.log(key, ms(t).toFixed(0), 'ms, returns', returns);
+}
+await conn.close();
+```
+
+**Compare:** `return 312 NO_ROUTE lazada | ack 1`; `with AE: returns 0 m.unrouted 1`; 10,000 routed with 0 returns and 10,000 unroutable with 10,000 returns, both in a few hundred milliseconds (concept measurement, median of 3: 241 and 223 ms; a single run of this script: 152 and 97 ms). Returning is not slower than enqueuing.
+
+## Exercise 4: transactions and the size limit (Concept 4)
+
+amqplib has no transaction helpers; send the AMQP methods directly. The method definitions live in amqplib's `lib/defs.js`, which its `package.json` does not export, so load them with `createRequire`:
+
+```js
+// ex4-tx-size.mjs
+import { connect, sleep, now, ms } from './lib.mjs';
+import { createRequire } from 'node:module';
+const defs = createRequire(import.meta.url)('./node_modules/amqplib/lib/defs.js');
+const conn = await connect(); const admin = await conn.createChannel();
+await admin.assertQueue('t.orders', { durable: true });
+const tx = await conn.createChannel(); await tx.rpc(defs.TxSelect, {}, defs.TxSelectOk);
+for (let i = 0; i < 3; i++) tx.publish('', 't.orders', Buffer.from('r' + i), { persistent: true });
+await sleep(200); console.log('inside tx', (await admin.checkQueue('t.orders')).messageCount);
+await tx.rpc(defs.TxRollback, {}, defs.TxRollbackOk); console.log('after rollback', (await admin.checkQueue('t.orders')).messageCount);
+for (let i = 0; i < 3; i++) tx.publish('', 't.orders', Buffer.from('c' + i), { persistent: true });
+await tx.rpc(defs.TxCommit, {}, defs.TxCommitOk); console.log('after commit', (await admin.checkQueue('t.orders')).messageCount);
+let t = now(); for (let i = 0; i < 2000; i++) { tx.publish('', 't.orders', Buffer.alloc(1024), { persistent: true }); await tx.rpc(defs.TxCommit, {}, defs.TxCommitOk); }
+console.log('commit per message', (2000 / ms(t) * 1000).toFixed(0), 'msg/s');
+const big = await conn.createConfirmChannel(); big.on('error', e => console.log('channel error:', e.message));
+await new Promise(r => big.publish('', 't.orders', Buffer.alloc(16 * 1024 * 1024), {}, e => { console.log('16 MiB:', e ? 'nack' : 'ack'); r(); }));
+big.publish('', 't.orders', Buffer.alloc(16 * 1024 * 1024 + 1), {}, e => console.log('16 MiB + 1:', e ? e.message : 'ack'));
+await sleep(2000); await admin.deleteQueue('t.orders'); await conn.close();
+```
+
+**Compare:** `inside tx 0`, `after rollback 0`, `after commit 3`; commit per message about 3,190 msg/s; `16 MiB: ack`, then `channel error: … 406 (PRECONDITION-FAILED) … message size 16777217 is larger than configured max size 16777216`.
+
+Throughput by size: change `body` in Exercise 2's async strategy to `Buffer.alloc(16384)`, `262144` and `1048576` and adjust `N` to keep about 100 MB per run (6,400, 400, 100). Lab: 34,580, 1,921 and 760 msg/s.
+
+## Reset
+
+```bash
+docker rm -f mq-rabbit && bash mq-rabbit.sh
+```
+
+## Session quiz
+
+1. Which two settings must both be true for a message to survive a broker restart? What did the lab show when one was missing?
+2. Where does a classic queue store a 1 KB persistent message, and where an 8 KB one? What does each cost on disk?
+3. Why does fanning out 8 KB messages to three queues not triple disk usage, while 1 KB messages do?
+4. Explain the throughput difference between confirming one by one and keeping all messages in flight.
+5. 60,000 async publishes, 47–64 ack frames. How does the client map them to messages?
+6. What does a publisher learn when a queue with `x-max-length` is full, with `reject-publish` and with `drop-head`?
+7. For a mandatory unroutable message, which frames arrive and in which order? What changes if the exchange has an alternate exchange?
+8. When would you still use AMQP transactions, and what happens when a message exceeds 16 MiB?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-2-publishing/lab/answers">Answers to the session quiz</DeepDive>
