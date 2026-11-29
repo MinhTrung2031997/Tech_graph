@@ -1,0 +1,212 @@
+---
+title: "Concept 1: A worker sleeps on the marker and fetches with a script"
+description: "A BullMQ worker holds two Redis connections whatever its concurrency: one blocked in BZPOPMIN on the queue's marker key, one for scripts. An idle worker started a new job a median of 1 ms after add() (max 4 ms, 30 jobs). Under load it needs no extra round trip, because moveToFinished hands back the next job; on an empty queue it sleeps up to drainDelay (5 s) per BZPOPMIN."
+type: "concept"
+tags: ["bullmq", "redis", "worker", "bzpopmin", "polling"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/workers"
+  - "https://docs.bullmq.io/guide/architecture"
+  - "https://redis.io/docs/latest/commands/bzpopmin/"
+---
+
+<Tldr>
+A BullMQ worker does not poll. It opens **two Redis connections** (measured: 2 for `concurrency: 1` and 2 for `concurrency: 50`): a **blocking connection** that sits in `BZPOPMIN bull:orders:marker 5`, and a **main connection** that runs the scripts. When `add()` puts a member in the marker sorted set, the blocked call returns and the worker runs `moveToActive`, which pops a job and locks it. Measured with an idle worker: a new job reached the processor a **median 1 ms** after `add()` (max 4 ms, 30 jobs). Under load the worker skips the marker entirely: `moveToFinished` takes the **next job in the same script**. On an empty queue each `BZPOPMIN` waits up to **5 s** (`drainDelay`) before the loop goes round again; a delayed job's marker carries its due time, so the worker sleeps until then.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Blocking connection | A Redis connection reserved for `BZPOPMIN`; while blocked it cannot send anything else |
+| Main connection | Runs `moveToActive`, `moveToFinished`, lock renewal and the stalled check |
+| Marker | `bull:orders:marker`, a sorted set. Member `"0"` score 0 = a job is ready; member `"1"` score = due time of the next delayed job |
+| `BZPOPMIN key timeout` | Waits until the sorted set has a member or `timeout` seconds pass, then pops the lowest score |
+| `drainDelay` | Worker option, default 5 (seconds): the `BZPOPMIN` timeout when there is nothing to do |
+| `fetchNext` | `moveToFinished` argument: after finishing, try to take the next job in the same script |
+| `drained` | Event written when wait, active and prioritized are all empty |
+| **✓ / ✗** | The call returns a job or a member / returns nothing or times out |
+
+```text
+concurrency 1:  2 connections; last command of each: eval, bzpopmin
+concurrency 50: 2 connections; last command of each: eval, bzpopmin
+```
+
+Concurrency does not add connections: all 50 slots share the same main connection, and only one connection ever blocks.
+
+## The fetch loop
+
+<Flow
+  title="BullMQ worker: how it gets its next job"
+  height={360}
+  nodes={[
+    { id: "producer", label: "Queue.add()", sub: "producer", x: 20, y: 20, w: 170 },
+    { id: "marker", label: "marker zset", sub: "bull:orders:marker", x: 315, y: 20, w: 170 },
+    { id: "block", label: "blocking conn", sub: "BZPOPMIN marker 5", x: 610, y: 20, w: 170 },
+    { id: "wait", label: "wait list", sub: "bull:orders:wait", x: 20, y: 160, w: 170 },
+    { id: "main", label: "main conn", sub: "runs the scripts", x: 315, y: 160, w: 170 },
+    { id: "timeout", label: "timeout", sub: "after drainDelay 5 s", x: 610, y: 160, w: 170 },
+    { id: "gotjob", label: "job returned", sub: "data + lock", x: 20, y: 300, w: 170 },
+    { id: "nojob", label: "nothing to do", sub: "drained", x: 315, y: 300, w: 170 },
+    { id: "proc", label: "processor", sub: "your function", x: 610, y: 300, w: 170 },
+  ]}
+  edges={[
+    { id: "p-m", from: "producer", to: "marker", label: "ZADD" },
+    { id: "m-b", from: "marker", to: "block", label: "pop" },
+    { id: "b-main", from: "block", to: "main", quiet: true },
+    { id: "main-w", from: "main", to: "wait", label: "RPOPLPUSH" },
+    { id: "main-p", from: "main", to: "proc", label: "job" },
+    { id: "w-got", from: "wait", to: "gotjob", quiet: true },
+    { id: "main-no", from: "main", to: "nojob", quiet: true },
+    { id: "b-to", from: "block", to: "timeout", quiet: true },
+  ]}
+  cases={[
+    {
+      title: "Idle worker, a job arrives",
+      path: "BZPOPMIN ✓ marker popped → moveToActive ✓ RPOPLPUSH + lock → processor ✓ median 1 ms after add",
+      summary: "The marker turns a blocked worker into a running one within milliseconds.",
+      subs: { marker: "(empty)", wait: "[ ]", block: "blocked" },
+      steps: [
+        {
+          title: "Blocked, not polling",
+          note: "With nothing to do, the blocking connection sits in BZPOPMIN bull:orders:marker 5. Redis holds the call; no traffic flows until a member appears or 5 s pass.",
+          active: ["block", "marker"],
+        },
+        {
+          title: "add() adds a marker",
+          note: "The add script LPUSHes the id and runs ZADD bull:orders:marker 0 \"0\". Redis immediately answers the blocked BZPOPMIN with that member.",
+          active: ["producer", "marker", "block", "wait"],
+          edges: ["p-m", "m-b"],
+          subs: { wait: "[\"17\"]", marker: "\"0\" popped", block: "✓ woke up" },
+        },
+        {
+          title: "moveToActive on the main connection",
+          note: "The worker sends EVALSHA moveToActive on its main connection: RPOPLPUSH wait active, SET lock PX 30000, HGETALL. The reply carries the job data.",
+          active: ["block", "main", "wait", "gotjob"],
+          edges: ["b-main", "main-w", "w-got"],
+          subs: { wait: "[ ]", gotjob: "job 17, locked" },
+        },
+        {
+          title: "Processor starts",
+          note: "The processor is called with the job. Measured over 30 jobs added 100 ms apart to an idle worker: job.timestamp to processor call, median 1 ms, max 4 ms.",
+          active: ["main", "proc"],
+          edges: ["main-p"],
+          subs: { proc: "running job 17" },
+        },
+      ],
+    },
+    {
+      title: "Busy worker",
+      path: "processor ✓ returns → moveToFinished ✓ completes N → same script RPOPLPUSH ✓ job N+1 → processor ✓ · marker ✗ not used",
+      summary: "Under load, finishing one job fetches the next one: one round trip per job.",
+      subs: { wait: "[…, 19, 18]", marker: "\"0\" (ignored)" },
+      steps: [
+        {
+          title: "Finish with fetchNext",
+          note: "The processor returns for job 17. The worker sends moveToFinished with fetchNext = 1: complete 17 (lock check, LREM active, ZADD completed), then in the same script RPOPLPUSH wait active → 18, SET lock, HGETALL.",
+          active: ["proc", "main", "wait", "gotjob"],
+          edges: ["main-w", "w-got"],
+          subs: { wait: "[…, 19]", gotjob: "job 18, locked" },
+        },
+        {
+          title: "Straight to the next job",
+          note: "Job 18's data comes back in the reply to the finish of job 17. The blocking connection and the marker are not involved while there is work: this is how 4 workers processed 20,000 jobs in about 1 s in Session 1.",
+          active: ["main", "proc", "block"],
+          edges: ["main-p"],
+          subs: { proc: "running job 18", block: "not used" },
+        },
+      ],
+    },
+    {
+      title: "Queue runs dry",
+      path: "moveToFinished ✓ completes → next job? ✗ wait empty, prioritized empty → drained → BZPOPMIN ✗ times out after 5 s → again",
+      summary: "With no work, the worker alternates between a cheap script and a 5 s block.",
+      subs: { wait: "[\"20\"]" },
+      steps: [
+        {
+          title: "Last job",
+          note: "moveToFinished completes job 20 and tries the next one: RPOPLPUSH ✗ nil, ZPOPMIN prioritized ✗, no delayed job. It writes the 'drained' event and returns nothing.",
+          active: ["main", "wait", "nojob"],
+          edges: ["main-w", "main-no"],
+          subs: { wait: "[ ]", nojob: "✓ drained event" },
+        },
+        {
+          title: "Block for drainDelay",
+          note: "The blocking connection sends BZPOPMIN bull:orders:marker 5 (seen in MONITOR). If no job arrives, it returns nil after 5 s and the loop sends it again: about one command every 5 s per idle worker.",
+          active: ["block", "marker", "timeout"],
+          edges: ["b-to"],
+          subs: { block: "BZPOPMIN … 5", timeout: "✗ nil after 5 s" },
+        },
+      ],
+    },
+    {
+      title: "Only a delayed job left",
+      path: "moveToActive ✗ nothing ready → returns next due time → marker ✓ member \"1\" score = due time → worker sleeps until then → promoted ✓",
+      summary: "The worker does not spin on a delayed job; it waits for its due time.",
+      subs: { marker: "\"1\" score = due ms", wait: "[ ]" },
+      steps: [
+        {
+          title: "Nothing ready",
+          note: "moveToActive finds wait and prioritized empty; getNextDelayedTimestamp reads the first member of bull:orders:delayed and returns its due time instead of a job.",
+          active: ["main", "wait", "nojob"],
+          edges: ["main-w", "main-no"],
+          subs: { nojob: "next due time" },
+        },
+        {
+          title: "Sleep until it is due",
+          note: "The add of a delayed job had put member \"1\" with score = due time into the marker. The worker blocks until that time, in BZPOPMIN calls of at most 10 s each, then moveToActive's promoteDelayedJobs moves the job to wait and takes it. In Session 1 a 2,000 ms delay started at 2,088 ms.",
+          active: ["block", "marker", "main", "gotjob"],
+          edges: ["m-b", "b-main", "w-got"],
+          subs: { block: "✓ due time reached", gotjob: "delayed job, locked" },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Pitfall>
+Every `Worker` holds a blocking connection for its whole life. Ten worker processes × three queues each is 30 blocked connections plus 30 main ones, and managed Redis plans have connection limits (and some proxies do not support blocking commands at all). Count connections when you size Redis, and do not create a `Worker` per request.
+</Pitfall>
+
+## What this means for you
+
+| Setting | Default | Effect |
+|---|---|---|
+| `drainDelay` | 5 s | How long an idle worker blocks per `BZPOPMIN`. Lower = more idle traffic, no faster pick-up (the marker wakes it anyway) |
+| `concurrency` | 1 | Jobs in flight per worker; no extra connections (Concept 2) |
+| `autorun` | true | Start fetching in the constructor; set `false` and call `run()` to start later |
+| `connection` | | Share a connection object, not an `ioredis` instance used elsewhere: the blocking connection must be dedicated |
+
+Pick-up latency is not a reason to tune anything here: 1 ms median from `add()` to the processor is already below the network latency to most Redis servers outside the laptop.
+
+## Real-world scenario: the "slow queue" that was a slow Redis proxy
+
+A brand's stock-sync service moved Redis to a managed plan behind a proxy. Jobs that used to start within milliseconds now started up to 5 s after `add()`. The workers were fine; the proxy did not pass blocking commands through promptly, so `BZPOPMIN` only returned at its timeout, and jobs were picked up when the worker looped, every `drainDelay` seconds. Under load nobody noticed, because busy workers fetch through `moveToFinished` and never block. The fix was a Redis endpoint without the proxy for the workers. The symptom pattern, "fast when busy, up to `drainDelay` late when quiet", points straight at the blocking connection.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | What `concurrency` does with the jobs this loop fetches |
+| [Session 1, Concept 3](/blogs/message-queues/bullmq/session-1-jobs-in-redis/concept-3-atomic-lua-scripts) | The scripts called by this loop, traced with MONITOR |
+| Concept 3 | The main connection also renews locks; a blocked event loop stops that |
+
+## Key takeaways
+
+1. A worker uses 2 Redis connections whatever its concurrency: one blocking, one for scripts.
+2. Idle workers block in `BZPOPMIN` on the marker; `add()` wakes them: median 1 ms from add to processor.
+3. Busy workers get the next job from `moveToFinished`, one round trip per job.
+4. An empty queue costs one `BZPOPMIN` per `drainDelay` (5 s) per worker.
+5. Delayed jobs put their due time in the marker, so workers sleep until then instead of polling.
+6. Connection limits and proxies that mishandle blocking commands are the real fetch-time risks.
+
+## Check questions
+
+1. Why does a worker need a second connection just for `BZPOPMIN`?
+2. A worker with `concurrency: 50` uses how many Redis connections, and why?
+3. Under load, the `BZPOPMIN` count in `MONITOR` drops to almost zero. Why?
+4. Would lowering `drainDelay` from 5 to 1 make jobs start faster on an idle queue? Explain.
+5. How does a worker avoid waking up every few milliseconds when the only job left is due in 10 minutes?
+6. Jobs start instantly at peak and up to 5 s late at night. What do you suspect?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-2-workers/concept-1-how-a-worker-fetches/answers">Worked answers to Q1–Q6</DeepDive>

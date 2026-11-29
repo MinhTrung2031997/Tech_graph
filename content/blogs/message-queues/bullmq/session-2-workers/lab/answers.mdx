@@ -1,0 +1,82 @@
+---
+title: "Answers: Workers, locks and stalled jobs session quiz"
+description: "Worked answers to the Session 2 quiz, with the lab's measured values."
+companion: "answers"
+tags: ["bullmq", "worker", "locks", "stalled-jobs", "lab", "answers"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/workers"
+  - "https://docs.bullmq.io/guide/workers/stalled-jobs"
+---
+
+<Tldr>
+A worker is a fetch loop, N slots on one event loop, a lock-renewal timer and a stalled-job checker. Every failure in this session is one of those four parts not getting its turn.
+</Tldr>
+
+## Q1. Four pods × 100
+
+**Question:** a worker with `concurrency: 100` runs in each of 4 pods. How many Redis connections do they hold, and how many jobs can be active?
+
+8 connections (2 per worker: one blocking, one for scripts; concurrency does not add any) and up to 400 active jobs. Producers, `QueueEvents` and other queues add their own connections.
+
+> **Common mistake:** multiplying connections by concurrency, or forgetting that active jobs (and downstream calls) multiply by pods.
+
+## Q2. Pick-up without polling
+
+**Question:** why does an idle worker start a new job within about a millisecond, without polling?
+
+Its blocking connection sits in `BZPOPMIN bull:orders:marker`. The add script `ZADD`s a member to the marker in the same atomic step that pushes the job, and Redis answers the blocked call at once; the worker then runs `moveToActive`. Measured: median 1 ms, max 4 ms from `add()` to the processor call.
+
+> **Common mistake:** lowering `drainDelay` to speed up pick-up. It only changes how often an idle worker re-blocks.
+
+## Q3. Expected throughput
+
+**Question:** a job awaits 50 ms of I/O. What throughput do you expect from one worker at concurrency 1 and at 100, and what limits the second number?
+
+At 1: just under 20 jobs/s (measured 19). At 100: just under 2,000 (measured 1,800). The second is limited by the per-job work that does not overlap: Redis round trips and scripts, and the JavaScript run on the single event loop for each job. And, in production, by whatever the 50 ms call goes to: 100 concurrent requests per pod may exceed the API's limit.
+
+> **Common mistake:** treating concurrency as free. It moves the bottleneck to the next system.
+
+## Q4. CPU-bound jobs
+
+**Question:** why did concurrency not help the CPU-bound job, and what does help?
+
+The job never awaits, so it holds Node's single thread for its full 20 ms; other active jobs cannot run until it returns. One process tops out near 50 jobs/s (measured 43 at concurrency 1, 37 at 10). More processes help: more worker processes or pods, or sandboxed processors (child processes or worker threads), with concurrency roughly equal to the cores available.
+
+> **Common mistake:** raising concurrency for CPU work: no gain, and the event loop's delay starts to threaten locks.
+
+## Q5. Why job 2 ran twice
+
+**Question:** describe the chain of events that made job 2 run twice in Exercise 3, starting from the busy loop.
+
+1. Worker A's processor ran a 6 s synchronous loop; A's event loop could not run timers.
+2. A's lock-renewal timer never fired, so `bull:orders:2:lock` (PX 2000) expired at about 2.0 s.
+3. Worker B's stalled check had marked job 2; at 2.47 s it found no lock, moved the job back to wait (stalledCounter 1).
+4. B fetched job 2 (attemptsStarted 2) and completed it at 2.97 s.
+5. At 6.0 s A's processor returned; `moveToFinished` found no lock (-2) and A logged `Missing lock for job 2. moveToFinished`. Both processors had done the work.
+
+> **Common mistake:** blaming Redis or the network. Redis did exactly what it was told; the worker could not renew because its own thread was busy.
+
+## Q6. Sandboxed and safe
+
+**Question:** why did the sandboxed processor keep its lock while doing the same 6 s of CPU work?
+
+The busy loop ran in a child process (pid 2851). The worker process (pid 2818), which owns the lock and runs the renewal timer, stayed idle and renewed the lock on schedule. B's stalled check always found the lock present. Result: completed once, `attemptsStarted 1`, `stalledCounter 0`.
+
+> **Common mistake:** thinking sandboxing makes the work faster. It makes the worker's housekeeping independent of the work.
+
+## Q7. How long in active
+
+**Question:** with default settings, how long can a crashed worker's job sit in `active`, and why so long?
+
+Up to about 90 s: the lock must expire first (up to 30 s after its last renewal), then one stalled check (at most one per 30 s for the whole queue) marks the job and the next one moves it. Measured: picked up again 60.1 s after the kill. The delay is the price of not misjudging slow-but-alive workers; graceful shutdown keeps planned restarts off this path.
+
+> **Common mistake:** assuming a killed pod's jobs restart as soon as the replacement pod is up.
+
+## Q8. maxStalledCount and deploys
+
+**Question:** what does `maxStalledCount: 1` protect against, and why should deploys not count against it?
+
+It protects against poison jobs that kill or freeze their worker every time (out-of-memory on a huge payload, a native crash): on the second stall the job is failed (`job stalled more than allowable limit`) instead of taking down workers forever. Deploys that kill workers without `close()` also produce stalls, so an innocent job abandoned by two deploys in a row is failed too. Graceful shutdown (`await worker.close()` on `SIGTERM`, a long enough grace period) keeps deploys from producing stalls at all.
+
+> **Common mistake:** raising `maxStalledCount` to stop deploy-related failures, which removes the poison-job protection.

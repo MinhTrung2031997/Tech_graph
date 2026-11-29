@@ -1,0 +1,226 @@
+---
+title: "Concept 3: A lock that must be renewed"
+description: "An active BullMQ job is owned through a Redis key with a TTL that the worker renews from a timer on its event loop. With lockDuration 4,000 ms the lock was renewed every 1 to 2 s and its TTL never fell below 2.3 s. When the processor blocked the event loop for 6 s with a 2,000 ms lock, the lock expired, a second worker took the job 2.47 s after it started and completed it, and the first worker's result was refused with 'Missing lock for job 2. moveToFinished'. A sandboxed processor ran the same 6 s computation once, with no stall."
+type: "concept"
+tags: ["bullmq", "worker", "locks", "event-loop", "sandboxed-processors"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/workers/stalled-jobs"
+  - "https://docs.bullmq.io/guide/workers/sandboxed-processors"
+  - "https://docs.bullmq.io/guide/workers"
+---
+
+<Tldr>
+A worker owns an active job through **`bull:orders:<id>:lock`**, a key holding the worker's token with a TTL of `lockDuration` (default **30,000 ms**). A timer in the worker, running every `lockDuration / 4`, renews the locks of all its active jobs with `extendLocks`. Measured with `lockDuration: 4000` and a job that awaits for 9 s: the lock was renewed first after 2 s and then about every second, and its TTL **never dropped below 2.3 s**. The timer runs on the event loop, so **synchronous work stops renewal**: with `lockDuration: 2000` and a processor that busy-looped for 6 s, the lock expired, a second worker's stalled check took the job **2.47 s** after it started and completed it; when the first processor returned at 6.0 s, `moveToFinished` refused it with **`Missing lock for job 2. moveToFinished`**. The job ran **twice**. The same computation in a **sandboxed processor** (a child process) left the worker's event loop free: renewed, completed once, `attemptsStarted 1`.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Lock key | `bull:orders:<id>:lock`, set by `moveToActive` with `SET … PX lockDuration`; value = worker token + counter |
+| `lockDuration` | Lock TTL in ms, default 30,000 |
+| `lockRenewTime` | Default `lockDuration / 2`. The renewal timer fires every `lockRenewTime / 2` (= `lockDuration / 4`) and renews locks not renewed in the last `lockRenewTime / 2` |
+| `extendLocks` | Lua script: for each job, if `GET lock == token` then `SET lock token PX lockDuration` and `SREM stalled id` |
+| Stalled check | Runs in every worker every `stalledInterval` (default 30,000 ms); moves active jobs **without a lock** back to wait (Concept 4) |
+| `Missing lock` | Error from `moveToFinished` (code -2) when the lock key is gone; -6 = the key exists with another worker's token |
+| Sandboxed processor | Processor given as a file path; BullMQ runs it in a child process, so its CPU work does not block the worker's event loop |
+| **✓ / ✗** | Renewed or accepted / expired or refused |
+
+Lock TTL sampled every 500 ms by a separate client, `lockDuration: 4000`, job awaiting for 9 s (event loop free):
+
+```text
+0.0s:3800 0.5s:3297 1.0s:2795 1.5s:2293 2.0s:3787 2.5s:3286 3.0s:3787 3.5s:3285 4.0s:3785
+4.5s:3283 5.0s:3781 5.5s:3280 6.0s:3779 6.5s:3277 7.0s:3777 7.5s:3275 8.0s:3775 8.5s:3272 9.0s:none
+```
+
+With the defaults the same rhythm is 4× slower: the timer fires every 7.5 s and a lock is renewed every 7.5–15 s, never getting closer than about 15 s to expiry.
+
+## Renewed, expired, sandboxed
+
+<Flow
+  title="BullMQ: who keeps a job's lock alive"
+  height={360}
+  nodes={[
+    { id: "wa", label: "Worker A", sub: "running the job", x: 20, y: 20, w: 170 },
+    { id: "timer", label: "renewal timer", sub: "every lockDuration/4", x: 315, y: 20, w: 170 },
+    { id: "lock", label: "lock key", sub: "bull:orders:<id>:lock", x: 610, y: 20, w: 170 },
+    { id: "active", label: "active list", sub: "bull:orders:active", x: 20, y: 160, w: 170 },
+    { id: "checker", label: "stalled check", sub: "in Worker B", x: 315, y: 160, w: 170 },
+    { id: "finish", label: "A finishes", sub: "moveToFinished", x: 610, y: 160, w: 170 },
+    { id: "wait", label: "wait list", sub: "bull:orders:wait", x: 20, y: 300, w: 170 },
+    { id: "wb", label: "Worker B", sub: "processor", x: 315, y: 300, w: 170 },
+    { id: "stalled", label: "stalled set", sub: "bull:orders:stalled", x: 610, y: 300, w: 170 },
+  ]}
+  edges={[
+    { id: "a-t", from: "wa", to: "timer", label: "schedules" },
+    { id: "t-l", from: "timer", to: "lock", label: "SET PX" },
+    { id: "a-act", from: "wa", to: "active", label: "owns" },
+    { id: "l-f", from: "lock", to: "finish", label: "GET" },
+    { id: "c-l", from: "checker", to: "lock", quiet: true },
+    { id: "c-act", from: "checker", to: "active", label: "LREM" },
+    { id: "c-st", from: "checker", to: "stalled", quiet: true },
+    { id: "act-w", from: "active", to: "wait", label: "RPUSH" },
+    { id: "w-b", from: "wait", to: "wb", label: "fetch" },
+  ]}
+  cases={[
+    {
+      title: "Event loop free: lock renewed",
+      path: "processor awaits ✓ → timer ✓ runs every 1 s → extendLocks ✓ token matches, PX 4000 → lock ✓ TTL ≥ 2.3 s → finish ✓ lock deleted",
+      summary: "As long as the event loop is free, the lock never comes near expiry.",
+      subs: { lock: "PTTL 3800", active: "[\"1\"]", wa: "awaiting 9 s" },
+      steps: [
+        {
+          title: "Locked by moveToActive",
+          note: "moveToActive set bull:orders:1:lock to A's token with PX 4000 (lockDuration: 4000 for the demo). The probe read PTTL 3800 at t = 0.",
+          active: ["wa", "active", "lock"],
+          edges: ["a-act"],
+        },
+        {
+          title: "TTL counts down",
+          note: "No renewal yet: 3297 at 0.5 s, 2795 at 1.0 s, 2293 at 1.5 s. The timer fires every 1,000 ms but only renews locks older than lockRenewTime / 2 = 1,000 ms.",
+          active: ["lock", "timer"],
+          subs: { lock: "PTTL 2293 at 1.5 s" },
+        },
+        {
+          title: "extendLocks",
+          note: "At about 2.0 s the timer ran extendLocks: GET lock = A's token ✓ → SET lock token PX 4000, SREM stalled 1. PTTL jumped to 3787, then stayed between 3272 and 3787 with renewals about every second until the job finished at 9 s.",
+          active: ["wa", "timer", "lock"],
+          edges: ["a-t", "t-l"],
+          subs: { lock: "✓ PTTL 3787", timer: "✓ renewed" },
+        },
+        {
+          title: "Finish",
+          note: "At 9 s moveToFinished: GET lock == token ✓, DEL lock. The probe read none.",
+          active: ["lock", "finish"],
+          edges: ["l-f"],
+          subs: { lock: "✓ deleted", finish: "✓ completed" },
+        },
+      ],
+    },
+    {
+      title: "Event loop blocked 6 s: job taken over",
+      path: "processor busy-loops ✗ → timer ✗ cannot run → lock ✗ expires at 2 s → B's check ✓ lock missing → wait ✓ → B ✓ runs it → A's finish ✗ Missing lock",
+      summary: "Synchronous work starves the renewal timer; another worker runs the same job.",
+      subs: { lock: "PX 2000", active: "[\"2\"]", wa: "busy loop 6 s", stalled: "(empty)", wait: "[ ]" },
+      steps: [
+        {
+          title: "t = 0: A starts a CPU-bound job",
+          note: "Worker A (lockDuration 2000, stalledInterval 1000) starts job 2: a synchronous loop of 6 s. Worker B, another process with the same settings, is idle.",
+          code: "const end = Date.now() + 6000; while (Date.now() < end);   // no await: the event loop never runs",
+          active: ["wa", "active", "lock"],
+          edges: ["a-act"],
+        },
+        {
+          title: "Timer starved",
+          note: "The renewal timer is due every 500 ms but timers only run between pieces of JavaScript. A's loop never yields, so extendLocks is never sent. Redis expires the lock at t ≈ 2.0 s.",
+          active: ["wa", "timer", "lock"],
+          subs: { timer: "✗ never runs", lock: "✗ expired at 2.0 s" },
+        },
+        {
+          title: "B's stalled check",
+          note: "B's checker runs every 1,000 ms: it had added job 2 to bull:orders:stalled on its previous pass; now EXISTS lock = 0, so it LREMs 2 from active, HINCRBY stc 1 and RPUSHes it to wait. B logged 'saw stalled 2' at t = 2.47 s.",
+          active: ["checker", "lock", "stalled", "active", "wait"],
+          edges: ["c-l", "c-st", "c-act", "act-w"],
+          subs: { active: "[ ]", stalled: "2 → moved", wait: "[\"2\"]" },
+        },
+        {
+          title: "B runs job 2",
+          note: "B fetched job 2 at 2.47 s (attemptsStarted 2, stalledCounter 1), took its own lock, and completed it at 2.97 s. A is still in its loop: the work is now being done twice.",
+          active: ["wait", "wb"],
+          edges: ["w-b"],
+          subs: { wait: "[ ]", wb: "✓ job 2 done at 2.97 s" },
+        },
+        {
+          title: "A's finish refused",
+          note: "At 6.00 s A's processor returns 'A' and the worker sends moveToFinished: no lock with A's token → -2. The worker emitted 'Missing lock for job 2. moveToFinished' (twice in the log). Final state: completed, returnvalue from B, attemptsStarted 2.",
+          active: ["wa", "lock", "finish"],
+          edges: ["l-f"],
+          subs: { finish: "✗ Missing lock", wa: "result discarded" },
+        },
+      ],
+    },
+    {
+      title: "Sandboxed processor: loop stays free",
+      path: "child process ✓ computes 6 s → worker's event loop ✓ free → timer ✓ renews → lock ✓ → B's check ✗ nothing to move → completed once",
+      summary: "Moving CPU work out of the worker's process keeps the lock alive.",
+      subs: { lock: "PX 2000", active: "[\"2\"]", wa: "child pid 2851" },
+      steps: [
+        {
+          title: "Processor in a child process",
+          note: "The worker is created with a file instead of a function: new Worker('orders', new URL('./s2-cpu-processor.mjs', import.meta.url), …). BullMQ forks a child (pid 2851; the worker is pid 2818) and sends it the job.",
+          code: "export default async function (job) {\n  const end = Date.now() + 6000; while (Date.now() < end);\n  return `rendered by pid ${process.pid}`;\n}",
+          active: ["wa", "active", "lock"],
+          edges: ["a-act"],
+        },
+        {
+          title: "Renewal continues",
+          note: "The child's busy loop blocks only the child. The worker process's event loop is idle, so the timer keeps renewing the lock every second or so.",
+          active: ["wa", "timer", "lock"],
+          edges: ["a-t", "t-l"],
+          subs: { lock: "✓ renewed", timer: "✓ runs" },
+        },
+        {
+          title: "Nothing for B to take",
+          note: "B's stalled check finds the lock present on every pass, so job 2 stays with A. B ran only its filler job.",
+          active: ["checker", "lock"],
+          edges: ["c-l"],
+          subs: { checker: "✗ lock present" },
+        },
+        {
+          title: "Completed once",
+          note: "At about 6 s: 'A completed 2: rendered by pid 2851 (worker pid 2818)'. Final state completed, attemptsStarted 1, stalledCounter 0.",
+          active: ["lock", "finish"],
+          edges: ["l-f"],
+          subs: { finish: "✓ completed, ats 1", lock: "✓ deleted" },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Pitfall>
+Raising `lockDuration` to "fix" lost locks only moves the problem: a worker that really dies (kill -9, OOM-killed pod) keeps its jobs locked for the whole `lockDuration` before anyone can take them over (Concept 4). Keep `lockDuration` comfortably above the longest stretch of **synchronous** work, and put long synchronous work in a sandboxed processor or a worker thread.
+</Pitfall>
+
+## What this means for you
+
+| Situation | What to do |
+|---|---|
+| Jobs that `await` I/O, however long | Nothing: the lock is renewed while the job waits, even for hours |
+| CPU-heavy job (PDF, images, big parse) | Sandboxed processor (`new Worker(name, fileUrl)`, or `useWorkerThreads: true` for worker threads) |
+| A known synchronous section of N seconds | `lockDuration` > N with margin (at least 2 × N) |
+| Event loop lag in your app in general | Measure it (`perf_hooks.monitorEventLoopDelay`); lag above `lockDuration / 2` risks lost locks |
+| You see `Missing lock` errors | The job ran twice. Find the blocking code; make the job idempotent (Session 3) |
+
+## Real-world scenario: duplicated e-invoices
+
+A brand issues VAT e-invoices through a government-certified provider for every Lazada order. The invoice job builds the XML, signs it with a synchronous crypto library (about 3 s on a busy pod) and calls the provider. Most days, nothing goes wrong. During a promotion, pods ran at full CPU, signing took up to 40 s, the default 30 s lock expired, and the stalled checker on other pods handed the jobs out again: 212 orders received two e-invoices, which had to be cancelled one by one with the tax authority. The logs had shown `Missing lock` errors for weeks before. The fix: signing moved to a sandboxed processor, the provider call made idempotent with the order id as the provider's reference, and an alert on `Missing lock` errors.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | High concurrency of CPU-bound jobs delays the same timer |
+| Concept 4 | What the stalled checker does with an expired lock, and how long it takes |
+| [Session 3 lab](/blogs/message-queues/bullmq/session-3-retries-and-failures/lab) | Making jobs idempotent so that a second run does no harm |
+
+## Key takeaways
+
+1. A worker owns a job through a lock key with a TTL (30,000 ms by default).
+2. A timer renews locks every `lockDuration / 4`; with 4,000 ms the TTL never fell below 2.3 s.
+3. The timer runs on the event loop: 6 s of synchronous work with a 2,000 ms lock lost the lock.
+4. Another worker took the job 2.47 s in and completed it; the first worker's finish failed with `Missing lock`: the job ran twice.
+5. A sandboxed processor ran the same computation once with the lock renewed throughout.
+6. `Missing lock` in logs means duplicated work; treat it as a bug, not noise.
+
+## Check questions
+
+1. Why did the lock TTL fall to 2,293 ms before the first renewal, then stay above 3,272 ms?
+2. A job awaits a slow API for 10 minutes with the default `lockDuration`. Is its lock in danger? Why?
+3. In the blocked-loop run, list in order what happened in Redis between t = 0 and t = 6 s.
+4. What is the difference between `moveToFinished` error codes -2 and -6?
+5. Why does a sandboxed processor fix the lost lock, when the CPU work is exactly the same?
+6. Your team proposes `lockDuration: 600000` to stop `Missing lock` errors. What is the cost?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-2-workers/concept-3-locks-and-renewal/answers">Worked answers to Q1–Q6</DeepDive>

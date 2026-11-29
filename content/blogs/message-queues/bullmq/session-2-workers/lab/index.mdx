@@ -1,0 +1,356 @@
+---
+title: "Lab and session quiz: Workers, locks and stalled jobs"
+description: "Count a worker's Redis connections, time an idle worker's pick-up, measure throughput against concurrency for I/O-bound and CPU-bound jobs, watch a lock being renewed, make a blocked event loop lose its lock and run a job twice, fix it with a sandboxed processor, kill workers with kill -9 and time the stalled-job recovery, and compare close() with close(true)."
+type: "how-to"
+tags: ["bullmq", "worker", "locks", "stalled-jobs", "lab"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/workers"
+  - "https://docs.bullmq.io/guide/workers/stalled-jobs"
+  - "https://docs.bullmq.io/guide/workers/sandboxed-processors"
+---
+
+<Tldr>
+This lab uses the Redis container and Node project from [Session 1's lab](/blogs/message-queues/bullmq/session-1-jobs-in-redis/lab): `mq-redis` on port 6379 and the folder with `package.json` and `common.mjs`. Several exercises start a second worker as a **separate process**, because a blocked event loop or a killed process can only be shown across processes. Timings depend on the machine; the shape of the results should not.
+</Tldr>
+
+## Setup
+
+```bash
+docker start mq-redis 2>/dev/null || echo "create it with the script in Session 1's lab"
+docker exec mq-redis redis-cli FLUSHALL
+```
+
+All scripts below go in the same folder as `common.mjs`.
+
+## Exercise 1: how a worker fetches (Concept 1)
+
+**Predict:** how many Redis connections does a worker open with `concurrency: 1`, and with 50? How long after `add()` does an idle worker start a job?
+
+Save as `s2-conns.mjs`:
+
+```js
+// Session 2: how many Redis connections a Worker opens, for concurrency 1 and 50.
+import { Worker } from 'bullmq';
+import { connection, redis, sleep } from './common.mjs';
+const myId = await redis.client('ID');
+const others = async () => (await redis.client('LIST')).trim().split('\n').filter((l) => !l.startsWith(`id=${myId} `));
+const base = (await others()).length;
+for (const concurrency of [1, 50]) {
+  const w = new Worker('orders', async () => {}, { connection, concurrency });
+  await w.waitUntilReady(); await sleep(500);
+  const list = await others();
+  console.log(`concurrency ${concurrency}: ${list.length - base} connections; last command of each:`, list.map((l) => l.match(/cmd=(\S+)/)[1]).join(', '));
+  await w.close();
+}
+redis.disconnect();
+```
+
+**Compare:**
+
+```text
+concurrency 1: 2 connections; last command of each: bzpopmin, eval
+concurrency 50: 2 connections; last command of each: eval, bzpopmin
+```
+
+The pick-up latency is the first line of the next script.
+
+## Exercise 2: concurrency for I/O and CPU (Concept 2)
+
+**Predict:** jobs per second at concurrency 1, 10, 50, 100 and 200 for a job that awaits 50 ms; then concurrency 1 and 10 for a job that computes for 20 ms.
+
+Save as `s2-fetch.mjs` (about 30 s):
+
+```js
+// Session 2: how fast an idle worker picks up a new job, and throughput vs concurrency.
+import { Queue, Worker } from 'bullmq';
+import { connection, order, sleep } from './common.mjs';
+const q = new Queue('orders', { connection });
+await q.obliterate({ force: true });
+// 1) Pick-up latency of an idle worker (blocked in BZPOPMIN on the marker key).
+const lat = [];
+const w = new Worker('orders', async (job) => { lat.push(Date.now() - job.timestamp); }, { connection });
+await w.waitUntilReady(); await sleep(300);
+for (let i = 0; i < 30; i++) { await q.add('sync-order', order(i), { removeOnComplete: true }); await sleep(100); }
+await sleep(300); await w.close();
+lat.sort((a, b) => a - b);
+console.log(`idle pick-up latency (add -> processor called), 30 jobs: median ${lat[15]} ms, max ${lat[29]} ms`);
+// 2) Throughput vs concurrency for an I/O-bound job (50 ms await) and a CPU-bound job (20 ms busy loop).
+async function bench(kind, concurrency, n) {
+  await q.obliterate({ force: true });
+  await q.addBulk(Array.from({ length: n }, (_, i) => ({ name: 'sync-order', data: order(i), opts: { removeOnComplete: true } })));
+  let done = 0; const t0 = Date.now();
+  const wk = new Worker('orders', async () => {
+    if (kind === 'io') await sleep(50);                       // e.g. waiting for the marketplace API
+    else { const end = Date.now() + 20; while (Date.now() < end); } // e.g. rendering a PDF in-process
+  }, { connection, concurrency });
+  await new Promise((r) => wk.on('completed', () => { if (++done === n) r(); }));
+  const ms = Date.now() - t0; await wk.close();
+  console.log(`${kind} concurrency ${String(concurrency).padStart(3)}: ${n} jobs in ${ms} ms = ${Math.round(n / ms * 1000)} jobs/s`);
+}
+for (const c of [1, 10, 50, 100, 200]) await bench('io', c, c === 1 ? 200 : 2000);
+for (const c of [1, 10]) await bench('cpu', c, 200);
+await q.close(); process.exit(0);
+```
+
+**Compare:**
+
+```text
+idle pick-up latency (add -> processor called), 30 jobs: median 1 ms, max 4 ms
+io concurrency   1: 200 jobs in 10413 ms = 19 jobs/s
+io concurrency  10: 2000 jobs in 10643 ms = 188 jobs/s
+io concurrency  50: 2000 jobs in 2126 ms = 941 jobs/s
+io concurrency 100: 2000 jobs in 1111 ms = 1800 jobs/s
+io concurrency 200: 2000 jobs in 588 ms = 3401 jobs/s
+cpu concurrency   1: 200 jobs in 4673 ms = 43 jobs/s
+cpu concurrency  10: 200 jobs in 5394 ms = 37 jobs/s
+```
+
+## Exercise 3: lock renewal, a lost lock, and the sandboxed fix (Concept 3)
+
+The helper worker runs in its own process and logs what it does. Its `lockDuration`, `stalledInterval` and job length come from environment variables. Save as `s2-helper.mjs`:
+
+```js
+// Session 2 helper: a second worker in its own process. Logs every job it starts and finishes.
+import { Worker } from 'bullmq';
+import { connection, sleep } from './common.mjs';
+const lockDuration = Number(process.env.LOCK ?? 30000), stalledInterval = Number(process.env.STALL ?? 30000);
+const jobMs = Number(process.env.JOB_MS ?? 100);
+const w = new Worker('orders', async (job) => {
+  console.log(`${Date.now()} B START job ${job.id} attemptsStarted=${job.attemptsStarted} stalledCounter=${job.stalledCounter}`);
+  await sleep(jobMs);
+  console.log(`${Date.now()} B DONE job ${job.id}`);
+}, { connection, lockDuration, stalledInterval });
+w.on('stalled', (id) => console.log(`${Date.now()} B saw stalled ${id}`));
+w.on('failed', (j, e) => console.log(`${Date.now()} B failed ${j?.id}: ${e.message}`));
+w.on('error', (e) => console.log(`${Date.now()} B error: ${e.message}`));
+process.on('SIGTERM', async () => { await w.close(); process.exit(0); });
+```
+
+**Predict:** with `lockDuration: 4000`, what is the lowest lock TTL you will see during a 9 s job that awaits? With `lockDuration: 2000` and a 6 s busy loop, which worker completes the job, and what does the other one log?
+
+Save as `s2-locks.mjs`:
+
+```js
+// Session 2: lock renewal while a job runs, then what happens when the event loop is blocked.
+import { Queue, Worker } from 'bullmq';
+import { spawn } from 'node:child_process';
+import { Redis } from 'ioredis';
+import { connection, order, sleep } from './common.mjs';
+const q = new Queue('orders', { connection });
+const probe = new Redis(connection);
+// Part A: lockDuration 4000 ms, a 9 s job that awaits (event loop free). Sample the lock TTL every 500 ms.
+await q.obliterate({ force: true });
+const wa = new Worker('orders', async () => { await sleep(9000); }, { connection, lockDuration: 4000 });
+const job = await q.add('sync-order', order(1));
+await sleep(200);
+const t0 = Date.now(); const samples = [];
+while (Date.now() - t0 < 9200) {
+  const [tok, ttl] = [await probe.get(`bull:orders:${job.id}:lock`), await probe.pttl(`bull:orders:${job.id}:lock`)];
+  samples.push(`${((Date.now() - t0) / 1000).toFixed(1)}s:${tok ? ttl : 'none'}`);
+  await sleep(500);
+}
+console.log('A lock PTTL samples:', samples.join(' '));
+await wa.close();
+// Part B: worker A (this process) blocks its event loop for 6 s with lockDuration 2000, stalledInterval 1000.
+// Worker B (another process, same settings) is idle and runs the stalled-job checker.
+await q.obliterate({ force: true });
+const b = spawn('node', ['s2-helper.mjs'], { env: { ...process.env, LOCK: '2000', STALL: '1000', JOB_MS: '500' }, stdio: ['ignore', 'inherit', 'inherit'] });
+await sleep(1500);
+const wb = new Worker('orders', async (j) => {
+  console.log(`${Date.now()} A START job ${j.id}`);
+  const end = Date.now() + 6000; while (Date.now() < end);   // synchronous CPU work: no timers, no lock renewal
+  console.log(`${Date.now()} A DONE job ${j.id} (tries to complete)`);
+  return 'A';
+}, { connection, lockDuration: 2000, stalledInterval: 1000, autorun: false });
+wb.on('error', (e) => console.log(`${Date.now()} A error: ${e.message}`));
+wb.on('failed', (j, e) => console.log(`${Date.now()} A failed ${j?.id}: ${e.message}`));
+wb.on('completed', (j) => console.log(`${Date.now()} A completed ${j.id}`));
+// Add the job while B is busy with a filler job so that A gets the real one.
+await q.add('filler', order(0));
+await sleep(50);
+wb.run();
+await sleep(100);
+await q.add('render-invoice', order(2));
+await sleep(9000);
+const jobs = await q.getJobs(['completed', 'failed', 'active', 'wait']);
+for (const j of jobs) console.log('final', j.id, j.name, await j.getState(), 'attemptsStarted', j.attemptsStarted, 'stalledCounter', j.stalledCounter, 'returnvalue', j.returnvalue);
+b.kill('SIGTERM'); await wb.close(); await q.close(); probe.disconnect(); process.exit(0);
+```
+
+**Compare** (times are epoch ms):
+
+```text
+A lock PTTL samples: 0.0s:3800 0.5s:3297 1.0s:2795 1.5s:2293 2.0s:3787 2.5s:3286 3.0s:3787 3.5s:3285 4.0s:3785 4.5s:3283 5.0s:3781 5.5s:3280 6.0s:3779 6.5s:3277 7.0s:3777 7.5s:3275 8.0s:3775 8.5s:3272 9.0s:none
+1795913330784 B START job 1 attemptsStarted=1 stalledCounter=0
+1795913330936 A START job 2
+1795913331285 B DONE job 1
+1795913333408 B saw stalled 2
+1795913333409 B START job 2 attemptsStarted=2 stalledCounter=1
+1795913333910 B DONE job 2
+1795913336936 A DONE job 2 (tries to complete)
+1795913336937 A error: Missing lock for job 2. moveToFinished
+1795913336938 A error: Missing lock for job 2. moveToFinished
+final 2 render-invoice completed attemptsStarted 2 stalledCounter 1 returnvalue null
+final 1 filler completed attemptsStarted 1 stalledCounter 0 returnvalue null
+```
+
+`returnvalue null` is worker B's: its processor returns nothing. A's `'A'` was discarded.
+
+Now the same computation in a sandboxed processor. Save the processor as `s2-cpu-processor.mjs`:
+
+```js
+// Sandboxed processor file: runs in a child process, so its busy loop does not block the worker's lock renewal.
+export default async function (job) {
+  const end = Date.now() + 6000; while (Date.now() < end);   // 6 s of synchronous CPU work
+  return `rendered by pid ${process.pid}`;
+}
+```
+
+and the test as `s2-sandbox.mjs` (its second half is used in Exercise 4):
+
+```js
+// Session 2: the same 6 s CPU-bound job, run in a sandboxed processor; then graceful vs forced close.
+import { Queue, Worker } from 'bullmq';
+import { spawn } from 'node:child_process';
+import { connection, order, sleep } from './common.mjs';
+const q = new Queue('orders', { connection });
+await q.obliterate({ force: true });
+const b = spawn('node', ['s2-helper.mjs'], { env: { ...process.env, LOCK: '2000', STALL: '1000', JOB_MS: '500' }, stdio: ['ignore', 'inherit', 'inherit'] });
+await sleep(1500);
+await q.add('filler', order(0)); await sleep(50);
+const processorFile = new URL('./s2-cpu-processor.mjs', import.meta.url);
+const w = new Worker('orders', processorFile, { connection, lockDuration: 2000, stalledInterval: 1000 });
+w.on('completed', (j, rv) => console.log(`${Date.now()} A completed ${j.id}: ${rv} (worker pid ${process.pid})`));
+w.on('error', (e) => console.log(`${Date.now()} A error: ${e.message}`));
+await sleep(100);
+await q.add('render-invoice', order(2));
+await sleep(8000);
+const j = await q.getJob('2');
+console.log('job 2', await j.getState(), 'attemptsStarted', j.attemptsStarted, 'stalledCounter', j.stalledCounter);
+b.kill('SIGTERM'); await w.close();
+// Graceful close waits for the active job; close(true) does not.
+for (const force of [false, true]) {
+  await q.obliterate({ force: true });
+  const wk = new Worker('orders', async () => { await sleep(3000); return 'done'; }, { connection });
+  await q.add('render-invoice', order(3));
+  await sleep(500);
+  const t0 = Date.now(); await wk.close(force);
+  const jj = await q.getJob((await q.getJobs(['active', 'completed', 'wait']))[0].id);
+  console.log(`close(${force}) returned after ${Date.now() - t0} ms; job state ${await jj.getState()}`);
+}
+await q.close(); process.exit(0);
+```
+
+**Compare:**
+
+```text
+1795913458214 B START job 1 attemptsStarted=1 stalledCounter=0
+1795913458715 B DONE job 1
+1795913464407 A completed 2: rendered by pid 2851 (worker pid 2818)
+job 2 completed attemptsStarted 1 stalledCounter 0
+close(false) returned after 2508 ms; job state completed
+close(true) returned after 2 ms; job state active
+```
+
+## Exercise 4: kill -9 and stalled-job recovery (Concept 4)
+
+**Predict:** with default settings, how long after a `kill -9` does another worker start the job? With `LOCK=2000 STALL=1000`? What happens if the job's worker is killed twice?
+
+Save as `s2-kill.mjs`:
+
+```js
+// Session 2: kill -9 a worker in the middle of a job and time how long until another worker gets the job.
+// Uses the default lockDuration 30000 and stalledInterval 30000 unless LOCK / STALL are set.
+import { Queue } from 'bullmq';
+import { spawn } from 'node:child_process';
+import { connection, order, sleep } from './common.mjs';
+const LOCK = process.env.LOCK ?? '30000', STALL = process.env.STALL ?? '30000';
+const KILLS = Number(process.env.KILLS ?? 1);
+const q = new Queue('orders', { connection });
+await q.obliterate({ force: true });
+const t0 = Date.now(); const ts = () => ((Date.now() - t0) / 1000).toFixed(1).padStart(5) + 's';
+const start = (name, jobMs) => {
+  const p = spawn('node', ['s2-helper.mjs'], { env: { ...process.env, LOCK, STALL, JOB_MS: jobMs } });
+  p.stdout.on('data', (d) => String(d).trim().split('\n').forEach((l) => console.log(ts(), name, l.replace(/^\d+ B/, ''))));
+  return p;
+};
+let victim = start('victim', '600000');          // takes the job and never finishes
+await sleep(1500);
+await q.add('render-invoice', order(1));
+await sleep(1000);
+for (let k = 1; k <= KILLS; k++) {
+  victim.kill('SIGKILL'); console.log(ts(), `kill -9 victim #${k}`);
+  if (k < KILLS) {                                  // a new victim picks the job up again and is killed too
+    victim = start('victim', '600000');
+    for (;;) { const j = await q.getJob('1'); if ((j.attemptsStarted ?? 0) > k) break; await sleep(200); }
+    await sleep(500);
+  }
+}
+const rescuer = start('rescuer', '200');           // a healthy worker that runs the stalled checker
+for (;;) {
+  const state = await (await q.getJob('1')).getState();
+  if (state === 'completed' || state === 'failed') {
+    const j = await q.getJob('1');
+    console.log(ts(), 'job 1 final state', state, '| attemptsStarted', j.attemptsStarted, '| stalledCounter', j.stalledCounter, '| failedReason', j.failedReason ?? '-');
+    break;
+  }
+  await sleep(200);
+}
+rescuer.kill('SIGTERM'); await q.close(); process.exit(0);
+```
+
+Run it three ways:
+
+```bash
+node s2-kill.mjs                                  # defaults: takes about a minute
+LOCK=2000 STALL=1000 node s2-kill.mjs
+LOCK=2000 STALL=1000 KILLS=2 node s2-kill.mjs
+```
+
+**Compare:**
+
+```text
+  1.5s victim  START job 1 attemptsStarted=1 stalledCounter=0
+  2.5s kill -9 victim #1
+ 62.6s rescuer  saw stalled 1
+ 62.6s rescuer  START job 1 attemptsStarted=2 stalledCounter=1
+ 62.8s rescuer  DONE job 1
+ 62.9s job 1 final state completed | attemptsStarted 2 | stalledCounter 1 | failedReason -
+
+--- LOCK 2000 STALL 1000, 1 kill
+  2.5s kill -9 victim #1
+  4.6s rescuer  saw stalled 1
+  4.6s rescuer  START job 1 attemptsStarted=2 stalledCounter=1
+  5.0s job 1 final state completed | attemptsStarted 2 | stalledCounter 1 | failedReason -
+
+--- LOCK 2000 STALL 1000, 2 kills
+  2.5s kill -9 victim #1
+  4.6s victim  saw stalled 1
+  4.6s victim  START job 1 attemptsStarted=2 stalledCounter=1
+  5.2s kill -9 victim #2
+  7.3s rescuer  saw stalled 1
+  7.3s rescuer  failed 1: job stalled more than allowable limit
+  7.5s job 1 final state failed | attemptsStarted 3 | stalledCounter 2 | failedReason job stalled more than allowable limit
+```
+
+For graceful shutdown, see the last two lines of Exercise 3's `s2-sandbox.mjs` output: `close()` waited for the job, `close(true)` left it active.
+
+## Reset
+
+```bash
+docker exec mq-redis redis-cli FLUSHALL
+```
+
+## Session quiz
+
+1. A worker with `concurrency: 100` runs in each of 4 pods. How many Redis connections do they hold, and how many jobs can be active?
+2. Why does an idle worker start a new job within about a millisecond, without polling?
+3. A job awaits 50 ms of I/O. What throughput do you expect from one worker at concurrency 1 and at 100, and what limits the second number?
+4. Why did concurrency not help the CPU-bound job, and what does help?
+5. Describe the chain of events that made job 2 run twice in Exercise 3, starting from the busy loop.
+6. Why did the sandboxed processor keep its lock while doing the same 6 s of CPU work?
+7. With default settings, how long can a crashed worker's job sit in `active`, and why so long?
+8. What does `maxStalledCount: 1` protect against, and why should deploys not count against it?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-2-workers/lab/answers">Answers to the session quiz</DeepDive>

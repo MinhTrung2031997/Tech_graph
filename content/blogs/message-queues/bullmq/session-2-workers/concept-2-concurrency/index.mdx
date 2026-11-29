@@ -1,0 +1,217 @@
+---
+title: "Concept 2: Concurrency means jobs waiting at the same time"
+description: "BullMQ's concurrency option lets one worker run several jobs at once on Node's single event loop. For a job that awaits 50 ms of I/O, throughput rose almost linearly: 19 jobs/s at concurrency 1, 188 at 10, 941 at 50, 1,800 at 100, 3,401 at 200. For a job that burns 20 ms of CPU, concurrency 10 was no faster (37 jobs/s) than concurrency 1 (43 jobs/s), and it starves lock renewal."
+type: "concept"
+tags: ["bullmq", "worker", "concurrency", "event-loop", "throughput"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/workers/concurrency"
+  - "https://docs.bullmq.io/guide/parallelism-and-concurrency"
+  - "https://nodejs.org/en/learn/asynchronous-work/event-loop-timers-and-nexttick"
+---
+
+<Tldr>
+`concurrency: N` lets one worker hold up to N jobs at once, but they all run on **one Node.js event loop**. That multiplies throughput only while jobs are **waiting**: on an HTTP call, a database query, a file upload. Measured with a job that awaits 50 ms (a marketplace API call): **19 jobs/s** at concurrency 1, **188** at 10, **941** at 50, **1,800** at 100 and **3,401** at 200, close to N × 20. With a job that keeps the CPU busy for 20 ms (rendering a PDF in-process), concurrency 10 was **not faster: 37 jobs/s against 43** at concurrency 1, because only one job can execute JavaScript at a time. Worse, a busy event loop also delays the lock-renewal timer (Concept 3). For CPU work, add processes (more workers or sandboxed processors), not concurrency.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `concurrency` | Worker option, default 1: the maximum number of jobs this worker has active at once |
+| Event loop | Node runs your JavaScript on one thread; while one function runs, nothing else in that process runs |
+| I/O-bound job | Spends its time waiting (`await fetch`, `await db.query`); the event loop is free meanwhile |
+| CPU-bound job | Spends its time computing (PDF rendering, image resizing, big JSON transforms); the event loop is busy |
+| Slot | One of the N places for an active job |
+| Parallelism | Work truly running at the same time: needs several processes or threads |
+| **✓ / ✗** | The slot makes progress / waits for the event loop |
+
+Measured: 2,000 jobs (200 at concurrency 1), one worker process, Redis in Docker on the same laptop.
+
+| Job | Concurrency 1 | 10 | 50 | 100 | 200 |
+|---|---|---|---|---|---|
+| `await sleep(50)` (I/O) | 19 jobs/s | 188 | 941 | 1,800 | 3,401 |
+| 20 ms busy loop (CPU) | 43 jobs/s | 37 | | | |
+
+The I/O rows track N × 20 jobs/s (one job takes 50 ms) until Redis round trips start to matter; at 200 the worker reached 85% of the ideal 4,000. The CPU job can never exceed 1,000 / 20 = 50 jobs/s in one process, whatever the concurrency.
+
+## I/O-bound: slots overlap
+
+<Flow
+  title="One worker, concurrency 3, job awaits a marketplace API"
+  height={330}
+  nodes={[
+    { id: "wait", label: "wait list", sub: "bull:orders:wait", x: 20, y: 20, w: 170 },
+    { id: "loop", label: "event loop", sub: "one thread", x: 315, y: 20, w: 170 },
+    { id: "api", label: "Shopee API", sub: "~50 ms per call", x: 610, y: 20, w: 170 },
+    { id: "s1", label: "slot 1", sub: "free", x: 20, y: 200, w: 170 },
+    { id: "s2", label: "slot 2", sub: "free", x: 315, y: 200, w: 170 },
+    { id: "s3", label: "slot 3", sub: "free", x: 610, y: 200, w: 170 },
+  ]}
+  edges={[
+    { id: "w-l", from: "wait", to: "loop", label: "fetch" },
+    { id: "l-api", from: "loop", to: "api", label: "HTTP" },
+    { id: "l-s1", from: "loop", to: "s1", quiet: true },
+    { id: "l-s2", from: "loop", to: "s2", quiet: true },
+    { id: "l-s3", from: "loop", to: "s3", quiet: true },
+  ]}
+  cases={[
+    {
+      title: "Concurrency 1",
+      path: "slot 1 ✓ job A awaits API 50 ms → slots 2, 3 ✗ do not exist → loop ✓ idle meanwhile → 19 jobs/s",
+      summary: "One job at a time: the event loop is idle while the job waits.",
+      steps: [
+        {
+          title: "Fetch one job",
+          note: "The worker takes job A from the wait list into slot 1. With concurrency 1 there is no slot 2 or 3: the worker does not fetch another job until A finishes.",
+          active: ["wait", "loop", "s1"],
+          edges: ["w-l", "l-s1"],
+          subs: { s1: "job A", s2: "✗ not used", s3: "✗ not used" },
+        },
+        {
+          title: "Wait for the API",
+          note: "Job A sends its HTTP request and awaits. For 50 ms the event loop has nothing to run. The measured result, 19 jobs/s, is 1 job per ~52 ms: 50 ms of waiting plus about 2 ms of Redis round trips.",
+          active: ["loop", "api", "s1"],
+          edges: ["l-api"],
+          subs: { s1: "A awaiting 50 ms", loop: "idle" },
+        },
+      ],
+    },
+    {
+      title: "Concurrency 3",
+      path: "slot 1 ✓ A awaits → slot 2 ✓ B awaits → slot 3 ✓ C awaits → loop ✓ runs whichever reply arrives → about 3 × the throughput",
+      summary: "Several jobs wait at the same time; the event loop serves each when its reply arrives.",
+      steps: [
+        {
+          title: "Fill the slots",
+          note: "The worker fetches until 3 jobs are active: A, B and C. Each starts its HTTP call and awaits; starting a call takes microseconds of CPU.",
+          active: ["wait", "loop", "s1", "s2", "s3"],
+          edges: ["w-l", "l-s1", "l-s2", "l-s3"],
+          subs: { s1: "A awaiting", s2: "B awaiting", s3: "C awaiting" },
+        },
+        {
+          title: "Three requests in flight",
+          note: "The three requests overlap in time. The event loop is still mostly idle: it only runs the short bits of JavaScript before and after each await.",
+          active: ["loop", "api"],
+          edges: ["l-api"],
+          subs: { api: "3 requests in flight", loop: "mostly idle" },
+        },
+        {
+          title: "Replies come back, slots refill",
+          note: "When A's reply arrives, the loop finishes A, moveToFinished hands back job D, and slot 1 starts D. Measured with 50 ms jobs: 188 jobs/s at concurrency 10, 941 at 50, 3,401 at 200.",
+          active: ["loop", "s1", "wait"],
+          edges: ["w-l", "l-s1"],
+          subs: { s1: "D awaiting", loop: "finish A, start D" },
+        },
+      ],
+    },
+  ]}
+/>
+
+## CPU-bound: slots queue for the thread
+
+<Flow
+  title="One worker, concurrency 3, job renders a PDF in-process"
+  height={330}
+  nodes={[
+    { id: "wait", label: "wait list", sub: "bull:invoices:wait", x: 20, y: 20, w: 170 },
+    { id: "loop", label: "event loop", sub: "one thread", x: 315, y: 20, w: 170 },
+    { id: "timer", label: "lock renewal timer", sub: "every lockDuration/4", x: 590, y: 20, w: 190 },
+    { id: "s1", label: "slot 1", sub: "free", x: 20, y: 200, w: 170 },
+    { id: "s2", label: "slot 2", sub: "free", x: 315, y: 200, w: 170 },
+    { id: "s3", label: "slot 3", sub: "free", x: 610, y: 200, w: 170 },
+  ]}
+  edges={[
+    { id: "w-l", from: "wait", to: "loop", label: "fetch" },
+    { id: "l-t", from: "loop", to: "timer", label: "runs" },
+    { id: "l-s1", from: "loop", to: "s1", quiet: true },
+    { id: "l-s2", from: "loop", to: "s2", quiet: true },
+    { id: "l-s3", from: "loop", to: "s3", quiet: true },
+  ]}
+  cases={[
+    {
+      title: "Three CPU jobs, one thread",
+      path: "slot 1 ✓ computes 20 ms → slot 2 ✗ waits for the thread → slot 3 ✗ waits → no gain: 37 jobs/s at concurrency 10 vs 43 at 1",
+      summary: "Concurrency only reorders CPU work; it cannot overlap it.",
+      steps: [
+        {
+          title: "Three jobs fetched",
+          note: "The worker fetches 3 jobs as before. But a CPU-bound job never awaits: it holds the thread until it returns.",
+          active: ["wait", "loop", "s1", "s2", "s3"],
+          edges: ["w-l", "l-s1", "l-s2", "l-s3"],
+          subs: { s1: "A computing", s2: "B ready", s3: "C ready" },
+        },
+        {
+          title: "Only one runs",
+          note: "While A computes for 20 ms, B and C cannot start: there is one thread. Then B runs, then C. Measured: 43 jobs/s at concurrency 1, 37 at concurrency 10; the extra jobs in flight only added overhead.",
+          active: ["loop", "s1", "s2", "s3"],
+          subs: { s1: "A computing", s2: "✗ waiting for thread", s3: "✗ waiting for thread" },
+        },
+      ],
+    },
+    {
+      title: "The timer waits too",
+      path: "slot 1 ✓ computing → lock renewal timer ✗ due but cannot run → locks of A, B and C ✗ not renewed while the loop is busy",
+      summary: "A busy event loop delays every timer, including BullMQ's own.",
+      steps: [
+        {
+          title: "Timer due, loop busy",
+          note: "The lock renewal timer is due, but timers only run between pieces of JavaScript. With 10 CPU jobs of 20 ms queued, the timer can wait up to 200 ms here; with a single 6 s computation it waits 6 s.",
+          active: ["loop", "timer", "s1"],
+          subs: { timer: "✗ due, not run", s1: "A computing" },
+        },
+        {
+          title: "Locks at risk",
+          note: "Every active job's lock keeps counting down meanwhile. If the loop stays busy longer than the lock's remaining TTL, the locks expire and the stalled checker hands the jobs to another worker: Concept 3 measures exactly that with a 6 s computation and a 2,000 ms lock.",
+          active: ["timer", "s1", "s2", "s3"],
+          edges: ["l-t"],
+          subs: { s2: "lock counting down", s3: "lock counting down" },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Pitfall>
+`concurrency` is per worker, not per queue. Ten pods each running `new Worker('orders', fn, { concurrency: 50 })` can have 500 jobs active at once, which is 500 concurrent calls to a marketplace API that may allow 10 per second. Concurrency is a throughput setting, not a limit for downstream systems; use the rate limiter or global concurrency for that (Session 4).
+</Pitfall>
+
+## Choosing concurrency
+
+| Job type | What to scale | Starting point |
+|---|---|---|
+| Waits on HTTP / DB (order sync, stock push) | `concurrency` | job time ÷ acceptable per-job overhead; 50–200 is common; stop where downstream limits or memory say so |
+| CPU-heavy (PDF, images) | processes: more workers, or sandboxed processors (Concept 3) | concurrency ≈ CPU cores available to the processor |
+| Mixed | Split into two queues: fetch data (I/O) and render (CPU) | |
+
+## Real-world scenario: invoices on 11.11
+
+A brand's invoice service renders VAT invoice PDFs inside the worker process, and someone raised `concurrency` from 5 to 50 before 11.11 "to keep up". Throughput did not move, about 40 invoices per second per pod, but invoices started to be generated twice and the e-invoice provider rejected duplicates. The longer queue of CPU work inside each process delayed the lock-renewal timer past the lock's TTL, other pods took the jobs over, and both copies finished. The fix: concurrency back to the number of cores, the PDF rendering in a sandboxed processor, more pods for throughput, and an idempotency key on the e-invoice call.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | The fetch loop that keeps the slots full |
+| Concept 3 | Why a busy event loop loses locks, and the sandboxed fix |
+| [Session 4 lab](/blogs/message-queues/bullmq/session-4-delays-priorities-schedules/lab) | Rate limits and global concurrency for downstream APIs |
+
+## Key takeaways
+
+1. `concurrency: N` = up to N active jobs in one process, sharing one event loop and two Redis connections.
+2. It multiplies throughput for jobs that wait: 19 → 3,401 jobs/s from 1 to 200 for a 50 ms await.
+3. It does nothing for CPU-bound jobs: 43 vs 37 jobs/s; one thread runs one job at a time.
+4. A busy event loop also delays BullMQ's lock-renewal timer.
+5. Scale CPU work with processes; scale I/O work with concurrency.
+6. Concurrency is not a downstream limit: total in flight = pods × concurrency.
+
+## Check questions
+
+1. Why did concurrency 200 give 3,401 jobs/s rather than the ideal 4,000 for a 50 ms job?
+2. Why was the CPU-bound job slightly slower at concurrency 10 than at 1?
+3. A job calls a marketplace API (40 ms) and then resizes three product images (60 ms of CPU). What do you scale, and how?
+4. Five pods run a worker with `concurrency: 20`. How many jobs can be active, and what does that mean for an API limited to 50 concurrent requests?
+5. How can high concurrency with CPU-bound jobs cause the same job to run twice?
+6. Why does raising concurrency not need more Redis connections?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-2-workers/concept-2-concurrency/answers">Worked answers to Q1–Q6</DeepDive>

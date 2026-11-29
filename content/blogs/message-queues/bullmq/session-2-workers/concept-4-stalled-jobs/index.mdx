@@ -1,0 +1,236 @@
+---
+title: "Concept 4: Stalled jobs: how a dead worker's job comes back"
+description: "When a worker dies mid-job, its job stays in the active list until its lock expires and a stalled check in another worker moves it back to wait. With default settings a job whose worker was killed with kill -9 was picked up again 60.1 s later; with lockDuration 2,000 and stalledInterval 1,000 it took 2.1 s. A job whose worker was killed twice was failed with 'job stalled more than allowable limit' (maxStalledCount 1). worker.close() waited 2,508 ms for the running job; close(true) returned in 2 ms and left it active."
+type: "concept"
+tags: ["bullmq", "worker", "stalled-jobs", "crash-recovery", "graceful-shutdown"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/workers/stalled-jobs"
+  - "https://docs.bullmq.io/guide/workers/graceful-shutdown"
+  - "https://docs.bullmq.io/guide/going-to-production"
+---
+
+<Tldr>
+Nothing in Redis notices that a worker died. Its job stays in `bull:orders:active` until two things happen: its **lock key expires** (up to `lockDuration`, 30 s by default, after the last renewal) and the **stalled check** of some other worker runs twice: once to put the active ids in `bull:orders:stalled`, once more to move those whose lock is gone back to the wait list. Measured with `kill -9` and default settings (`lockDuration` 30,000, `stalledInterval` 30,000): another worker started the job **60.1 s** after the kill. With `lockDuration: 2000` and `stalledInterval: 1000`: **2.1 s**. Each recovery increments the job's `stalledCounter`; above `maxStalledCount` (default **1**) the job is failed instead: killed twice, it ended in `failed` with **`job stalled more than allowable limit`** and `attemptsStarted 3`. A graceful `worker.close()` waited **2,508 ms** for the running job to complete; `close(true)` returned in **2 ms** and left the job active, to be recovered like a crash.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Stalled job | A job in the active list whose lock key no longer exists: its worker died, froze or lost the lock |
+| `bull:orders:stalled` | Set of active ids marked on the previous check; a job is moved only if it is still there **and** has no lock |
+| `bull:orders:stalled-check` | Key set with `PX stalledInterval` by whichever worker runs the check: at most one check per interval for the whole queue |
+| `stalledInterval` | How often each worker tries to run the check, default 30,000 ms |
+| `maxStalledCount` | How many times a job may stall and be moved back; default 1. One more stall fails it |
+| `stalledCounter` (`stc`) | Hash field counting the job's stalls |
+| `close()` / `close(true)` | Stop fetching and wait for active jobs / stop immediately, abandoning active jobs to the stalled check |
+| **✓ / ✗** | Present or moved / missing or refused |
+
+Measured, one job of 10 minutes, worker killed with `SIGKILL` 1 s after it started, a healthy "rescuer" worker running:
+
+| Settings | Kills | Job picked up again | Final state |
+|---|---|---|---|
+| defaults (30,000 / 30,000) | 1 | **60.1 s** after the kill | completed, `attemptsStarted 2`, `stalledCounter 1` |
+| `lockDuration 2000`, `stalledInterval 1000` | 1 | **2.1 s** | completed, `attemptsStarted 2`, `stalledCounter 1` |
+| `lockDuration 2000`, `stalledInterval 1000` | 2 | not run again | **failed**: `job stalled more than allowable limit`, `attemptsStarted 3`, `stalledCounter 2` |
+
+## The stalled check
+
+<Flow
+  title="BullMQ: a dead worker's job goes back to wait"
+  height={360}
+  nodes={[
+    { id: "victim", label: "victim worker", sub: "running the job", x: 20, y: 20, w: 170 },
+    { id: "lock", label: "lock key", sub: "bull:orders:1:lock", x: 315, y: 20, w: 170 },
+    { id: "ckey", label: "stalled-check key", sub: "PX stalledInterval", x: 610, y: 20, w: 170 },
+    { id: "active", label: "active list", sub: "bull:orders:active", x: 20, y: 160, w: 170 },
+    { id: "checker", label: "stalled check", sub: "in the rescuer", x: 315, y: 160, w: 170 },
+    { id: "stalled", label: "stalled set", sub: "bull:orders:stalled", x: 610, y: 160, w: 170 },
+    { id: "wait", label: "wait list", sub: "bull:orders:wait", x: 20, y: 300, w: 170 },
+    { id: "rescuer", label: "rescuer runs it", sub: "new lock, ats + 1", x: 315, y: 300, w: 170 },
+    { id: "failed", label: "failed zset", sub: "stalled too often", x: 610, y: 300, w: 170 },
+  ]}
+  edges={[
+    { id: "v-l", from: "victim", to: "lock", label: "renews" },
+    { id: "v-a", from: "victim", to: "active", label: "owns" },
+    { id: "c-k", from: "checker", to: "ckey", quiet: true },
+    { id: "c-l", from: "checker", to: "lock", label: "EXISTS" },
+    { id: "c-st", from: "checker", to: "stalled", label: "SADD" },
+    { id: "c-a", from: "checker", to: "active", label: "LREM" },
+    { id: "a-w", from: "active", to: "wait", label: "RPUSH" },
+    { id: "w-r", from: "wait", to: "rescuer", label: "fetch" },
+    { id: "c-f", from: "checker", to: "failed", quiet: true },
+  ]}
+  cases={[
+    {
+      title: "kill -9 with default settings",
+      path: "victim ✗ killed → lock ✗ expires ≤ 30 s → check 1 ✓ SADD stalled → check 2 ✓ in stalled, no lock → wait ✓ → rescuer ✓ 60.1 s after the kill",
+      summary: "Recovery takes up to lockDuration plus two check intervals.",
+      subs: { active: "[\"1\"]", lock: "PX 30000", stalled: "(empty)", wait: "[ ]", ckey: "set by victim at 0 s" },
+      steps: [
+        {
+          title: "t = 1.5 s: the victim takes the job",
+          note: "The victim worker's moveToActive puts job 1 in active and sets the lock with PX 30000. A few hundred ms earlier, at its start, the victim had run the stalled check and set bull:orders:stalled-check with PX 30000.",
+          active: ["victim", "active", "lock", "ckey"],
+          edges: ["v-a", "v-l"],
+        },
+        {
+          title: "t = 2.5 s: kill -9",
+          note: "SIGKILL: no cleanup, no close(). Redis knows nothing. The lock simply stops being renewed and will expire at about t = 31.5 s. The rescuer starts now; its first check attempt finds the stalled-check key still set and does nothing.",
+          active: ["victim", "lock", "checker", "ckey"],
+          edges: ["c-k"],
+          subs: { victim: "✗ killed", lock: "expires ~31.5 s", checker: "✗ key set, skip" },
+        },
+        {
+          title: "≈ 32.6 s: first real check marks the job",
+          note: "The stalled-check key has expired; the rescuer sets it again and runs the check. bull:orders:stalled is empty (nothing was marked before), so nothing moves. Then it SADDs every id in active, including 1, into the stalled set.",
+          active: ["checker", "ckey", "active", "stalled"],
+          edges: ["c-k", "c-st"],
+          subs: { stalled: "{\"1\"}", lock: "✗ already expired", ckey: "set again" },
+        },
+        {
+          title: "62.6 s: second check moves it",
+          note: "Next pass: job 1 is in the stalled set and EXISTS bull:orders:1:lock = 0. LREM active 1, HINCRBY stc 1 (now 1, not above maxStalledCount 1), RPUSH wait 1, XADD stalled. 'rescuer saw stalled 1' at 62.6 s: 60.1 s after the kill.",
+          active: ["checker", "lock", "stalled", "active", "wait"],
+          edges: ["c-l", "c-a", "a-w"],
+          subs: { active: "[ ]", stalled: "(empty)", wait: "[\"1\"]" },
+        },
+        {
+          title: "The rescuer runs the job",
+          note: "The rescuer fetches job 1 with a new lock: attemptsStarted 2, stalledCounter 1, completed 0.2 s later. The victim's partial work (whatever it did in its 1 s) is not undone: the job's side effects may now happen twice.",
+          active: ["wait", "rescuer"],
+          edges: ["w-r"],
+          subs: { wait: "[ ]", rescuer: "✓ completed, ats 2" },
+        },
+      ],
+    },
+    {
+      title: "Small settings: 2,000 / 1,000",
+      path: "victim ✗ killed → lock ✗ expires in ≤ 2 s → mark ✓ → move ✓ → rescuer ✓ 2.1 s after the kill",
+      summary: "The same mechanism, with shorter timers: faster recovery, more Redis checks.",
+      subs: { active: "[\"1\"]", lock: "PX 2000", stalled: "(empty)", wait: "[ ]" },
+      steps: [
+        {
+          title: "Kill",
+          note: "Same test with lockDuration 2000 and stalledInterval 1000 in both workers. The victim is killed 1 s after taking the job, so its lock has at most about 2 s left.",
+          active: ["victim", "lock", "active"],
+          edges: ["v-a"],
+          subs: { victim: "✗ killed", lock: "≤ 2 s left" },
+        },
+        {
+          title: "Mark, then move",
+          note: "Checks run every second: one adds 1 to the stalled set, the first one after the lock expired moves it to wait.",
+          active: ["checker", "stalled", "lock", "active", "wait"],
+          edges: ["c-st", "c-l", "c-a", "a-w"],
+          subs: { wait: "[\"1\"]", stalled: "(empty)" },
+        },
+        {
+          title: "Recovered after 2.1 s",
+          note: "The rescuer started the job 2.1 s after the kill. The price: every worker runs a check script every second, and a pause longer than 2 s in a healthy worker (GC, CPU throttling) makes its jobs look stalled.",
+          active: ["wait", "rescuer"],
+          edges: ["w-r"],
+          subs: { rescuer: "✓ started at +2.1 s" },
+        },
+      ],
+    },
+    {
+      title: "Killed twice: failed",
+      path: "kill 1 → stc 1 ✓ back to wait → new victim takes it → kill 2 → stc 2 ✗ above maxStalledCount 1 → failed",
+      summary: "A job that keeps killing its workers is failed instead of being retried forever.",
+      subs: { active: "[\"1\"]", lock: "PX 2000", stalled: "(empty)", failed: "(empty)" },
+      steps: [
+        {
+          title: "First stall",
+          note: "Killed at 2.5 s; recovered at 4.6 s with stalledCounter 1, but this time a second victim worker takes it (attemptsStarted 2).",
+          active: ["victim", "checker", "active", "wait"],
+          edges: ["c-a", "a-w"],
+          subs: { victim: "victim #2 has it", wait: "→ victim #2" },
+        },
+        {
+          title: "Second stall",
+          note: "Victim #2 is killed at 5.2 s. At 7.3 s the check finds the lock gone again: HINCRBY stc → 2, which is above maxStalledCount 1, so it HSETs a deferred failure 'job stalled more than allowable limit' and moves the job to wait.",
+          active: ["checker", "lock", "stalled", "active"],
+          edges: ["c-l", "c-st"],
+          subs: { lock: "✗ expired again", stalled: "stc = 2" },
+        },
+        {
+          title: "Failed by the next worker",
+          note: "The rescuer takes the job and, seeing the deferred failure, moves it straight to failed without running the processor: 'failed 1: job stalled more than allowable limit', attemptsStarted 3, stalledCounter 2.",
+          active: ["checker", "failed", "rescuer"],
+          edges: ["c-f"],
+          subs: { failed: "\"1\" stalled too often", rescuer: "✗ not processed" },
+        },
+      ],
+    },
+    {
+      title: "Deploy: close() vs close(true)",
+      path: "close() ✓ waits 2,508 ms → job completed → lock deleted · close(true) ✗ returns in 2 ms → job left active with its lock → stalled path",
+      summary: "A graceful close avoids the stalled path altogether.",
+      subs: { active: "[\"3\"]", lock: "PX 30000", victim: "3 s job, 0.5 s in" },
+      steps: [
+        {
+          title: "close(): wait for active jobs",
+          note: "On SIGTERM the worker calls await worker.close(): it stops fetching and waits for the running job. Measured with a 3 s job, 0.5 s in: close() returned after 2,508 ms and the job was completed.",
+          code: "process.on('SIGTERM', async () => { await worker.close(); process.exit(0); });",
+          active: ["victim", "active", "lock"],
+          edges: ["v-a", "v-l"],
+          subs: { active: "[ ]", lock: "✓ deleted at finish" },
+        },
+        {
+          title: "close(true): abandon",
+          note: "close(true) returned after 2 ms; getState() said active. The lock stays until it expires, and the job comes back only through the stalled check: up to about 60 s with default settings, and it counts as a stall.",
+          active: ["victim", "active", "lock", "checker"],
+          subs: { active: "[\"3\"]", lock: "left to expire", victim: "✗ exited" },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Pitfall>
+The stalled check runs **inside workers of the same queue**. If you scale a queue's workers to zero (or all of them crash in a loop), nothing recovers its stalled jobs: they stay "active" forever. In Kubernetes, give pods a `terminationGracePeriodSeconds` longer than your longest job and call `worker.close()` on `SIGTERM`; otherwise every deploy turns in-flight jobs into stalled jobs.
+</Pitfall>
+
+## Recovery time, worst case
+
+Recovery ≈ time to lock expiry + up to two stalled checks:
+
+| | Lock expires after | First check that marks | Check that moves | Worst case |
+|---|---|---|---|---|
+| defaults | ≤ 30 s (time since last renewal) | ≤ 30 s later | 30 s after that | about 90 s; measured 60.1 s |
+| 2,000 / 1,000 | ≤ 2 s | ≤ 1 s | 1 s | about 4 s; measured 2.1 s |
+
+Shorter settings mean faster recovery but more false stalls of healthy-but-slow workers and more check scripts. Defaults are a reasonable start; graceful shutdown makes the common case (deploys) not need recovery at all.
+
+## Real-world scenario: deploys that delayed shipping labels
+
+A brand's fulfilment service requests shipping labels from the 3PL for TikTok Shop orders; each job takes about 4 s. The team deployed ten times a day with pods killed immediately (no `SIGTERM` handling, 0 s grace period). Every deploy abandoned the jobs in flight, which reappeared about a minute later, so roughly 1% of labels were late. During a 9.9 sale with frequent hotfixes, some jobs were abandoned twice and failed with `job stalled more than allowable limit`; the orders missed the platform's ship-by time and the shop's rating dropped. Fix: `await worker.close()` on `SIGTERM`, a 60 s grace period, and an alert on the `stalled` event.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 3 | A lock lost to a blocked event loop goes through exactly this path, while the first worker is still running |
+| [Session 3 lab](/blogs/message-queues/bullmq/session-3-retries-and-failures/lab) | A recovered job runs again from the start: its side effects must be idempotent |
+| [Session 6 lab](/blogs/message-queues/bullmq/session-6-redis-underneath/lab) | What happens to active jobs when Redis itself fails |
+
+## Key takeaways
+
+1. A dead worker's job stays active until its lock expires and a stalled check, run by another worker, moves it back to wait.
+2. The check marks active ids on one pass and moves those still lockless on the next; one check per `stalledInterval` for the whole queue.
+3. kill -9 with defaults: picked up again after 60.1 s; with 2,000 / 1,000: 2.1 s.
+4. Above `maxStalledCount` (default 1) the job is failed: `job stalled more than allowable limit`.
+5. `close()` waited 2,508 ms for the job; `close(true)` left it active for the stalled path.
+6. No running worker for a queue means no recovery for that queue.
+
+## Check questions
+
+1. Why does recovery need **two** passes of the stalled check?
+2. Explain the 60.1 s measured with defaults, given a lock of 30 s and an interval of 30 s.
+3. Why is the job failed after its second stall rather than retried using its `attempts`?
+4. What happens to stalled jobs of a queue whose workers are all scaled to zero?
+5. What do you lose and gain by setting `stalledInterval: 1000` in production?
+6. Write the minimal shutdown code for a worker pod, and say what grace period to give it.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-2-workers/concept-4-stalled-jobs/answers">Worked answers to Q1–Q6</DeepDive>
