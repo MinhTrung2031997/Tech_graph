@@ -1,0 +1,578 @@
+---
+title: "Lab and session quiz: Products, variants and listings"
+description: "Build a marketplace catalog (20,000 products, 90,000 SKUs, 80,000 listings on six Shopee, TikTok Shop and Lazada shops, 360,000 listing variants), compare it with a flat table, store category attributes four ways and try six bad writes, reserve the last unit from two sessions in PostgreSQL and MySQL, keep 1.8 million price rows with history, and compare embedded and referenced catalog documents in MongoDB."
+type: "how-to"
+tags: ["schema-design", "catalog", "eav", "jsonb", "inventory", "pricing", "postgresql", "mysql", "mongodb", "lab"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/ddl-constraints.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/create-table-check-constraints.html"
+  - "https://www.mongodb.com/docs/manual/reference/operator/query/elemMatch/"
+---
+
+<Tldr>
+Uses the shared lab containers: PostgreSQL 17 `idx-pg`, MySQL 8.4 `idx-mysql`, MongoDB 8.0 `idx-mongo`. This session builds its own catalog (it does not need the [Session 1](/blogs/databases/schema-design/session-1-normalization/lab) base schema) in its own namespace, because its table names (`product`, `variant`, `listing`, `stock`, `price` …) may exist in `sd` already: schema **`s4`** inside database `sd` in PostgreSQL, database **`sd_s4`** in MySQL and MongoDB. The quoted results come from the same scripts on a shared laptop server; timings are best of 3 or 5 and vary between runs, buffer counts, WAL bytes and row counts do not.
+</Tldr>
+
+## Setup
+
+```bash
+docker exec -it idx-pg psql -U postgres -c "CREATE DATABASE sd" 2>/dev/null   # skip if it exists
+docker exec -it idx-pg psql -U postgres -d sd -c "CREATE SCHEMA IF NOT EXISTS s4"
+docker exec -it idx-mysql mysql -uroot -plab -e "CREATE DATABASE IF NOT EXISTS sd_s4"
+
+alias s4pg='docker exec -it -e PGOPTIONS="-c search_path=s4" idx-pg psql -U postgres -d sd'
+alias s4my='docker exec -it idx-mysql mysql -uroot -plab --default-character-set=utf8mb4 sd_s4'
+alias s4mg='docker exec -it idx-mongo mongosh --quiet sd_s4'
+```
+
+Script files: `docker exec -i -e PGOPTIONS="-c search_path=s4" idx-pg psql -U postgres -d sd < file.sql`; `docker exec -i idx-mysql mysql -uroot -plab sd_s4 < file.sql`; `docker cp file.js idx-mongo:/tmp/ && docker exec idx-mongo mongosh --quiet sd_s4 /tmp/file.js`.
+
+## Seed: PostgreSQL
+
+The catalog (Concept 1), the flat alternative, the four attribute designs (Concept 2), stock (Concept 3) and prices (Concept 4). About 30 s.
+
+```sql
+-- Session 4 seed: shops, warehouses, 20,000 products, 90,000 variants (SKUs),
+-- 80,000 marketplace listings and 360,000 listing variants.
+DROP TABLE IF EXISTS listing_variant, listing, variant, product, warehouse, shop CASCADE;
+DROP FUNCTION IF EXISTS price_current_sync() CASCADE;
+
+CREATE TABLE shop (
+  id          smallint PRIMARY KEY,
+  marketplace text     NOT NULL CHECK (marketplace IN ('shopee', 'tiktok', 'lazada')),
+  market      char(2)  NOT NULL,          -- buyer country
+  currency    char(3)  NOT NULL CHECK (currency IN ('VND', 'USD')),
+  name        text     NOT NULL,
+  UNIQUE (marketplace, market),
+  UNIQUE (id, currency)                   -- target for price rows (Concept 4)
+);
+INSERT INTO shop VALUES
+  (1, 'shopee', 'VN', 'VND', 'Shopee VN'),   (2, 'tiktok', 'VN', 'VND', 'TikTok Shop VN'), (3, 'lazada', 'VN', 'VND', 'Lazada VN'),
+  (4, 'shopee', 'TH', 'USD', 'Shopee CB TH'), (5, 'tiktok', 'TH', 'USD', 'TikTok CB TH'),  (6, 'lazada', 'TH', 'USD', 'Lazada CB TH');
+
+CREATE TABLE warehouse (
+  id      smallint PRIMARY KEY,
+  code    text    NOT NULL UNIQUE,
+  country char(2) NOT NULL
+);
+INSERT INTO warehouse VALUES (1, 'HCM-01', 'VN'), (2, 'HN-01', 'VN'), (3, 'BKK-01', 'TH');
+
+CREATE TABLE product (
+  id       bigint PRIMARY KEY,
+  brand    text   NOT NULL,
+  category text   NOT NULL CHECK (category IN ('phone_case', 'tshirt', 'lipstick', 'kettle')),
+  name     text   NOT NULL
+);
+INSERT INTO product
+SELECT p, 'b' || lpad((1 + p % 50)::text, 2, '0'),
+       (ARRAY['phone_case', 'tshirt', 'lipstick', 'kettle'])[1 + p % 4],
+       (ARRAY['Case', 'Tee', 'Lipstick', 'Kettle'])[1 + p % 4] || ' ' || p
+FROM generate_series(1, 20000) AS p;
+
+-- One row per sellable unit. Variants per product: phone_case 4, tshirt 6, lipstick 6, kettle 2.
+CREATE TABLE variant (
+  id           bigint PRIMARY KEY,
+  product_id   bigint NOT NULL REFERENCES product (id),
+  sku          text   NOT NULL UNIQUE,
+  variant_name text   NOT NULL,
+  UNIQUE (id, product_id)                 -- target for the composite FK below
+);
+INSERT INTO variant
+SELECT row_number() OVER (ORDER BY p.id, k),
+       p.id,
+       'SKU-' || lpad(p.id::text, 5, '0') || '-' || k,
+       CASE p.category
+         WHEN 'phone_case' THEN 'Model ' || (1 + k)
+         WHEN 'tshirt'     THEN (ARRAY['Black / S','Black / M','Black / L','Black / XL','White / S','White / M'])[1 + k]
+         WHEN 'lipstick'   THEN 'Shade ' || (1 + k)
+         ELSE                   (ARRAY['Black','White'])[1 + k]
+       END
+FROM product AS p
+CROSS JOIN LATERAL generate_series(0, CASE p.category WHEN 'phone_case' THEN 3 WHEN 'tshirt' THEN 5
+                                                      WHEN 'lipstick' THEN 5 ELSE 1 END) AS k;
+CREATE INDEX variant_product ON variant (product_id);
+
+-- One listing per product per shop (Shopee "item", TikTok "product", Lazada "item").
+CREATE TABLE listing (
+  id               bigint   PRIMARY KEY,
+  shop_id          smallint NOT NULL REFERENCES shop (id),
+  product_id       bigint   NOT NULL REFERENCES product (id),
+  external_item_id text     NOT NULL,
+  title            text     NOT NULL,
+  status           text     NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'inactive', 'banned')),
+  UNIQUE (shop_id, external_item_id),
+  UNIQUE (shop_id, product_id),
+  UNIQUE (id, product_id)
+);
+-- a product is listed on 4 of the 6 shops
+INSERT INTO listing
+SELECT row_number() OVER (ORDER BY p.id, s.id), s.id, p.id,
+       s.id || lpad(p.id::text, 9, '0'), p.name || ' (' || s.name || ')', 'active'
+FROM product AS p CROSS JOIN shop AS s
+WHERE (p.id + s.id) % 3 <> 0;
+
+-- One row per variant inside a listing (Shopee "model", TikTok "SKU", Lazada "SKU").
+-- product_id is repeated so that two composite FKs force listing and variant to belong to the same product.
+CREATE TABLE listing_variant (
+  id                bigint PRIMARY KEY,
+  listing_id        bigint NOT NULL,
+  variant_id        bigint NOT NULL,
+  product_id        bigint NOT NULL,
+  external_model_id text   NOT NULL,
+  FOREIGN KEY (listing_id, product_id) REFERENCES listing (id, product_id),
+  FOREIGN KEY (variant_id, product_id) REFERENCES variant (id, product_id),
+  UNIQUE (listing_id, variant_id),
+  UNIQUE (listing_id, external_model_id)
+);
+INSERT INTO listing_variant
+SELECT row_number() OVER (ORDER BY l.id, v.id), l.id, v.id, l.product_id, l.external_item_id || '-' || v.id
+FROM listing AS l JOIN variant AS v ON v.product_id = l.product_id;
+CREATE INDEX listing_variant_variant ON listing_variant (variant_id);
+VACUUM ANALYZE shop, warehouse, product, variant, listing, listing_variant;
+-- The flat alternative: one row per listing variant, everything copied in
+DROP TABLE IF EXISTS listing_flat;
+CREATE TABLE listing_flat AS
+SELECT lv.id, s.marketplace, s.market, s.currency, s.name AS shop_name,
+       l.external_item_id, lv.external_model_id, l.title, l.status,
+       p.id AS product_id, p.brand, p.category, p.name AS product_name,
+       v.sku, v.variant_name
+FROM listing_variant lv
+JOIN listing l ON l.id = lv.listing_id
+JOIN shop s    ON s.id = l.shop_id
+JOIN product p ON p.id = lv.product_id
+JOIN variant v ON v.id = lv.variant_id;
+ALTER TABLE listing_flat ADD PRIMARY KEY (id);
+CREATE INDEX listing_flat_sku ON listing_flat (sku);
+CREATE INDEX listing_flat_product ON listing_flat (product_id);
+VACUUM ANALYZE listing_flat;
+-- Concept 2: the same category attributes stored four ways.
+DROP TABLE IF EXISTS attr_eav, attr_json, attr_sparse, attr_phone_case, attr_tshirt, attr_lipstick, attr_kettle;
+
+-- Canonical attributes per variant (k = position of the variant inside its product)
+CREATE TEMP TABLE canon AS
+SELECT v.id AS variant_id, p.category,
+       CASE p.category
+         WHEN 'phone_case' THEN jsonb_build_object(
+           'compatible_model', 'model-' || lpad((1 + (p.id / 4 + k * 7) % 40)::text, 2, '0'),
+           'material', (ARRAY['silicone', 'leather', 'plastic'])[1 + p.id % 3])
+         WHEN 'tshirt' THEN jsonb_build_object(
+           'color', CASE WHEN k < 4 THEN 'black' ELSE 'white' END,
+           'size', (ARRAY['S', 'M', 'L', 'XL'])[1 + k % 4],
+           'fabric', (ARRAY['cotton', 'polyester'])[1 + (p.id / 4) % 2],
+           'fit', (ARRAY['regular', 'slim'])[1 + (p.id / 8) % 2])
+         WHEN 'lipstick' THEN jsonb_build_object(
+           'shade', 'S' || lpad(((p.id / 4) % 20 * 6 + k + 1)::text, 3, '0'),
+           'finish', (ARRAY['matte', 'satin', 'gloss'])[1 + (p.id / 4) % 3],
+           'volume_g', 3.5 + ((p.id / 4) % 2) * 0.5)
+         ELSE jsonb_build_object(
+           'color', (ARRAY['black', 'white'])[1 + k],
+           'capacity_l', 1.0 + ((p.id / 4) % 4) * 0.5,
+           'wattage', 1500 + ((p.id / 16) % 4) * 300)
+       END AS attrs
+FROM (SELECT v.*, row_number() OVER (PARTITION BY v.product_id ORDER BY v.id) - 1 AS k FROM variant v) AS v
+JOIN product p ON p.id = v.product_id;
+
+-- (a) EAV: one row per attribute, every value as text
+CREATE TABLE attr_eav (
+  variant_id bigint NOT NULL REFERENCES variant (id),
+  name       text   NOT NULL,
+  value      text   NOT NULL,
+  PRIMARY KEY (variant_id, name)
+);
+INSERT INTO attr_eav SELECT c.variant_id, e.key, e.value FROM canon c, jsonb_each_text(c.attrs) e;
+CREATE INDEX attr_eav_name_value ON attr_eav (name, value, variant_id);
+
+-- (b) JSONB: one document per variant
+CREATE TABLE attr_json (
+  variant_id bigint PRIMARY KEY REFERENCES variant (id),
+  attrs      jsonb  NOT NULL
+);
+INSERT INTO attr_json SELECT variant_id, attrs FROM canon;
+CREATE INDEX attr_json_gin ON attr_json USING gin (attrs jsonb_path_ops);
+CREATE INDEX attr_json_capacity ON attr_json (((attrs->>'capacity_l')::numeric), ((attrs->>'wattage')::int));
+
+-- (c) Sparse columns: every attribute of every category is a nullable column
+CREATE TABLE attr_sparse (
+  variant_id       bigint PRIMARY KEY REFERENCES variant (id),
+  category         text   NOT NULL,
+  compatible_model text,
+  material         text CHECK (material IN ('silicone', 'leather', 'plastic')),
+  color            text CHECK (color IN ('black', 'white')),
+  size             text CHECK (size IN ('S', 'M', 'L', 'XL')),
+  fabric           text CHECK (fabric IN ('cotton', 'polyester')),
+  fit              text CHECK (fit IN ('regular', 'slim')),
+  shade            text,
+  finish           text CHECK (finish IN ('matte', 'satin', 'gloss')),
+  volume_g         numeric(3,1) CHECK (volume_g > 0),
+  capacity_l       numeric(3,1) CHECK (capacity_l > 0),
+  wattage          int          CHECK (wattage BETWEEN 500 AND 3000),
+  -- required and forbidden attributes per category
+  CONSTRAINT attr_sparse_by_category CHECK (CASE category
+    WHEN 'phone_case' THEN num_nonnulls(compatible_model, material) = 2
+                       AND num_nonnulls(color, size, fabric, fit, shade, finish, volume_g, capacity_l, wattage) = 0
+    WHEN 'tshirt'     THEN num_nonnulls(color, size, fabric, fit) = 4
+                       AND num_nonnulls(compatible_model, material, shade, finish, volume_g, capacity_l, wattage) = 0
+    WHEN 'lipstick'   THEN num_nonnulls(shade, finish, volume_g) = 3
+                       AND num_nonnulls(compatible_model, material, color, size, fabric, fit, capacity_l, wattage) = 0
+    WHEN 'kettle'     THEN num_nonnulls(color, capacity_l, wattage) = 3
+                       AND num_nonnulls(compatible_model, material, size, fabric, fit, shade, finish, volume_g) = 0
+  END)
+);
+INSERT INTO attr_sparse
+SELECT variant_id, category, attrs->>'compatible_model', attrs->>'material', attrs->>'color', attrs->>'size',
+       attrs->>'fabric', attrs->>'fit', attrs->>'shade', attrs->>'finish', (attrs->>'volume_g')::numeric,
+       (attrs->>'capacity_l')::numeric, (attrs->>'wattage')::int
+FROM canon;
+CREATE INDEX attr_sparse_color_size ON attr_sparse (color, size);
+CREATE INDEX attr_sparse_capacity ON attr_sparse (capacity_l, wattage);
+
+-- (d) One table per category, typed and NOT NULL
+CREATE TABLE attr_phone_case (
+  variant_id       bigint PRIMARY KEY REFERENCES variant (id),
+  compatible_model text NOT NULL,
+  material         text NOT NULL CHECK (material IN ('silicone', 'leather', 'plastic'))
+);
+CREATE TABLE attr_tshirt (
+  variant_id bigint PRIMARY KEY REFERENCES variant (id),
+  color      text NOT NULL CHECK (color IN ('black', 'white')),
+  size       text NOT NULL CHECK (size IN ('S', 'M', 'L', 'XL')),
+  fabric     text NOT NULL CHECK (fabric IN ('cotton', 'polyester')),
+  fit        text NOT NULL CHECK (fit IN ('regular', 'slim'))
+);
+CREATE TABLE attr_lipstick (
+  variant_id bigint PRIMARY KEY REFERENCES variant (id),
+  shade      text NOT NULL,
+  finish     text NOT NULL CHECK (finish IN ('matte', 'satin', 'gloss')),
+  volume_g   numeric(3,1) NOT NULL CHECK (volume_g > 0)
+);
+CREATE TABLE attr_kettle (
+  variant_id bigint PRIMARY KEY REFERENCES variant (id),
+  color      text NOT NULL CHECK (color IN ('black', 'white')),
+  capacity_l numeric(3,1) NOT NULL CHECK (capacity_l > 0),
+  wattage    int NOT NULL CHECK (wattage BETWEEN 500 AND 3000)
+);
+INSERT INTO attr_phone_case SELECT variant_id, attrs->>'compatible_model', attrs->>'material' FROM canon WHERE category = 'phone_case';
+INSERT INTO attr_tshirt SELECT variant_id, attrs->>'color', attrs->>'size', attrs->>'fabric', attrs->>'fit' FROM canon WHERE category = 'tshirt';
+INSERT INTO attr_lipstick SELECT variant_id, attrs->>'shade', attrs->>'finish', (attrs->>'volume_g')::numeric FROM canon WHERE category = 'lipstick';
+INSERT INTO attr_kettle SELECT variant_id, attrs->>'color', (attrs->>'capacity_l')::numeric, (attrs->>'wattage')::int FROM canon WHERE category = 'kettle';
+CREATE INDEX attr_tshirt_color_size ON attr_tshirt (color, size);
+CREATE INDEX attr_kettle_capacity ON attr_kettle (capacity_l, wattage);
+VACUUM ANALYZE attr_eav, attr_json, attr_sparse, attr_phone_case, attr_tshirt, attr_lipstick, attr_kettle;
+-- Concept 3: stock per SKU per warehouse, and which warehouses serve which shop.
+DROP TABLE IF EXISTS stock, shop_warehouse;
+CREATE TABLE shop_warehouse (
+  shop_id      smallint NOT NULL REFERENCES shop (id),
+  warehouse_id smallint NOT NULL REFERENCES warehouse (id),
+  PRIMARY KEY (shop_id, warehouse_id)
+);
+-- VN shops ship from HCM and HN; cross-border TH shops from BKK, with HCM as fallback
+INSERT INTO shop_warehouse VALUES (1,1),(1,2),(2,1),(2,2),(3,1),(3,2),(4,3),(4,1),(5,3),(5,1),(6,3),(6,1);
+
+CREATE TABLE stock (
+  variant_id   bigint   NOT NULL REFERENCES variant (id),
+  warehouse_id smallint NOT NULL REFERENCES warehouse (id),
+  on_hand      int      NOT NULL CHECK (on_hand >= 0),
+  reserved     int      NOT NULL DEFAULT 0,
+  CONSTRAINT stock_reserved_le_on_hand CHECK (reserved BETWEEN 0 AND on_hand),
+  PRIMARY KEY (variant_id, warehouse_id)
+);
+-- every SKU in HCM, 60% also in HN, 30% also in BKK
+INSERT INTO stock
+SELECT v.id, w.id, (v.id * 7 + w.id * 13) % 50, ((v.id * 7 + w.id * 13) % 50) / 10
+FROM variant v CROSS JOIN warehouse w
+WHERE w.id = 1 OR (w.id = 2 AND v.id % 10 < 6) OR (w.id = 3 AND v.id % 10 < 3);
+VACUUM ANALYZE shop_warehouse, stock;
+-- Concept 4: prices per listing variant (per marketplace shop) with full history.
+DROP TABLE IF EXISTS price, price_current CASCADE;
+CREATE TABLE price (
+  listing_variant_id bigint        NOT NULL REFERENCES listing_variant (id),
+  shop_id            smallint      NOT NULL,
+  currency           char(3)       NOT NULL,
+  amount             numeric(14,2) NOT NULL CHECK (amount > 0),
+  valid_from         timestamptz   NOT NULL,
+  PRIMARY KEY (listing_variant_id, valid_from),
+  FOREIGN KEY (shop_id, currency) REFERENCES shop (id, currency)   -- the currency must be the shop's
+);
+-- 5 price points per listing variant during 2026: list price, then discounts and campaigns
+INSERT INTO price
+SELECT lv.id, l.shop_id, s.currency,
+       CASE s.currency
+         WHEN 'VND' THEN (99000 + (lv.variant_id % 90) * 10000) * (ARRAY[1.0, 0.9, 1.0, 0.8, 0.95])[k + 1]
+         ELSE round((3.99 + (lv.variant_id % 90) * 0.4) * (ARRAY[1.0, 0.9, 1.0, 0.8, 0.95])[k + 1], 2)
+       END,
+       timestamptz '2026-01-01 00:00+07' + k * interval '30 days' + (lv.id % 1440) * interval '1 minute'
+FROM listing_variant lv
+JOIN listing l ON l.id = lv.listing_id
+JOIN shop s ON s.id = l.shop_id
+CROSS JOIN generate_series(0, 4) AS k;
+VACUUM ANALYZE price;
+
+-- The denormalized alternative: one current row per listing variant, kept by a trigger
+CREATE TABLE price_current (
+  listing_variant_id bigint        PRIMARY KEY REFERENCES listing_variant (id),
+  currency           char(3)       NOT NULL,
+  amount             numeric(14,2) NOT NULL,
+  valid_from         timestamptz   NOT NULL
+);
+INSERT INTO price_current
+SELECT DISTINCT ON (listing_variant_id) listing_variant_id, currency, amount, valid_from
+FROM price ORDER BY listing_variant_id, valid_from DESC;
+CREATE FUNCTION price_current_sync() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO price_current VALUES (NEW.listing_variant_id, NEW.currency, NEW.amount, NEW.valid_from)
+  ON CONFLICT (listing_variant_id) DO UPDATE
+    SET currency = EXCLUDED.currency, amount = EXCLUDED.amount, valid_from = EXCLUDED.valid_from
+    WHERE price_current.valid_from <= EXCLUDED.valid_from;
+  RETURN NEW;
+END $$;
+CREATE TRIGGER price_current_sync AFTER INSERT ON price FOR EACH ROW EXECUTE FUNCTION price_current_sync();
+VACUUM ANALYZE price_current;
+```
+
+Check: `SELECT count(*) FROM listing_variant;` → 360000; `SELECT count(*) FROM price;` → 1800000.
+
+## Seed: MySQL
+
+Only the stock table is needed (Concept 3).
+
+```sql
+-- Concept 3 (MySQL): stock per SKU per warehouse, same rows as PostgreSQL
+DROP TABLE IF EXISTS stock;
+CREATE TABLE stock (
+  variant_id   BIGINT   NOT NULL,
+  warehouse_id SMALLINT NOT NULL,
+  on_hand      INT      NOT NULL,
+  reserved     INT      NOT NULL DEFAULT 0,
+  PRIMARY KEY (variant_id, warehouse_id),
+  CONSTRAINT stock_on_hand_ge_0 CHECK (on_hand >= 0),
+  CONSTRAINT stock_reserved_le_on_hand CHECK (reserved BETWEEN 0 AND on_hand)
+);
+SET SESSION cte_max_recursion_depth = 90000;
+INSERT INTO stock
+WITH RECURSIVE v (id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM v WHERE id < 90000),
+w (id) AS (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3)
+SELECT v.id, w.id, (v.id * 7 + w.id * 13) % 50, ((v.id * 7 + w.id * 13) % 50) DIV 10
+FROM v CROSS JOIN w
+WHERE w.id = 1 OR (w.id = 2 AND v.id % 10 < 6) OR (w.id = 3 AND v.id % 10 < 3);
+```
+
+## Seed: MongoDB
+
+```js
+// Session 4 seed (MongoDB): the same catalog in two shapes.
+//   catalog_embedded: product -> variants[] -> listings[] (with the current price), one document per product
+//   catalog_product + catalog_listing: product -> variants[]; one document per listing variant
+db.catalog_embedded.drop(); db.catalog_product.drop(); db.catalog_listing.drop();
+const CATS = ['phone_case', 'tshirt', 'lipstick', 'kettle'];
+const NVAR = { phone_case: 4, tshirt: 6, lipstick: 6, kettle: 2 };
+const SHOPS = [null, { m: 'shopee', c: 'VND' }, { m: 'tiktok', c: 'VND' }, { m: 'lazada', c: 'VND' },
+               { m: 'shopee', c: 'USD' }, { m: 'tiktok', c: 'USD' }, { m: 'lazada', c: 'USD' }];
+const pad = (n, w) => String(n).padStart(w, '0');
+const div = (a, b) => Math.floor(a / b);
+function attrs(cat, p, k) {
+  if (cat === 'phone_case') return { compatible_model: 'model-' + pad(1 + (div(p, 4) + k * 7) % 40, 2), material: ['silicone', 'leather', 'plastic'][p % 3] };
+  if (cat === 'tshirt') return { color: k < 4 ? 'black' : 'white', size: ['S', 'M', 'L', 'XL'][k % 4],
+                                 fabric: ['cotton', 'polyester'][div(p, 4) % 2], fit: ['regular', 'slim'][div(p, 8) % 2] };
+  if (cat === 'lipstick') return { shade: 'S' + pad(div(p, 4) % 20 * 6 + k + 1, 3), finish: ['matte', 'satin', 'gloss'][div(p, 4) % 3],
+                                   volume_g: 3.5 + (div(p, 4) % 2) * 0.5 };
+  return { color: ['black', 'white'][k], capacity_l: 1.0 + (div(p, 4) % 4) * 0.5, wattage: 1500 + (div(p, 16) % 4) * 300 };
+}
+function price(currency, variantId) {   // the current (last) price point, as in PostgreSQL
+  const x = currency === 'VND' ? (99000 + (variantId % 90) * 10000) * 0.95 : Math.round((3.99 + (variantId % 90) * 0.4) * 0.95 * 100) / 100;
+  return { amount: NumberDecimal(x.toFixed(2)), currency };
+}
+let vid = 0, lvid = 0, emb = [], prod = [], lst = [];
+for (let p = 1; p <= 20000; p++) {
+  const cat = CATS[p % 4];
+  const variants = [];
+  for (let k = 0; k < NVAR[cat]; k++) { vid++; variants.push({ variant_id: vid, sku: 'SKU-' + pad(p, 5) + '-' + k, attrs: attrs(cat, p, k) }); }
+  const shops = [1, 2, 3, 4, 5, 6].filter(s => (p + s) % 3 !== 0);
+  const embVariants = variants.map(v => ({ ...v, listings: [] }));
+  for (const s of shops) {
+    const item = s + pad(p, 9);
+    for (const v of embVariants) {
+      lvid++;
+      const l = { shop_id: s, marketplace: SHOPS[s].m, external_item_id: item, external_model_id: item + '-' + v.variant_id, price: price(SHOPS[s].c, v.variant_id) };
+      v.listings.push(l);
+      lst.push({ _id: lvid, product_id: p, variant_id: v.variant_id, sku: v.sku, ...l });
+    }
+  }
+  const head = { _id: p, brand: 'b' + pad(1 + p % 50, 2), category: cat, name: ['Case', 'Tee', 'Lipstick', 'Kettle'][p % 4] + ' ' + p };
+  emb.push({ ...head, variants: embVariants });
+  prod.push({ ...head, variants });
+  if (emb.length === 2000) { db.catalog_embedded.insertMany(emb); db.catalog_product.insertMany(prod); emb = []; prod = []; }
+  if (lst.length >= 20000) { db.catalog_listing.insertMany(lst); lst = []; }
+}
+if (lst.length) db.catalog_listing.insertMany(lst);
+db.catalog_listing.createIndex({ shop_id: 1, external_model_id: 1 }, { unique: true });
+db.catalog_listing.createIndex({ variant_id: 1 });
+print(db.catalog_embedded.countDocuments(), db.catalog_product.countDocuments(), db.catalog_listing.countDocuments());
+```
+
+## Exercise 1: the three levels and their keys (Concept 1)
+
+```sql
+-- s4pg: the rejected writes
+INSERT INTO listing VALUES (900001, 1, 2, '1000000001', 'dup', 'active');           -- unique (shop, item id)
+INSERT INTO listing VALUES (900002, 1, 1, 'X-NEW', 'second listing', 'active');     -- unique (shop, product)
+INSERT INTO listing_variant VALUES (900001, (SELECT id FROM listing WHERE product_id = 2 LIMIT 1), 1, 2, 'M-X');  -- composite FK
+DELETE FROM variant WHERE id = 1;                                                  -- still referenced
+-- the same mismatch with two plain FKs
+BEGIN;
+CREATE TABLE lv_simple (listing_id bigint REFERENCES listing, variant_id bigint REFERENCES variant);
+INSERT INTO lv_simple VALUES ((SELECT id FROM listing WHERE product_id = 2 LIMIT 1), 1);   -- INSERT 0 1
+ROLLBACK;
+-- normalized vs flat
+BEGIN;
+EXPLAIN (ANALYZE, WAL, COSTS OFF) UPDATE product SET brand = 'b07-new' WHERE brand = 'b07';
+EXPLAIN (ANALYZE, WAL, COSTS OFF) UPDATE listing_flat SET brand = 'b07-new' WHERE brand = 'b07';
+UPDATE listing_flat SET product_name = 'Tee 1 (2026 edition)' WHERE product_id = 1 AND marketplace = 'shopee';
+SELECT product_name, marketplace, count(*) FROM listing_flat WHERE product_id = 1 GROUP BY 1, 2;
+ROLLBACK;
+```
+
+Lab: four errors, then `INSERT 0 1` for the plain FKs; brand rename 400 rows / 93,425 WAL bytes vs 8,000 rows / 3,895,251; product 1 with two names. Compare also `pg_relation_size` and `pg_indexes_size` of the five tables (heap 44 vs 65 MB, indexes 58 vs 16 MB) and the "where is SKU-00002-3 listed" join (28 buffers) against `listing_flat` (4 buffers).
+
+## Exercise 2: attributes four ways (Concept 2)
+
+```sql
+-- s4pg
+SELECT relname, pg_size_pretty(pg_total_relation_size(relid)) FROM pg_stat_user_tables WHERE relname LIKE 'attr_%' ORDER BY 1;
+SET max_parallel_workers_per_gather = 0;
+EXPLAIN (ANALYZE, BUFFERS) SELECT count(*) FROM attr_eav a JOIN attr_eav b ON b.variant_id = a.variant_id
+  AND b.name = 'wattage' AND b.value::int >= 2100 WHERE a.name = 'capacity_l' AND a.value::numeric BETWEEN 1.5 AND 2.0;
+EXPLAIN (ANALYZE, BUFFERS) SELECT count(*) FROM attr_json
+  WHERE (attrs->>'capacity_l')::numeric BETWEEN 1.5 AND 2.0 AND (attrs->>'wattage')::int >= 2100;
+EXPLAIN (ANALYZE, BUFFERS) SELECT count(*) FROM attr_sparse WHERE capacity_l BETWEEN 1.5 AND 2.0 AND wattage >= 2100;
+EXPLAIN (ANALYZE, BUFFERS) SELECT count(*) FROM attr_kettle WHERE capacity_l BETWEEN 1.5 AND 2.0 AND wattage >= 2100;
+```
+
+Lab: 35 / 14 / 11 / 7.8 MB; 2,496 rows each; 20,053 / 713 / 18 / 17 buffers. Repeat with the T-shirt filter (size M, black) and the 6,000-row pivot shown in Concept 2.
+
+The bad writes, in one rolled-back transaction (each `ROLLBACK TO s` undoes one attempt):
+
+```sql
+BEGIN;
+INSERT INTO variant VALUES (900001, 1, 'SKU-T-NEW', 'Black / XXXL'), (900002, 3, 'SKU-K-NEW', 'Red');
+SAVEPOINT s;
+INSERT INTO attr_eav VALUES (900001, 'color', 'black'), (900001, 'fabric', 'cotton'), (900001, 'fit', 'slim'); ROLLBACK TO s;
+INSERT INTO attr_json VALUES (900001, '{"color":"black","fabric":"cotton","fit":"slim"}'); ROLLBACK TO s;
+INSERT INTO attr_sparse (variant_id, category, color, fabric, fit) VALUES (900001, 'tshirt', 'black', 'cotton', 'slim'); ROLLBACK TO s;
+INSERT INTO attr_tshirt (variant_id, color, fabric, fit) VALUES (900001, 'black', 'cotton', 'slim'); ROLLBACK TO s;
+INSERT INTO attr_json VALUES (900002, '{"color":"black","capacity_l":1.5,"wattage":"high"}'); ROLLBACK TO s;
+INSERT INTO attr_tshirt VALUES (900001, 'black', 'XXXL', 'cotton', 'slim'); ROLLBACK TO s;
+INSERT INTO attr_tshirt (variant_id, colour, size, fabric, fit) VALUES (900001, 'black', 'M', 'cotton', 'slim'); ROLLBACK TO s;
+INSERT INTO attr_kettle VALUES (900001, 'black', 1.5, 1800); ROLLBACK TO s;
+ROLLBACK;
+```
+
+Lab: EAV and JSONB accept the missing size; sparse fails `attr_sparse_by_category`, per-category fails NOT NULL; JSONB rejects `"high"` only because of the expression index (try again after `DROP INDEX attr_json_capacity` inside the transaction); `XXXL` and `colour` fail in the column designs; the T-shirt variant goes into `attr_kettle` without complaint.
+
+## Exercise 3: stock and the last unit (Concept 3)
+
+```sql
+-- s4pg: availability for a product page and for a whole shop
+SELECT lv.external_model_id, sum(s.on_hand - s.reserved) AS available
+FROM listing l JOIN listing_variant lv ON lv.listing_id = l.id
+JOIN shop_warehouse sw ON sw.shop_id = l.shop_id
+JOIN stock s ON s.variant_id = lv.variant_id AND s.warehouse_id = sw.warehouse_id
+WHERE l.id = 5 GROUP BY lv.external_model_id;          -- then WHERE l.shop_id = 4
+UPDATE stock SET reserved = on_hand + 1 WHERE variant_id = 2 AND warehouse_id = 1;   -- CHECK violation
+```
+
+Lab: 6 rows in 35 buffers; 59,996 rows in 121 ms; `stock_reserved_le_on_hand` violated.
+
+The race needs two terminals (A and B). Prepare the row, then run the same block in A and, within a second, in B:
+
+```sql
+UPDATE stock SET on_hand = 1, reserved = 0 WHERE variant_id = 1 AND warehouse_id = 1;   -- once, before each try
+-- block 1: read, decide, write the value (PostgreSQL)
+BEGIN;
+SELECT on_hand - reserved AS avail, reserved AS r FROM stock WHERE variant_id = 1 AND warehouse_id = 1 \gset
+SELECT pg_sleep(5);
+UPDATE stock SET reserved = :r + 1 WHERE variant_id = 1 AND warehouse_id = 1;
+COMMIT;
+-- block 2: BEGIN; UPDATE stock SET reserved = reserved + 1 WHERE variant_id = 1 AND warehouse_id = 1; SELECT pg_sleep(5); COMMIT;
+-- block 3: BEGIN; UPDATE stock SET reserved = reserved + 1 WHERE variant_id = 1 AND warehouse_id = 1
+--          AND on_hand - reserved >= 1 RETURNING reserved; SELECT pg_sleep(5); COMMIT;
+SELECT on_hand, reserved FROM stock WHERE variant_id = 1 AND warehouse_id = 1;   -- after each try
+```
+
+Lab: block 1 both succeed, final 1 / 1 (lost update); block 2 B fails on the CHECK; block 3 B gets `UPDATE 0`. In MySQL (`s4my`) use `SELECT on_hand - reserved, reserved INTO @avail, @r …`, `DO SLEEP(5)` and `SET reserved = @r + 1`: block 1 both succeed (B reports 0 rows affected), block 2 B gets `ERROR 3819`, block 3 B gets 0 rows affected. Restore with `UPDATE stock SET on_hand = 20, reserved = 2 WHERE variant_id = 1 AND warehouse_id = 1;`.
+
+## Exercise 4: prices with history (Concept 4)
+
+```sql
+-- s4pg
+EXPLAIN (ANALYZE, BUFFERS) SELECT amount FROM price
+WHERE listing_variant_id = 12345 AND valid_from <= now() ORDER BY valid_from DESC LIMIT 1;
+SET work_mem = '64MB'; SET max_parallel_workers_per_gather = 0;
+\timing on
+SELECT count(*) FROM (SELECT DISTINCT ON (listing_variant_id) listing_variant_id, amount FROM price
+  WHERE shop_id = 1 AND valid_from <= now() ORDER BY listing_variant_id, valid_from DESC) x;
+SELECT count(*) FROM listing_variant lv JOIN listing l ON l.id = lv.listing_id
+CROSS JOIN LATERAL (SELECT amount FROM price p WHERE p.listing_variant_id = lv.id AND p.valid_from <= now()
+                    ORDER BY p.valid_from DESC LIMIT 1) p WHERE l.shop_id = 1;
+SELECT count(*) FROM listing_variant lv JOIN listing l ON l.id = lv.listing_id
+JOIN price_current c ON c.listing_variant_id = lv.id WHERE l.shop_id = 1;
+-- the scheduled price
+INSERT INTO price VALUES (12345, 1, 'VND', 199000, now() + interval '3 seconds');
+SELECT amount FROM price WHERE listing_variant_id = 12345 AND valid_from <= now() ORDER BY valid_from DESC LIMIT 1;
+SELECT amount FROM price_current WHERE listing_variant_id = 12345;
+SELECT pg_sleep(4);
+SELECT amount FROM price WHERE listing_variant_id = 12345 AND valid_from <= now() ORDER BY valid_from DESC LIMIT 1;
+-- the keys
+INSERT INTO price VALUES (12345, 1, 'USD', 5.99, now());                 -- FK (shop_id, currency)
+BEGIN; INSERT INTO price VALUES (12345, 4, 'USD', 5.99, now()); ROLLBACK;  -- accepted: wrong shop
+```
+
+Lab: 7 buffers; 70 ms, 53 ms, 36 ms; 350,550 from history and 199,000 from `price_current` at t0, 199,000 from history after 4 s; the USD row on shop 1 fails, the shop 4 row is accepted. Clean up the scheduled row: `DELETE FROM price WHERE listing_variant_id = 12345 AND valid_from > '2026-06-01';` and refresh its `price_current` row from the latest remaining price. Trigger cost: time `INSERT INTO price SELECT listing_variant_id, shop_id, currency, amount * 0.9, valid_from + interval '60 days' FROM price WHERE listing_variant_id <= 20000 AND valid_from >= '2026-04-20';` inside `BEGIN … ROLLBACK`, with and without `ALTER TABLE price DISABLE TRIGGER price_current_sync;` (lab: 310 vs 154 ms).
+
+## Exercise 5: MongoDB catalog shapes (Concept 5)
+
+```js
+// s4mg
+db.catalog_embedded.aggregate([{ $group: { _id: null, avg: { $avg: { $bsonSize: '$$ROOT' } } } }]);
+db.catalog_product.createIndex({ 'variants.attrs.size': 1, 'variants.attrs.color': 1 });
+db.catalog_product.countDocuments({ category: 'tshirt', 'variants.attrs.size': 'XL', 'variants.attrs.color': 'white' });          // 5000
+db.catalog_product.countDocuments({ category: 'tshirt', variants: { $elemMatch: { 'attrs.size': 'XL', 'attrs.color': 'white' } } }); // 0
+db.catalog_product.createIndex({ 'variants.sku': 1 }, { unique: true });
+db.catalog_product.insertOne({ _id: 900001, variants: [{ sku: 'SKU-NEW-0' }, { sku: 'SKU-NEW-0' }] });   // accepted
+db.catalog_product.insertOne({ _id: 900002, variants: [{ sku: 'SKU-00001-0' }] });                      // E11000
+db.catalog_product.deleteMany({ _id: { $gte: 900000 } });
+// one price change, both shapes, with the storage counters
+const before = db.catalog_embedded.stats().wiredTiger.cursor['modify key and value bytes affected'];
+db.catalog_embedded.updateOne({ _id: 1 }, { $set: { 'variants.$[v].listings.$[l].price.amount': NumberDecimal('99') } },
+  { arrayFilters: [{ 'v.variant_id': 1 }, { 'l.shop_id': 4 }] });
+db.catalog_embedded.stats().wiredTiger.cursor['modify key and value bytes affected'] - before;   // = the document's size
+```
+
+Lab: 3,756 bytes; 5,000 vs 0; the single update affected 5,314 bytes, exactly `bsonsize` of product 1; one duplicate accepted, one rejected; for 5,000 price changes 21.2 MB affected embedded vs 1.15 MB in `catalog_listing`, and 22.4 MB rewritten (insert calls) when the change added a field. Shop feed: 340 ms with two `$unwind`s vs 190 ms with `find({ shop_id: 4 })`.
+
+## Clean up
+
+```sql
+-- s4pg
+DROP SCHEMA s4 CASCADE;
+-- s4my
+DROP DATABASE sd_s4;
+```
+
+```js
+// s4mg
+db.dropDatabase()
+```
+
+## Session quiz
+
+1. Name the four catalog tables and the owner of each. Why is stock kept per variant and price per listing variant?
+2. Which keys stop a duplicate marketplace item, a duplicate listing of a product in one shop, and a listing that publishes another product's SKU? Which of them did plain foreign keys miss?
+3. Renaming a brand cost 93 kB of WAL normalized and 3.9 MB flat, yet the normalized tables were larger with indexes. How do you weigh these?
+4. Rank EAV, JSONB, sparse columns and per-category tables on storage, the kettle range query and bad writes rejected, with the lab numbers. Which rule did none of them enforce?
+5. Two buyers race for the last unit. Describe the three reservation statements and what happened with each in PostgreSQL and MySQL.
+6. Why did a trigger-maintained current-price table give a wrong price for a scheduled campaign, and when is such a table still worth having?
+7. In MongoDB, which catalog data would you embed in the product document and which would you keep in separate collections? Use the lab's measurements.
+8. Give two queries or indexes on arrays of sub-documents that silently do something other than what they appear to do.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-4-products-and-skus/lab/answers">Answers to the session quiz</DeepDive>

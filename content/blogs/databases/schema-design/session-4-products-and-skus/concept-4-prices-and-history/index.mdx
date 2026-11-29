@@ -1,0 +1,245 @@
+---
+title: "Concept 4: Prices per marketplace, with history"
+description: "Each listing variant has its own price per shop, in the shop's currency, and every change is kept: 1.8 million price rows for 360,000 listing variants. The current price of one SKU from history read 7 buffers, the same as a current-price table; a full shop feed took 70 ms with DISTINCT ON, 53 ms with LATERAL and 36 ms from the current table. The trigger that maintains the current table doubled the insert time (154 → 310 ms for 20,000 changes) and applied a flash-sale price scheduled 3 s ahead immediately. A composite foreign key rejected a USD price on a VND shop."
+type: "concept"
+tags: ["schema-design", "pricing", "history", "triggers", "constraints", "postgresql"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/sql-select.html#SQL-DISTINCT"
+  - "https://www.postgresql.org/docs/17/queries-table-expressions.html#QUERIES-LATERAL"
+  - "https://www.postgresql.org/docs/17/plpgsql-trigger.html"
+---
+
+<Tldr>
+A price belongs to a **listing variant** (one SKU on one shop), is in the **shop's currency** (VND for the Vietnamese shops, USD for the cross-border TH shops), and changes often: list price, discounts, campaigns. Keep every change as a row, `price (listing_variant_id, valid_from, amount, currency, shop_id)` with primary key `(listing_variant_id, valid_from)`: the current price is the latest row with `valid_from <= now()`, and "what was the price when this order was placed" is the same query with another time. On **1.8 million** rows (5 per listing variant), the current price of one SKU read **7 buffers** (0.02 ms), exactly like a separate `price_current` table. A whole shop's feed (59,996 prices) took **70 ms** with `DISTINCT ON`, **73 ms** with a window function, **53 ms** with `LATERAL … LIMIT 1` (184,698 buffers), and **36 ms** from `price_current`. That table costs: its trigger **doubled** the insert time of 20,000 price changes (154 → 310 ms, best of 5), it cannot answer past prices, and it took a flash-sale price scheduled **3 s in the future** as current **immediately**, while the history query switched at the right second. `FOREIGN KEY (shop_id, currency) REFERENCES shop (id, currency)` rejected a USD price on a VND shop, but it did not stop a price row naming the wrong shop for the listing.
+</Tldr>
+
+## The table
+
+```sql
+CREATE TABLE price (
+  listing_variant_id bigint        NOT NULL REFERENCES listing_variant (id),
+  shop_id            smallint      NOT NULL,
+  currency           char(3)       NOT NULL,
+  amount             numeric(14,2) NOT NULL CHECK (amount > 0),
+  valid_from         timestamptz   NOT NULL,
+  PRIMARY KEY (listing_variant_id, valid_from),
+  FOREIGN KEY (shop_id, currency) REFERENCES shop (id, currency)   -- shop has UNIQUE (id, currency)
+);
+```
+
+Only `valid_from` is stored: a price is valid until the next row's `valid_from`, so gaps and overlaps cannot exist. Storing `valid_to` as well needs an exclusion constraint to stay consistent ([Session 7, temporal validity](/blogs/databases/schema-design/session-7-history-and-audit/concept-3-temporal-validity)). Money types and VND rounding are [Session 5](/blogs/databases/schema-design/session-5-orders-and-money/concept-2-money-types).
+
+| Term | Meaning |
+|---|---|
+| Price history | One row per price change; the table is append-only |
+| Current price | Latest row with `valid_from <= now()` for the listing variant |
+| `price_current` | Denormalized table with one row per listing variant, kept up to date by a trigger |
+| `DISTINCT ON` | PostgreSQL: first row per group in `ORDER BY` order |
+| `LATERAL … LIMIT 1` | Per outer row, run an index-ordered subquery and take the top row |
+| **✓ / ✗** | Correct and cheap / wrong or expensive |
+
+Lab data: 360,000 listing variants × 5 price points during 2026 = 1,800,000 rows, 158 MB with the primary key; `price_current` 360,000 rows, 28 MB.
+
+<Flow
+  title="Price history vs a current-price table"
+  height={400}
+  nodes={[
+    { id: 'app', label: 'Pricing service', sub: 'read / change price', x: 290, y: 20, w: 220 },
+    { id: 'hist', label: 'price', sub: 'history, 1.8M rows', x: 20, y: 160, w: 220 },
+    { id: 'trg', label: 'Trigger', sub: 'price_current_sync', x: 290, y: 160, w: 220 },
+    { id: 'cur', label: 'price_current', sub: '360,000 rows', x: 560, y: 160, w: 220 },
+    { id: 'hv', label: 'History answer', sub: 'outcome', x: 20, y: 310, w: 220 },
+    { id: 'cv', label: 'Current-table answer', sub: 'outcome', x: 560, y: 310, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-h', from: 'app', to: 'hist' },
+    { id: 'a-c', from: 'app', to: 'cur' },
+    { id: 'h-t', from: 'hist', to: 'trg' },
+    { id: 't-c', from: 'trg', to: 'cur' },
+    { id: 'h-v', from: 'hist', to: 'hv' },
+    { id: 'c-v', from: 'cur', to: 'cv' },
+  ]}
+  cases={[
+    {
+      title: 'Current price of one SKU on one shop',
+      path: 'price ✓ 7 buffers, 0.02 ms → price_current ✓ 7 buffers, 0.02 ms',
+      summary: 'The primary key (listing_variant_id, valid_from) is already the right index.',
+      steps: [
+        {
+          title: 'From history',
+          note: 'Index scan backwards on the primary key, stop at the first row: 350,550.00 VND, 7 buffers, 0.02 ms.',
+          code: 'SELECT amount FROM price\nWHERE listing_variant_id = 12345 AND valid_from <= now()\nORDER BY valid_from DESC LIMIT 1;',
+          active: ['app', 'hist', 'hv'],
+          edges: ['a-h', 'h-v'],
+          subs: { hv: '✓ 7 buffers, 0.02 ms' },
+        },
+        {
+          title: 'From price_current',
+          note: 'Primary-key lookup: same amount, 7 buffers, 0.02 ms. For single prices the extra table buys nothing.',
+          code: 'SELECT amount FROM price_current WHERE listing_variant_id = 12345;',
+          active: ['app', 'cur', 'cv'],
+          edges: ['a-c', 'c-v'],
+          subs: { cv: '✓ 7 buffers, 0.02 ms' },
+        },
+      ],
+    },
+    {
+      title: 'All current prices of one shop',
+      path: 'DISTINCT ON 70 ms → window 73 ms → LATERAL 53 ms (184,698 buffers) → price_current ✓ 36 ms',
+      summary: 'The current table wins for bulk reads, by about 2x.',
+      steps: [
+        {
+          title: 'Three ways over the history',
+          note: 'Shop 1, 59,996 listing variants. DISTINCT ON (listing_variant_id) … ORDER BY listing_variant_id, valid_from DESC: 13,242 buffers, 70 ms. row_number() OVER (…) = 1: 13,242 buffers, 73 ms. LATERAL (… ORDER BY valid_from DESC LIMIT 1) per listing variant: 184,698 buffers but 53 ms (all cached index probes). Best of 5, work_mem 64 MB.',
+          active: ['app', 'hist', 'hv'],
+          edges: ['a-h', 'h-v'],
+          subs: { hv: '53–73 ms' },
+        },
+        {
+          title: 'From price_current',
+          note: 'Join of listing, listing_variant and price_current: 7,357 buffers, 36 ms.',
+          active: ['app', 'cur', 'cv'],
+          edges: ['a-c', 'c-v'],
+          subs: { cv: '✓ 36 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Price when an order was placed',
+      path: 'price ✓ 369,000 VND at 2026-03-15, 7 buffers → price_current ✗ cannot answer',
+      summary: 'Disputes and refunds need the past.',
+      steps: [
+        {
+          title: 'A buyer disputes a March order',
+          note: 'Same query with a timestamp instead of now(): 369,000.00 VND, 7 buffers. price_current only knows today.',
+          code: "SELECT amount FROM price\nWHERE listing_variant_id = 12345 AND valid_from <= timestamptz '2026-03-15 12:00+07'\nORDER BY valid_from DESC LIMIT 1;",
+          active: ['app', 'hist', 'hv', 'cur', 'cv'],
+          edges: ['a-h', 'h-v'],
+          subs: { hv: '✓ 369,000 VND', cv: '✗ no history' },
+        },
+      ],
+    },
+    {
+      title: 'Change 20,000 prices',
+      path: 'price ✓ insert 154 ms → with trigger ✗ 310 ms (2x)',
+      summary: 'Every history row also upserts the current row.',
+      steps: [
+        {
+          title: 'Insert without the trigger',
+          note: '20,000 new price rows in one INSERT … SELECT, trigger disabled inside the transaction: 154 ms best of 5.',
+          active: ['app', 'hist'],
+          edges: ['a-h'],
+          subs: { hist: '✓ 154 ms' },
+        },
+        {
+          title: 'With the trigger',
+          note: 'AFTER INSERT … FOR EACH ROW: INSERT INTO price_current … ON CONFLICT DO UPDATE … WHERE price_current.valid_from <= EXCLUDED.valid_from. 310 ms best of 5.',
+          active: ['hist', 'trg', 'cur'],
+          edges: ['h-t', 't-c'],
+          subs: { trg: '✗ 20,000 upserts', cur: '✗ 310 ms total' },
+        },
+      ],
+    },
+    {
+      title: 'A flash-sale price scheduled 3 s ahead',
+      path: 'price ✓ old price until valid_from, then new → price_current ✗ new price immediately',
+      summary: 'The trigger runs at insert time, not at valid_from.',
+      steps: [
+        {
+          title: 'Schedule the price',
+          note: '199,000 VND from now() + 3 seconds. The trigger copies it into price_current at once (its valid_from is the newest).',
+          code: "INSERT INTO price VALUES (12345, 1, 'VND', 199000, now() + interval '3 seconds');",
+          active: ['app', 'hist', 'trg', 'cur'],
+          edges: ['a-h', 'h-t', 't-c'],
+        },
+        {
+          title: 'Read at t0',
+          note: 'History: 350,550.00 (correct: the sale has not started). price_current: 199,000.00, 3 seconds early. With real campaigns the gap is hours or days.',
+          active: ['hist', 'hv', 'cur', 'cv'],
+          edges: ['h-v', 'c-v'],
+          subs: { hv: '✓ 350,550 (old)', cv: '✗ 199,000 too early' },
+        },
+        {
+          title: 'Read at t0 + 4 s',
+          note: 'History: 199,000.00. Fixing price_current needs a scheduled job that promotes due rows, and a trigger that ignores future rows.',
+          active: ['hist', 'hv'],
+          edges: ['h-v'],
+          subs: { hv: '✓ 199,000 (new)' },
+        },
+      ],
+    },
+    {
+      title: 'Writes the keys reject, and one they do not',
+      path: 'price ✗ USD on a VND shop (FK) → ✗ same valid_from twice (PK) → ✓ accepted: right currency, wrong shop',
+      summary: 'A key checks the pair it names, nothing more.',
+      steps: [
+        {
+          title: 'Rejected',
+          note: "INSERT … (12345, 1, 'USD', 5.99, now()) → ERROR: … violates foreign key constraint \"price_shop_id_currency_fkey\". DETAIL: Key (shop_id, currency)=(1, USD) is not present in table \"shop\". A second row with the same valid_from → duplicate key value violates unique constraint \"price_pkey\".",
+          active: ['app', 'hist'],
+          edges: ['a-h'],
+          subs: { hist: '✗ FK and PK errors' },
+        },
+        {
+          title: 'Accepted',
+          note: "Listing variant 12345 is on shop 1 (VND). INSERT … (12345, 4, 'USD', 5.99, now()) succeeded: shop 4 really is a USD shop, and nothing ties shop_id to the listing. Fix: carry shop_id in listing_variant and reference (listing_variant_id, shop_id) as a pair (not run here).",
+          active: ['hist', 'hv'],
+          edges: ['h-v'],
+          subs: { hv: '✗ wrong shop accepted' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| 1.8M price rows, 360,000 listing variants | History only | History + `price_current` |
+|---|---|---|
+| Current price, one SKU | 7 buffers, 0.02 ms | 7 buffers, 0.02 ms |
+| Current prices, one shop (59,996) | 53 ms (`LATERAL`), 70 ms (`DISTINCT ON`), 73 ms (window) | 36 ms |
+| Price at a past time | ✓ 7 buffers | ✓ from history only |
+| 20,000 price changes | 154 ms | 310 ms (trigger) |
+| Scheduled future price | ✓ switches at `valid_from` | ✗ applied at insert time |
+| Extra storage | — | 28 MB |
+
+<Pitfall>
+A "current price" column or table is a cache of the history, and the trigger that maintains it encodes when a price becomes current. Insert time is the wrong answer for scheduled prices, which marketplace campaigns (12.12, payday sales) always are. If you keep the cache, fill it from a job that promotes rows whose `valid_from` has passed, and let reads that must be exact (checkout, order snapshots) go to the history.
+</Pitfall>
+
+## Real-world scenario: the 12.12 campaign calendar
+
+The brand schedules campaign prices for 12 December on all six shops two weeks ahead, and the marketplaces need the prices uploaded in advance.
+
+| Need | Query |
+|---|---|
+| Price to show today | latest row with `valid_from <= now()` |
+| Prices to upload for the campaign | rows with `valid_from` on 12.12, per shop, in the shop's currency |
+| Price on an order from last week (refund) | latest row with `valid_from <=` the order time; better, the order line stores its own price snapshot ([Session 5](/blogs/databases/schema-design/session-5-orders-and-money/concept-4-order-snapshots)) |
+| Undo a wrong campaign price before it starts | delete the future row; nothing current changed |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 7, temporal validity](/blogs/databases/schema-design/session-7-history-and-audit/concept-3-temporal-validity) | `valid_from` / `valid_to` with exclusion constraints |
+| [Session 5, order snapshots](/blogs/databases/schema-design/session-5-orders-and-money/concept-4-order-snapshots) | Why orders copy the price instead of looking it up |
+| Concept 1 | The composite-key technique that would tie a price to the listing's shop |
+
+## Key takeaways
+
+1. Price per listing variant, in the shop's currency, as an append-only history keyed by `(listing_variant_id, valid_from)`.
+2. The primary key makes "current price of one SKU" a 7-buffer lookup; a separate current table only helps bulk reads (36 vs 53–73 ms per shop).
+3. A trigger-maintained current table doubled insert time and applied future prices early.
+4. Store only `valid_from`; the end of a price is the start of the next.
+5. Composite foreign keys enforce the currency; tying the price to the right shop needs the shop in the listing-variant key.
+
+## Check questions
+
+1. Why is the price on `listing_variant` and not on `variant`?
+2. Why did the current price of one SKU cost the same 7 buffers from history and from `price_current`?
+3. `LATERAL` read 184,698 buffers and `DISTINCT ON` 13,242, yet `LATERAL` was faster. Why?
+4. What went wrong with the scheduled flash-sale price, and how would you fix `price_current`?
+5. Which bad write did the composite foreign key reject, and which similar one did it accept?
+6. Why store only `valid_from` and not `valid_to`?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-4-products-and-skus/concept-4-prices-and-history/answers">Worked answers to Q1–Q6</DeepDive>
