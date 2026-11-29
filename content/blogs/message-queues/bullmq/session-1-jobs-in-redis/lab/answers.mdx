@@ -1,0 +1,81 @@
+---
+title: "Answers: How a job lives in Redis session quiz"
+description: "Worked answers to the Session 1 quiz, with the lab's measured values."
+companion: "answers"
+tags: ["bullmq", "redis", "lab", "answers"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/architecture"
+  - "https://docs.bullmq.io/guide/going-to-production"
+---
+
+<Tldr>
+A BullMQ queue is Redis keys changed only by atomic scripts. State is where an id sits, ownership is a lock key, and capacity is Redis memory.
+</Tldr>
+
+## Q1. Beyond "waiting"
+
+**Question:** a queue's dashboard shows 0 waiting jobs. Name three other places in Redis where unfinished jobs of that queue can be.
+
+- `bull:<queue>:prioritized`: jobs added with a `priority` (they run only when the wait list is empty).
+- `bull:<queue>:delayed`: jobs added with a `delay`, and jobs waiting for a retry backoff.
+- `bull:<queue>:active`: jobs being processed, or abandoned by a crashed worker until the stalled checker moves them.
+- Also `bull:<queue>:paused` when the queue is paused, and `bull:<queue>:waiting-children` for flow parents (Session 5).
+
+> **Common mistake:** alerting on `waiting` alone. Sum `waiting + prioritized + delayed + active` from `getJobCounts()`.
+
+## Q2. One round trip for add
+
+**Question:** why does `add()` need only one round trip, and what would go wrong if the client wrote the hash and pushed the id with two separate commands?
+
+The client sends one `EVAL` of the add script with all key names and arguments; the script does `INCR`, `HMSET`, `LPUSH`, `ZADD marker` and `XADD` inside Redis. With two separate commands, a crash or network error between them leaves either a hash with no id in any list (a job no worker will ever see) or an id with no hash (a worker pops it and finds nothing). A worker could also pop the id between the two writes and read an incomplete job.
+
+> **Common mistake:** thinking the main benefit of the script is speed. It is mostly correctness; the single round trip is a bonus.
+
+## Q3. Active without a worker
+
+**Question:** what exactly makes a job "active", and how can a job be in the active list without being worked on?
+
+Its id is in `bull:<queue>:active` and a lock key `bull:<queue>:<id>:lock` holds the owning worker's token with a TTL (30,000 ms by default). If the worker dies (kill -9, OOM-killed pod, power loss), the id stays in the active list; the lock simply expires. The job stays "active" until another worker's stalled checker notices the missing lock and moves it back to wait (Session 2: 60.1 s after a kill with default settings).
+
+> **Common mistake:** reading a growing `active` count as "workers are busy". Check whether the lock keys exist.
+
+## Q4. Fetch inside finish
+
+**Question:** in `MONITOR`, `moveToFinished` contained `RPOPLPUSH wait active`. Why is a command that takes a new job inside the script that finishes the old one?
+
+To save a round trip per job. The worker calls `moveToFinished` with `fetchNext`, and the script, after completing job N, tries to take job N+1, locks it and returns its data in the same reply. Under load a worker then needs about one round trip per job. In the lab trace the wait list was empty, so the `RPOPLPUSH` returned nothing and the script emitted `drained`.
+
+> **Common mistake:** counting this `RPOPLPUSH` as a second pick-up of the same job. It takes the next one, atomically, like `moveToActive` does.
+
+## Q5. Zero duplicates
+
+**Question:** 4 BullMQ workers had 0 duplicates, the naive queue 17,463–17,609. What single property of `moveToActive` explains the difference?
+
+Atomicity: removing the id from the wait list (`RPOPLPUSH`) and locking it happen in one script, which Redis runs without interleaving any other command. A second worker's script sees the list after the first one finished, so it gets a different id or nothing. The naive queue read the head and removed it in two commands, and other clients read the same head in between.
+
+> **Common mistake:** adding a lock around the naive read-then-remove in application code. A distributed lock adds a round trip and its own failure modes; one atomic command or script is simpler and correct.
+
+## Q6. Sizing a 1 KB job
+
+**Question:** your orders average 1 KB of JSON. Estimate bytes per waiting job and per kept completed job, and say how you would measure it properly.
+
+The lab's 228-byte orders cost 640 B waiting and 1,014 B finished, so roughly 400 B of overhead waiting and 800 B finished on top of the payload (plus `returnvalue`). For 1 KB orders: about 1.4 KB waiting and 1.8 KB or more finished. Measure with real payloads: add 10,000 real jobs to an empty Redis, compare `used_memory` before and after, process them, measure again; `MEMORY USAGE bull:<queue>:<id>` on a few jobs confirms it.
+
+> **Common mistake:** using the JSON size alone. Field names, hash overhead, the sorted-set member and `returnvalue` roughly double it for small jobs.
+
+## Q7. At maxmemory
+
+**Question:** Redis is at `maxmemory` with `noeviction`. What do producers, workers and `obliterate()` see?
+
+Every script that writes fails with `OOM command not allowed when used memory > 'maxmemory'`. Producers' `add()`/`addBulk()` throw (the lab's failed after 282,000 jobs, with 111 jobs of the failing batch stored). Workers cannot move jobs to completed or failed either, so jobs stay active and later stall. `obliterate()` failed with the same error. Only commands that free memory without writing first (`DEL`, `UNLINK`, `FLUSHALL`) or raising `maxmemory` get you out.
+
+> **Common mistake:** expecting the workers to drain the queue and free memory by themselves. Completing a job is a write too.
+
+## Q8. allkeys-lru
+
+**Question:** a colleague proposes `allkeys-lru` so that "old jobs get cleaned up automatically". What do you answer?
+
+No. LRU eviction picks keys by last access, not by job state: it can delete a waiting job's hash (the order is lost), the `wait` list or the `meta` hash (the queue breaks), while keeping completed jobs that happen to have been read recently. BullMQ warns at startup for any policy other than `noeviction`. Clean up with `removeOnComplete` / `removeOnFail` (by count or age), which delete only finished jobs.
+
+> **Common mistake:** treating "Redis is a cache" as true for every Redis. A queue's Redis holds data that exists nowhere else.

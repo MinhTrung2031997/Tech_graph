@@ -1,0 +1,343 @@
+---
+title: "Concept 1: A queue is a handful of Redis keys"
+description: "A BullMQ queue has no server of its own: it is a set of Redis keys named bull:<queue>:*. Adding one 228-byte order created 6 keys: a job hash of 667 bytes, a counter, the wait list, a marker sorted set, the events stream and a meta hash. A delayed job goes to a sorted set scored (due time × 4096), a prioritized job to another scored priority × 2^32 + counter, and a repeated custom jobId creates nothing."
+type: "concept"
+tags: ["bullmq", "redis", "job-queue", "data-structures"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/architecture"
+  - "https://docs.bullmq.io/guide/queues"
+  - "https://docs.bullmq.io/guide/jobs/job-ids"
+  - "https://redis.io/docs/latest/develop/data-types/"
+---
+
+<Tldr>
+BullMQ is a **Node.js library, not a broker**. There is no BullMQ server: the queue is a set of ordinary Redis keys prefixed `bull:<queue>:`, and every change to them is made by a Lua script that runs inside Redis. Adding one marketplace order (228 bytes of JSON) to the `orders` queue created **6 keys**: the job hash `bull:orders:1` (**667 bytes**), the id counter `bull:orders:id`, the **wait list** `bull:orders:wait`, the **marker** sorted set that wakes workers, the **events stream** and a **meta** hash. Where the job id goes depends on the options: a plain job is `LPUSH`ed onto the wait list; a job with `delay: 60000` goes to the `delayed` sorted set with score **(due time in ms) × 4096**; a job with `priority: 5` goes to the `prioritized` sorted set with score **5 × 2³² + 1**. Adding a job whose custom `jobId` already exists creates **nothing**.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Queue | A name (`orders`). In Redis, every key starting with `bull:orders:` |
+| Job | One unit of work: a Redis **hash** `bull:orders:<id>` holding `name`, `data` (your JSON), `opts`, `timestamp`, and later its state fields |
+| `bull:orders:id` | String counter; `INCR` gives the next job id when you do not pass `jobId` |
+| `bull:orders:wait` | **List** of job ids ready to run; `add()` pushes on the left, workers take from the right |
+| `bull:orders:delayed` | **Sorted set** of job ids that may only run later; score = due time × 4096 + a sequence number |
+| `bull:orders:prioritized` | **Sorted set** of job ids with a priority; score = priority × 2³² + a counter (`bull:orders:pc`) |
+| `bull:orders:marker` | Sorted set that idle workers block on with `BZPOPMIN`: a member means "there is something to do" |
+| `bull:orders:events` | **Stream** of events (`added`, `waiting`, `active`, `completed` …), capped at about 10,000 entries |
+| `bull:orders:meta` | Hash of queue settings (`opts.maxLenEvents: 10000`, paused, global concurrency) |
+| **✓ / ✗** | The script writes this key / leaves it untouched |
+
+What one `add()` left in Redis (Redis 8.8.4, BullMQ 6.7.10, `MEMORY USAGE` per key):
+
+```text
+bull:orders:1        hash    667 B    the job: name, data, opts, timestamp, delay, priority
+bull:orders:events   stream  379 B    2 entries: added, waiting
+bull:orders:id       string   40 B    "1"
+bull:orders:marker   zset     51 B    member "0", score 0
+bull:orders:meta     hash     70 B    opts.maxLenEvents = 10000
+bull:orders:wait     list     49 B    ["1"]
+```
+
+## What add() writes
+
+One `add()` is **one round trip**: the client sends a single `EVAL`/`EVALSHA` of `addStandardJob-9.lua` with 9 key names and msgpacked arguments, and the script does every write inside Redis. Which keys it touches depends on the options.
+
+<Flow
+  title="Queue.add(): the keys one job touches"
+  height={340}
+  nodes={[
+    { id: "producer", label: "Queue.add()", sub: "your Node process", x: 20, y: 20, w: 160 },
+    { id: "script", label: "add script (Lua)", sub: "runs inside Redis", x: 320, y: 20, w: 160 },
+    { id: "events", label: "events stream", sub: "bull:orders:events", x: 620, y: 20, w: 160 },
+    { id: "id", label: "id counter", sub: "bull:orders:id", x: 20, y: 150, w: 160 },
+    { id: "hash", label: "job hash", sub: "bull:orders:1", x: 620, y: 150, w: 160 },
+    { id: "wait", label: "wait list", sub: "bull:orders:wait", x: 20, y: 280, w: 175 },
+    { id: "prio", label: "prioritized zset", sub: "bull:orders:prioritized", x: 215, y: 280, w: 175 },
+    { id: "marker", label: "marker zset", sub: "bull:orders:marker", x: 410, y: 280, w: 175 },
+    { id: "delayed", label: "delayed zset", sub: "bull:orders:delayed", x: 605, y: 280, w: 175 },
+  ]}
+  edges={[
+    { id: "p-s", from: "producer", to: "script", label: "EVALSHA" },
+    { id: "s-id", from: "script", to: "id", quiet: true },
+    { id: "s-hash", from: "script", to: "hash", quiet: true },
+    { id: "s-ev", from: "script", to: "events", quiet: true },
+    { id: "s-wait", from: "script", to: "wait", quiet: true },
+    { id: "s-prio", from: "script", to: "prio", quiet: true },
+    { id: "s-marker", from: "script", to: "marker", quiet: true },
+    { id: "s-delayed", from: "script", to: "delayed", quiet: true },
+  ]}
+  cases={[
+    {
+      title: "Plain add",
+      path: "id ✓ INCR → job hash ✓ HMSET → wait ✓ LPUSH → marker ✓ ZADD → events ✓ added, waiting · delayed ✗ prioritized ✗",
+      summary: "The common case: the job id lands on the wait list and the marker wakes a worker.",
+      subs: { id: "(absent)", hash: "(absent)", wait: "[ ]", marker: "(empty)", events: "(empty)" },
+      steps: [
+        {
+          title: "One round trip",
+          note: "q.add('sync-order', order) sends one EVAL of addStandardJob-9.lua. Its 9 keys are wait, paused, meta, id, completed, delayed, active, events and marker; the job name, data and options travel as arguments. Nothing is written by the client itself.",
+          code: "await q.add('sync-order', { orderId: 'SHP-240001', shopId: 1001, marketplace: 'shopee', total: 497000, currency: 'VND', items: [/* 2 SKUs */] });",
+          active: ["producer", "script"],
+          edges: ["p-s"],
+        },
+        {
+          title: "INCR the id counter",
+          note: "No jobId was passed, so the script runs INCR bull:orders:id. The result, 1, is the job id. Ids are per queue and never reused, even after the job is deleted.",
+          active: ["script", "id"],
+          edges: ["s-id"],
+          subs: { id: "\"1\" (40 B)" },
+        },
+        {
+          title: "HMSET the job hash",
+          note: "HMSET bull:orders:1 name sync-order data <228-byte JSON> opts {\"attempts\":0} timestamp 1795913112690 delay 0 priority 0. The job hash is 667 bytes: the JSON itself plus field names and Redis overhead. An XADD writes the 'added' event.",
+          active: ["script", "hash", "events"],
+          edges: ["s-hash", "s-ev"],
+          subs: { hash: "6 fields, 667 B", events: "added" },
+        },
+        {
+          title: "LPUSH wait, ZADD marker",
+          note: "LPUSH bull:orders:wait 1 puts the id on the left of the list. ZADD bull:orders:marker 0 \"0\" adds a member with score 0: an idle worker blocked in BZPOPMIN on the marker wakes up immediately. A final XADD writes 'waiting'. 6 keys exist now.",
+          active: ["script", "wait", "marker", "events"],
+          edges: ["s-wait", "s-marker", "s-ev"],
+          subs: { wait: "[\"1\"]", marker: "\"0\" score 0", events: "added, waiting" },
+        },
+      ],
+    },
+    {
+      title: "Delayed add (delay: 60000)",
+      path: "id ✓ → job hash ✓ → delayed ✓ ZADD (due × 4096) → marker ✓ score = due time · wait ✗ not touched",
+      summary: "A delayed job skips the wait list until it is due.",
+      subs: { wait: "[ ]", delayed: "(empty)", marker: "(empty)" },
+      steps: [
+        {
+          title: "Same script family, other target",
+          note: "add() with delay: 60000 runs addDelayedJob-6.lua. INCR gives id 2, HMSET writes the hash with delay 60000.",
+          code: "await q.add('sync-order', order(2), { delay: 60000 });",
+          active: ["producer", "script", "id", "hash"],
+          edges: ["p-s", "s-id", "s-hash"],
+          subs: { id: "\"2\"", hash: "delay 60000" },
+        },
+        {
+          title: "ZADD delayed with a packed score",
+          note: "Score 7356060393459712. Divided by 4096 it is 1795913181997, exactly the job's timestamp + 60000 ms. The low 12 bits hold a sequence number, so jobs due in the same millisecond keep their insertion order (up to 4096 per millisecond).",
+          active: ["script", "delayed"],
+          edges: ["s-delayed"],
+          subs: { delayed: "\"2\" 7356060393459712" },
+        },
+        {
+          title: "The marker carries the due time",
+          note: "ZADD bull:orders:marker 1795913181997 \"1\": a worker that pops this member knows it has nothing to do before that time and sleeps until then. The wait list was not touched: getJobCounts() reports delayed 1, waiting 0 for this job.",
+          active: ["script", "marker", "wait"],
+          edges: ["s-marker"],
+          subs: { marker: "\"1\" score = due ms", wait: "✗ untouched" },
+        },
+      ],
+    },
+    {
+      title: "Prioritized add (priority: 5)",
+      path: "id ✓ → job hash ✓ → prioritized ✓ ZADD 5 × 2^32 + 1 → marker ✓ · wait ✗ not touched",
+      summary: "A prioritized job goes to its own sorted set, ordered by priority, then by arrival.",
+      subs: { prio: "(empty)", wait: "[ ]" },
+      steps: [
+        {
+          title: "addPrioritizedJob",
+          note: "add() with priority: 5 runs addPrioritizedJob-9.lua. The job hash gets priority 5. The priority counter bull:orders:pc is incremented to 1.",
+          code: "await q.add('sync-order', order(3), { priority: 5 });",
+          active: ["producer", "script", "id", "hash"],
+          edges: ["p-s", "s-id", "s-hash"],
+          subs: { id: "\"3\"", hash: "priority 5" },
+        },
+        {
+          title: "Score = priority × 2^32 + counter",
+          note: "ZADD bull:orders:prioritized 21474836481 3. 21474836481 = 5 × 4294967296 + 1. Lower scores pop first, so priority 1 beats priority 5, and within one priority the counter keeps arrival order.",
+          active: ["script", "prio", "marker"],
+          edges: ["s-prio", "s-marker"],
+          subs: { prio: "\"3\" 21474836481", marker: "\"0\" score 0" },
+        },
+        {
+          title: "Not on the wait list",
+          note: "The wait list is untouched. Concept 2 shows the consequence measured here: a worker takes jobs from the wait list first and only looks at prioritized when the wait list is empty.",
+          active: ["wait", "prio"],
+          subs: { wait: "✗ untouched" },
+        },
+      ],
+    },
+    {
+      title: "Same custom jobId again",
+      path: "id ✗ no INCR → EXISTS bull:orders:SHP-240001 ✓ → job hash ✗ not rewritten → wait ✗ → events ✓ duplicated",
+      summary: "A custom jobId that already exists makes add() a no-op.",
+      subs: { hash: "SHP-240001 exists", wait: "[ ]" },
+      steps: [
+        {
+          title: "Custom id, no counter",
+          note: "With jobId: 'SHP-240001' the script does not INCR the counter; the job key is bull:orders:SHP-240001.",
+          code: "await q.add('sync-order', order(1), { jobId: 'SHP-240001' });",
+          active: ["producer", "script", "id"],
+          edges: ["p-s"],
+          subs: { id: "✗ not incremented" },
+        },
+        {
+          title: "EXISTS → duplicated",
+          note: "EXISTS bull:orders:SHP-240001 returns 1, so the script writes a 'duplicated' event and returns the existing id. The hash is not updated with the new data and nothing is pushed: in the lab, 6 adds of the same jobId gave 6 identical return values and 1 job. Session 3 shows when that silently drops a real update.",
+          active: ["script", "hash", "wait", "events"],
+          edges: ["s-ev"],
+          subs: { hash: "✗ old data kept", wait: "✗ no push", events: "duplicated" },
+        },
+      ],
+    },
+  ]}
+/>
+
+## The wait list has two ends
+
+`add()` pushes plain jobs on the **left** (`LPUSH`); workers take from the **right** (`RPOPLPUSH wait active`), so the list is first in, first out. `lifo: true` pushes on the right instead (`RPUSH`), so that job is taken next. After adding job 1 (plain), 2 (delay), 3 (priority 5), 4 (`lifo: true`) and 5 (plain), the lab read `LRANGE bull:orders:wait 0 -1` = `["5", "1", "4"]`.
+
+<Flow
+  title="Which job a worker takes next"
+  height={340}
+  nodes={[
+    { id: "lpush", label: "LPUSH", sub: "plain add()", x: 20, y: 20, w: 170 },
+    { id: "rpush", label: "RPUSH", sub: "add() with lifo: true", x: 610, y: 20, w: 170 },
+    { id: "slot0", label: "index 0 (left)", sub: "(empty)", x: 100, y: 150, w: 160 },
+    { id: "slot1", label: "index 1", sub: "(empty)", x: 320, y: 150, w: 160 },
+    { id: "slot2", label: "index 2 (right)", sub: "(empty)", x: 540, y: 150, w: 160 },
+    { id: "prio", label: "prioritized zset", sub: "\"3\" 5 × 2^32 + 1", x: 20, y: 280, w: 170 },
+    { id: "pop", label: "next job", sub: "RPOPLPUSH / ZPOPMIN", x: 320, y: 280, w: 160 },
+    { id: "active", label: "active list", sub: "bull:orders:active", x: 610, y: 280, w: 170 },
+  ]}
+  edges={[
+    { id: "l-s0", from: "lpush", to: "slot0", quiet: true },
+    { id: "r-s2", from: "rpush", to: "slot2", quiet: true },
+    { id: "s2-pop", from: "slot2", to: "pop" },
+    { id: "prio-pop", from: "prio", to: "pop", label: "if wait empty" },
+    { id: "pop-active", from: "pop", to: "active" },
+  ]}
+  cases={[
+    {
+      title: "Plain adds: first in, first out",
+      path: "LPUSH 1 ✓ left → LPUSH 5 ✓ left → RPOPLPUSH ✓ takes the right end: job 1 first",
+      summary: "Jobs enter on the left and leave on the right.",
+      steps: [
+        {
+          title: "Job 1 enters on the left",
+          note: "LPUSH bull:orders:wait 1. With one element, index 0 is also the right end.",
+          active: ["lpush", "slot0"],
+          edges: ["l-s0"],
+          subs: { slot0: "\"1\"" },
+        },
+        {
+          title: "Job 5 enters on the left too",
+          note: "LPUSH bull:orders:wait 5 shifts job 1 one place to the right: the list is [\"5\", \"1\"].",
+          active: ["lpush", "slot0", "slot1"],
+          edges: ["l-s0"],
+          subs: { slot0: "\"5\"", slot1: "\"1\"" },
+        },
+        {
+          title: "The worker takes the right end",
+          note: "RPOPLPUSH bull:orders:wait bull:orders:active removes the rightmost id, 1, and pushes it on the active list in one command. Oldest first.",
+          active: ["slot1", "pop", "active"],
+          edges: ["pop-active"],
+          subs: { slot1: "(taken)", active: "[\"1\"]" },
+        },
+      ],
+    },
+    {
+      title: "lifo: true jumps the line",
+      path: "list [5, 1] → RPUSH 4 ✓ right end → RPOPLPUSH ✓ job 4 first, then 1, then 5",
+      summary: "A LIFO job is pushed on the end workers take from.",
+      subs: { slot0: "\"5\"", slot1: "\"1\"" },
+      steps: [
+        {
+          title: "RPUSH on the right",
+          note: "add() with lifo: true runs RPUSH bull:orders:wait 4. The lab read [\"5\", \"1\", \"4\"].",
+          active: ["rpush", "slot2"],
+          edges: ["r-s2"],
+          subs: { slot2: "\"4\"" },
+        },
+        {
+          title: "Job 4 runs before the older jobs",
+          note: "The next RPOPLPUSH takes 4. The run order is 4, 1, 5: LIFO for job 4, FIFO for the rest.",
+          active: ["slot2", "pop", "active"],
+          edges: ["s2-pop", "pop-active"],
+          subs: { slot2: "(taken)", active: "[\"4\"]" },
+        },
+      ],
+    },
+    {
+      title: "A prioritized job waits for an empty wait list",
+      path: "RPOPLPUSH wait ✓ while it has jobs → prioritized ✗ not read · wait ✗ empty → ZPOPMIN prioritized ✓ job 3",
+      summary: "Plain jobs always run before prioritized ones.",
+      subs: { slot0: "\"5\"", slot1: "\"1\"", slot2: "\"4\"" },
+      steps: [
+        {
+          title: "Wait list first",
+          note: "moveToActive-11.lua tries RPOPLPUSH on the wait list first. As long as it returns an id, the prioritized set is not looked at: jobs 4, 1 and 5 run before job 3, whatever its priority.",
+          active: ["slot2", "slot1", "slot0", "pop", "active"],
+          edges: ["s2-pop", "pop-active"],
+          subs: { slot0: "(taken)", slot1: "(taken)", slot2: "(taken)", active: "4, then 1, then 5" },
+        },
+        {
+          title: "Then ZPOPMIN prioritized",
+          note: "When RPOPLPUSH returns nil, the script runs ZPOPMIN bull:orders:prioritized and moves the lowest score (highest priority) to active. Do not mix plain and prioritized jobs in one queue and expect priorities to win: give every job a priority, or none.",
+          active: ["prio", "pop", "active"],
+          edges: ["prio-pop", "pop-active"],
+          subs: { prio: "(empty)", active: "[\"3\"]" },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Pitfall>
+`priority` only orders jobs **inside** the prioritized set. A plain job (no `priority`) never enters that set, and workers drain the wait list before they look at it. A "priority 1" job added to a queue that is also receiving plain jobs can wait behind all of them.
+</Pitfall>
+
+## You can read a queue with redis-cli
+
+Because a queue is just keys, `redis-cli` shows everything a dashboard would:
+
+```bash
+docker exec mq-redis redis-cli --scan --pattern 'bull:orders:*'      # every key of the queue
+docker exec mq-redis redis-cli HGETALL bull:orders:1                  # one job
+docker exec mq-redis redis-cli LRANGE bull:orders:wait 0 -1           # waiting ids, left to right
+docker exec mq-redis redis-cli ZRANGE bull:orders:delayed 0 -1 WITHSCORES
+docker exec mq-redis redis-cli XRANGE bull:orders:events - +          # event history
+```
+
+Read, never write: the keys are kept consistent only because every change goes through BullMQ's scripts. An `LREM` typed by hand can leave a job hash with no state, invisible to every worker.
+
+## Real-world scenario: where did the Lazada orders go?
+
+A brand's stock-sync service reads Lazada order webhooks into a BullMQ queue. One evening, sales report that stock was not reduced for an hour. The dashboard shows "0 waiting", which suggests everything ran. A look at the keys tells a different story: `ZCARD bull:stock-sync:prioritized` returns 3,400. A developer had added `priority: 1` to "urgent" webhooks the week before, while the regular flow kept adding plain jobs, so the urgent jobs only ran in the quiet moments when the wait list was empty. The dashboard was counting only `waiting`. Fix: one rule per queue (every job gets a priority, or none), and alert on `getJobCounts()` totals across `waiting`, `prioritized` and `delayed`, not on one state.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | A job's state is simply which of these keys holds its id |
+| Concept 3 | Each change is one Lua script, which is why there are no half-moved jobs |
+| Concept 4 | The job hash dominates memory: 640 to 1,014 bytes per job |
+| [Session 4 lab](/blogs/message-queues/bullmq/session-4-delays-priorities-schedules/lab) | Delays, priorities and schedules in depth |
+
+## Key takeaways
+
+1. A BullMQ queue is a set of Redis keys `bull:<queue>:*`; there is no BullMQ server.
+2. One job is one hash (`name`, `data`, `opts`, `timestamp` …); one 228-byte order made a 667-byte hash.
+3. `add()` is one Lua script: `INCR` id, `HMSET` hash, push the id to its target, wake workers through the marker, write events.
+4. Plain jobs go to the wait list (LPUSH, taken from the right), delayed jobs to a sorted set scored due time × 4096, prioritized jobs to one scored priority × 2³² + counter.
+5. Workers drain the wait list before the prioritized set.
+6. A custom `jobId` that already exists makes `add()` a silent no-op.
+
+## Check questions
+
+1. Which 6 keys does adding one plain job create, and what type is each?
+2. Why does the delayed score 7356060393459712 divide exactly into the due time by 4096, and what are the low 12 bits for?
+3. Jobs 1 and 5 were added plainly and job 4 with `lifo: true`. In what order do they run, and why?
+4. A queue receives plain jobs all day and a few `priority: 1` jobs. When does a priority job run?
+5. What does `add()` return when the custom `jobId` already exists, and what happens to the new `data`?
+6. Why must you never fix a stuck job by editing its keys with `redis-cli`?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-1-jobs-in-redis/concept-1-the-keys-of-a-queue/answers">Worked answers to Q1–Q6</DeepDive>
