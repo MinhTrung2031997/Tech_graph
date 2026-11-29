@@ -1,0 +1,317 @@
+---
+title: "Lab and session quiz: Bad estimates"
+description: "Add two address columns that follow from country and measure what the independence assumption does to estimates and join plans in PostgreSQL and MySQL; fix it with CREATE STATISTICS and a composite index. Then hide columns behind functions, load 300,000 rows with a status the statistics have never seen, flip a MySQL join order with a histogram, and catch MongoDB's trial picking the wrong index."
+type: "how-to"
+tags: ["query-execution", "statistics", "estimates", "postgresql", "mysql", "mongodb", "lab"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/planner-stats.html#PLANNER-STATS-EXTENDED"
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-statistics.html"
+  - "https://www.mongodb.com/docs/manual/core/query-plans/"
+---
+
+<Tldr>
+Uses the containers and the database `qe` from the [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab): `orders` (1,000,000), `customers` (100,000) and `order_items` (2,000,000) in each engine. This lab adds two columns to `customers`, a few indexes, statistics objects and histograms, and a copy of `orders` named `orders_s` for the load experiment. The quoted results come from database `qe34` on one laptop, with other databases busy on the same servers. Your times will differ, so compare ratios and buffer counts. Estimates move by a few percent between `ANALYZE` runs because each one reads a new random sample.
+</Tldr>
+
+## Setup
+
+```bash
+alias qpg='docker exec -it idx-pg psql -U postgres -d qe'
+alias qmy='docker exec -it idx-mysql mysql -uroot -plab qe'
+alias qmg='docker exec -it idx-mongo mongosh --quiet qe'
+```
+
+**City and currency.** Both follow from `country` (and from `id`, which picks the city inside a country). The three engines get the same values row for row.
+
+```sql
+-- qpg
+ALTER TABLE customers ADD COLUMN city text, ADD COLUMN currency text;
+UPDATE customers SET
+  city = CASE country
+    WHEN 'VN' THEN CASE WHEN id % 10 < 6 THEN 'Ho Chi Minh City' WHEN id % 10 < 9 THEN 'Hanoi' ELSE 'Da Nang' END
+    WHEN 'TH' THEN CASE WHEN id % 10 < 7 THEN 'Bangkok' ELSE 'Chiang Mai' END
+    WHEN 'MY' THEN CASE WHEN id % 10 < 7 THEN 'Kuala Lumpur' ELSE 'Penang' END
+    WHEN 'PH' THEN CASE WHEN id % 10 < 7 THEN 'Manila' ELSE 'Cebu' END
+    ELSE 'Singapore' END,
+  currency = CASE country WHEN 'VN' THEN 'VND' WHEN 'TH' THEN 'THB' WHEN 'SG' THEN 'SGD'
+                          WHEN 'MY' THEN 'MYR' ELSE 'PHP' END;
+VACUUM ANALYZE customers;
+CREATE INDEX orders_customer_id_idx ON orders (customer_id);
+CREATE INDEX order_items_order_id_idx ON order_items (order_id);
+CREATE INDEX orders_created_at_idx ON orders (created_at);       -- if Session 1's was dropped
+-- An identical copy that never gets extended statistics, for side-by-side timing.
+CREATE TABLE customers_plain AS SELECT * FROM customers;
+ALTER TABLE customers_plain ADD PRIMARY KEY (id);
+ANALYZE customers_plain;
+```
+
+```sql
+-- qmy
+ALTER TABLE customers ADD COLUMN city VARCHAR(20), ADD COLUMN currency CHAR(3);
+UPDATE customers SET
+  city = CASE country
+    WHEN 'VN' THEN CASE WHEN id % 10 < 6 THEN 'Ho Chi Minh City' WHEN id % 10 < 9 THEN 'Hanoi' ELSE 'Da Nang' END
+    WHEN 'TH' THEN CASE WHEN id % 10 < 7 THEN 'Bangkok' ELSE 'Chiang Mai' END
+    WHEN 'MY' THEN CASE WHEN id % 10 < 7 THEN 'Kuala Lumpur' ELSE 'Penang' END
+    WHEN 'PH' THEN CASE WHEN id % 10 < 7 THEN 'Manila' ELSE 'Cebu' END
+    ELSE 'Singapore' END,
+  currency = ELT(FIELD(country, 'VN', 'TH', 'SG', 'MY', 'PH'), 'VND', 'THB', 'SGD', 'MYR', 'PHP');
+ANALYZE TABLE customers;
+CREATE INDEX orders_customer_id_idx ON orders (customer_id);
+CREATE INDEX order_items_order_id_idx ON order_items (order_id);
+```
+
+```js
+// qmg
+const k = { $mod: ['$_id', 10] };
+db.customers.updateMany({}, [{ $set: {
+  city: { $switch: { branches: [
+    { case: { $eq: ['$country', 'VN'] }, then: { $cond: [{ $lt: [k, 6] }, 'Ho Chi Minh City', { $cond: [{ $lt: [k, 9] }, 'Hanoi', 'Da Nang'] }] } },
+    { case: { $eq: ['$country', 'TH'] }, then: { $cond: [{ $lt: [k, 7] }, 'Bangkok', 'Chiang Mai'] } },
+    { case: { $eq: ['$country', 'MY'] }, then: { $cond: [{ $lt: [k, 7] }, 'Kuala Lumpur', 'Penang'] } },
+    { case: { $eq: ['$country', 'PH'] }, then: { $cond: [{ $lt: [k, 7] }, 'Manila', 'Cebu'] } } ], default: 'Singapore' } },
+  currency: { $switch: { branches: [
+    { case: { $eq: ['$country', 'VN'] }, then: 'VND' }, { case: { $eq: ['$country', 'TH'] }, then: 'THB' },
+    { case: { $eq: ['$country', 'SG'] }, then: 'SGD' }, { case: { $eq: ['$country', 'MY'] }, then: 'MYR' } ], default: 'PHP' } } } }]);
+db.customers.createIndex({ country: 1 }); db.customers.createIndex({ city: 1 });
+db.orders.createIndex({ status: 1 }); db.orders.createIndex({ created_at: 1 });
+```
+
+Check: `SELECT country, city, currency, count(*) FROM customers GROUP BY 1, 2, 3 ORDER BY 1, 2;` gives 10 rows in each engine. Lab: SG/Singapore 10,050, VN/Ho Chi Minh City 24,075, TH/Bangkok 20,939.
+
+## Extra objects created in this session
+
+| Engine | Object | Used in |
+|---|---|---|
+| PostgreSQL | columns `customers.city`, `customers.currency`; table `customers_plain` | Concept 1 |
+| PostgreSQL | indexes `orders (customer_id)`, `order_items (order_id)`, `orders (created_at)` | Concepts 1–3 |
+| PostgreSQL | statistics `customers_geo`, `customers_geo_mcv`, `orders_month`, `orders_amount2`, `customers_lower_email` | Concepts 1, 2 |
+| PostgreSQL | table `orders_s` (autovacuum off) and `orders_a` | Concept 3 |
+| MySQL | columns `customers.city`, `customers.currency`; index `customers_geo_idx` | Concept 1 |
+| MySQL | indexes `orders (customer_id)`, `order_items (order_id)`; table `orders_s` | Concepts 1, 3 |
+| MySQL | histograms on `customers (country, city, currency, tier)`, `orders (amount)`, `orders_s (status)` | Concepts 1, 3, 4 |
+| MongoDB | indexes `customers { country: 1 }`, `{ city: 1 }`; `orders { status: 1 }`, `{ created_at: 1 }`; collection `orders_s` | Concepts 1, 3, 4 |
+
+## Exercise 1: correlated columns (Concept 1)
+
+```sql
+-- qpg
+SET max_parallel_workers_per_gather = 0;
+EXPLAIN SELECT * FROM customers WHERE country = 'SG' AND city = 'Singapore' AND currency = 'SGD';
+SELECT attname, most_common_vals, most_common_freqs FROM pg_stats
+WHERE tablename = 'customers' AND attname IN ('country', 'city', 'currency');
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT count(*), sum(i.price * i.qty)
+FROM customers c JOIN orders o ON o.customer_id = c.id JOIN order_items i ON i.order_id = o.id
+WHERE c.country = 'SG' AND c.city = 'Singapore' AND c.currency = 'SGD';
+CREATE STATISTICS customers_geo (dependencies) ON country, city, currency FROM customers;
+ANALYZE customers;
+-- repeat both EXPLAINs; then compare with the same join on customers_plain
+SELECT dependencies FROM pg_stats_ext WHERE statistics_name = 'customers_geo';
+EXPLAIN SELECT * FROM customers WHERE country = 'TH' AND city = 'Hanoi';
+CREATE STATISTICS customers_geo_mcv (mcv, ndistinct) ON country, city FROM customers;
+ANALYZE customers;
+EXPLAIN SELECT * FROM customers WHERE country = 'TH' AND city = 'Hanoi';
+EXPLAIN SELECT country, city, count(*) FROM customers GROUP BY 1, 2;
+EXPLAIN SELECT * FROM customers WHERE country = 'SG' AND city = 'Singapore' AND currency = 'SGD';  -- again
+```
+
+Lab: 94 estimated for 10,050; nested loops, 535,198 buffers, median 466 ms (7 runs); with `dependencies` 10,123, two hash joins, 28,877 buffers, median 239 ms. TH + Hanoi: 3,528, then 11,757, then 1 with MCV. GROUP BY: 50 groups, 10 with `ndistinct`. The last EXPLAIN, with both objects present: **963**. Replace the two objects with one `(mcv)` object on all three columns and the two queries give 9,997 and 1.
+
+```sql
+-- qmy
+EXPLAIN FORMAT=TREE SELECT * FROM customers WHERE country = 'SG' AND city = 'Singapore' AND currency = 'SGD';
+ANALYZE TABLE customers UPDATE HISTOGRAM ON country, city, currency WITH 32 BUCKETS;
+-- repeat; then:
+CREATE INDEX customers_geo_idx ON customers (country, city, currency);
+EXPLAIN FORMAT=TREE SELECT * FROM customers WHERE country = 'SG' AND city = 'Singapore' AND currency = 'SGD';
+EXPLAIN FORMAT=TREE SELECT * FROM customers WHERE country = 'TH' AND city = 'Hanoi';
+```
+
+Lab: 99.4, then 95.6 with histograms, then 18,940 from the index dive; TH + Hanoi 1.
+
+```js
+// qmg
+db.customers.find({ country: 'TH', city: 'Hanoi' }).explain('allPlansExecution').executionStats.allPlansExecution
+  .map(p => [JSON.stringify(p.executionStages).match(/"indexName":"(\w+)"/)?.[1], p.executionStages.works, p.nReturned])
+```
+
+Lab: `city_1` reached EOF after 12,022 keys and won; `country_1` was still running (29,839 TH keys).
+
+## Exercise 2: functions, expressions and LIKE (Concept 2)
+
+```sql
+-- qpg
+SET max_parallel_workers_per_gather = 0;
+EXPLAIN SELECT * FROM orders WHERE date_trunc('day', created_at) = '2025-06-01';
+EXPLAIN SELECT * FROM orders WHERE date_trunc('month', created_at) = '2025-03-01';
+EXPLAIN SELECT * FROM orders WHERE amount * 2 > 900;
+EXPLAIN (ANALYZE, BUFFERS) SELECT count(*), sum(i.price * i.qty)
+FROM orders o JOIN order_items i ON i.order_id = o.id
+WHERE date_trunc('month', o.created_at) = '2025-03-01';
+CREATE STATISTICS orders_month ON (date_trunc('month', created_at)) FROM orders;
+CREATE STATISTICS orders_amount2 ON (amount * 2) FROM orders;
+CREATE STATISTICS customers_lower_email ON (lower(email)) FROM customers;
+ANALYZE orders; ANALYZE customers;
+-- repeat; then the LIKE estimates:
+EXPLAIN SELECT * FROM customers WHERE email LIKE '%42@%';
+ALTER TABLE customers ALTER COLUMN email SET STATISTICS 50; ANALYZE customers;
+EXPLAIN SELECT * FROM customers WHERE email LIKE '%42@%';
+ALTER TABLE customers ALTER COLUMN email SET STATISTICS -1; ANALYZE customers;
+```
+
+Lab: 5,000 for the day (2,740) and for the month (84,932); 333,333 for `amount * 2 > 900` (99,585). The month join: nested loop, 349,830 buffers, median 177 ms; with expression statistics 83,633 (a later re-check: 84,800), hash join, 26,769 buffers, median 243 ms on a warm cache. LIKE: 1,010 with target 100, 1,960 with target 50.
+
+```sql
+-- qmy
+EXPLAIN ANALYZE SELECT count(*), sum(o.amount) FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE DATE(o.created_at) = '2025-06-01' AND c.tier = 'gold';
+CREATE INDEX orders_day_idx ON orders ((CAST(created_at AS DATE)));
+-- repeat, then DROP INDEX orders_day_idx ON orders;
+```
+
+Lab: `filtered` 100, customers first, 196 ms; with the functional index orders first, 3.6–3.8 ms.
+
+```js
+// qmg
+const t = f => { const a = []; for (let i = 0; i < 5; i++) { const s = Date.now(); f(); a.push(Date.now() - s); } return a.sort((x, y) => x - y)[2]; };
+print(t(() => db.orders.countDocuments({ $expr: { $eq: [{ $dateTrunc: { date: '$created_at', unit: 'month' } }, ISODate('2025-03-01')] } })));
+print(t(() => db.orders.countDocuments({ created_at: { $gte: ISODate('2025-03-01'), $lt: ISODate('2025-04-01') } })));
+```
+
+Lab: 302 ms (COLLSCAN of 1,000,000) vs 6 ms (84,932 index keys).
+
+## Exercise 3: stale statistics (Concept 3)
+
+**PostgreSQL.** `orders_s` keeps autovacuum off so the stale moment lasts; `orders_a` has it on.
+
+```sql
+-- qpg
+CREATE TABLE orders_s (LIKE orders) WITH (autovacuum_enabled = off);
+INSERT INTO orders_s SELECT * FROM orders;
+ALTER TABLE orders_s ADD PRIMARY KEY (id);
+CREATE INDEX orders_s_status_idx ON orders_s (status);
+CREATE INDEX orders_s_customer_id_idx ON orders_s (customer_id);
+ANALYZE orders_s;
+CREATE TABLE orders_a (LIKE orders);
+INSERT INTO orders_a SELECT * FROM orders;
+ALTER TABLE orders_a ADD PRIMARY KEY (id);
+CREATE INDEX orders_a_customer_id_idx ON orders_a (customer_id);
+ANALYZE orders_a;
+-- the load (Concept 3), into orders_s and then into orders_a:
+INSERT INTO orders_s
+SELECT g, 1 + (hashint4(g) & 2147483647) % 100000, 'refunded', 'app', 'SKU-000001', 10.00,
+       timestamptz '2026-01-01' + (g - 1000000) * interval '1 second'
+FROM generate_series(1000001, 1300000) g;
+SET max_parallel_workers_per_gather = 0;
+EXPLAIN (ANALYZE, BUFFERS) SELECT c.country, count(*), sum(o.amount)
+FROM orders_s o JOIN customers c ON c.id = o.customer_id WHERE o.status = 'refunded' GROUP BY c.country;
+ANALYZE orders_s;
+-- repeat the EXPLAIN; for orders_a, poll:
+SELECT n_mod_since_analyze, last_autoanalyze FROM pg_stat_user_tables WHERE relname = 'orders_a';
+```
+
+Lab: estimate 1, nested loop, `Sort Method: external merge  Disk: 5304kB`, 1,203,332 buffers, median 310 ms; after `ANALYZE` 298,480, hash join, 5,440 buffers, median 89 ms. A re-run in a rolled-back transaction gave the same plan shapes: 1,203,332 buffers and 318 ms, then 298,783 and 83 ms. `orders_a` was auto-analyzed 33 s after the load.
+
+```sql
+-- qmy
+CREATE TABLE orders_s LIKE orders;
+DROP INDEX orders_status_idx ON orders_s; DROP INDEX orders_created_at_idx ON orders_s;  -- if present
+INSERT INTO orders_s SELECT * FROM orders;
+ANALYZE TABLE orders_s UPDATE HISTOGRAM ON status WITH 16 BUCKETS;
+SET SESSION cte_max_recursion_depth = 1000;
+INSERT INTO orders_s
+WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 999),
+     nums AS (SELECT 1000001 + a.n * 1000 + b.n AS g FROM seq a CROSS JOIN seq b WHERE a.n < 300)
+SELECT g, 1 + (g * 2654435761) % 100000, 'refunded', 'app', 'SKU-000001', 10.00, TIMESTAMP '2026-01-01 00:00:00' FROM nums;
+EXPLAIN SELECT * FROM orders_s WHERE status = 'refunded';      -- now, and again after 20 s
+CREATE INDEX orders_s_status_idx ON orders_s (status);
+EXPLAIN SELECT * FROM orders_s WHERE status = 'refunded';
+```
+
+Lab: row count 300,022 right after the load, 1,294,601 about 20 s later; `filtered` stayed 0.10% (histogram); with the index the dive estimated 628,368.
+
+```js
+// qmg
+db.orders.aggregate([{ $out: 'orders_s' }]);
+db.orders_s.createIndex({ status: 1 }); db.orders_s.createIndex({ customer_id: 1 });
+const q = { status: 'refunded', customer_id: { $lte: 1000 } };
+db.orders_s.find(q).explain('allPlansExecution');                 // before the load
+const docs = []; for (let g = 1000001; g <= 1300000; g++) docs.push({ _id: g, customer_id: 1 + (g * 7919) % 100000,
+  status: 'refunded', channel: 'app', sku: 'SKU-000001', amount: 10, created_at: new Date(Date.UTC(2026, 0, 1) + (g - 1000000) * 1000) });
+db.orders_s.insertMany(docs, { ordered: false });
+db.orders_s.getPlanCache().clear();
+db.orders_s.find(q).explain('allPlansExecution');                 // after
+```
+
+Lab: before, `status_1` reached EOF after 1 work; after, `customer_id_1` won (101 results in 441 works): 13,000 keys, median 18 ms, against 300,000 keys and 100 ms with `hint({ status: 1 })`.
+
+## Exercise 4: histograms and trials (Concept 4)
+
+```sql
+-- qmy
+SELECT tier, count(*) FROM customers GROUP BY tier;
+EXPLAIN ANALYZE SELECT count(*), sum(o.amount) FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE o.amount < 0.50 AND c.tier = 'basic';
+ANALYZE TABLE customers UPDATE HISTOGRAM ON tier WITH 8 BUCKETS;
+-- repeat 5 times, alternating with the rejected order:
+EXPLAIN ANALYZE SELECT count(*), sum(o.amount) FROM customers c STRAIGHT_JOIN orders o ON c.id = o.customer_id
+WHERE o.amount < 0.50 AND c.tier = 'basic';
+ANALYZE TABLE orders UPDATE HISTOGRAM ON amount WITH 64 BUCKETS;
+EXPLAIN FORMAT=TREE SELECT count(*), sum(o.amount) FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE o.amount < 0.50 AND c.tier = 'basic';
+```
+
+Lab: no histogram 9,942 estimated, customers first, 662–889 ms; with the `tier` histogram 74,846, orders first (cost 241,873 vs 296,151), median 97 ms against 769 ms for the forced customers-first order; adding the `amount` histogram: 1,005 orders estimated, same plan.
+
+```js
+// qmg
+const day = d => ({ status: 'paid', created_at: { $gte: ISODate(d), $lt: new Date(ISODate(d).getTime() + 86400000) } });
+for (const d of ['2025-01-01', '2025-01-05']) {
+  db.orders.getPlanCache().clear();
+  const e = db.orders.find(day(d)).explain('allPlansExecution');
+  print(d, e.executionStats.totalKeysExamined, JSON.stringify(e.executionStats.allPlansExecution.map(p =>
+    [JSON.stringify(p.executionStages).match(/"indexName":"(\w+)"/)[1], p.executionStages.works, p.nReturned, p.score])));
+}
+db.orders.createIndex({ status: 1, created_at: 1 });
+// repeat for 2025-01-01, then: db.orders.dropIndex({ status: 1, created_at: 1 })
+```
+
+Lab: 1 January `status_1` 101 in 101 works (score 2.0002) beat `created_at_1` 35 in 101 (1.3467), then read 350,000 keys (median 138 ms); 5 January `created_at_1` won with 2,740 keys (3 ms). With the compound index: 959 keys, median 3 ms.
+
+## Reset
+
+Keep the base data. Drop what this session added:
+
+```sql
+-- qpg
+DROP TABLE orders_s, orders_a, customers_plain;
+DROP STATISTICS customers_geo, customers_geo_mcv, orders_month, orders_amount2, customers_lower_email;
+ANALYZE customers; ANALYZE orders;
+-- qmy
+DROP TABLE orders_s; DROP INDEX customers_geo_idx ON customers;
+ANALYZE TABLE customers DROP HISTOGRAM ON country, city, currency, tier;
+ANALYZE TABLE orders DROP HISTOGRAM ON amount;
+```
+
+```js
+// qmg
+db.orders_s.drop(); db.customers.dropIndex('country_1'); db.customers.dropIndex('city_1');
+db.orders.getPlanCache().clear();
+```
+
+Session 4 uses the `city` and `currency` columns and the indexes on `orders (customer_id)`, `order_items (order_id)` and `orders (created_at)`: keep them.
+
+## Session quiz
+
+1. A query filters on three columns that each keep 10% of the rows and all describe the same customers. What does PostgreSQL estimate without extended statistics, and why?
+2. Which kind of extended statistics fixes a redundant filter, which fixes a contradiction, and which fixes a multi-column `GROUP BY`? What went wrong when two objects overlapped?
+3. Why did PostgreSQL estimate 5,000 rows both for one day and for one month, and what are three ways to fix it?
+4. MySQL's EXPLAIN shows `filtered: 100.00` for `DATE(created_at) = '2025-06-01'`. What does that mean, and what did a functional index change?
+5. Right after loading 300,000 rows with a new status, PostgreSQL estimated 1 row. Why exactly 1, and what did the wrong estimate cost?
+6. Which MySQL statistics refreshed by themselves after the load, which did not, and which estimate source was always current?
+7. A MySQL join drove from the wrong table because of a 10% guess. Which histogram fixed it, and why did a histogram on the other filter column not settle the plan?
+8. Why did MongoDB's trial pick the right index for 5 January and the wrong one for 1 January, and what fixed it for every day?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-3-bad-estimates/lab/answers">Answers to the session quiz</DeepDive>

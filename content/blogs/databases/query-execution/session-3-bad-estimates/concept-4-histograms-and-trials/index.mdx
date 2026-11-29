@@ -1,0 +1,292 @@
+---
+title: "Concept 4: MySQL histograms and MongoDB's misled trial"
+description: "MySQL guesses 10% for an equality on a column with no index and no histogram. For tier = 'basic' (75% of customers) it expected 9,942 customers, drove the join from customers and made 75,253 index lookups (662–889 ms). A histogram on tier gave 74,846, flipped the join to scan orders first, and the query took a median 97 ms. MongoDB has no estimates to fix, but its trial only sees the first keys of each plan: for orders paid on 1 January the status index produced 101 matches in 101 works, won, and then read 350,000 keys (median 138 ms) where the date index needed 2,740 (3 ms). A compound index ended it."
+type: "concept"
+tags: ["query-planner", "statistics", "histograms", "plan-selection", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-statistics.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/analyze-table.html#analyze-table-histogram-statistics-analysis"
+  - "https://dev.mysql.com/doc/refman/8.4/en/explain-output.html#explain_filtered"
+  - "https://www.mongodb.com/docs/manual/core/query-plans/"
+  - "https://www.mongodb.com/docs/manual/reference/explain-results/"
+---
+
+<Tldr>
+Concepts 1–3 were mostly about PostgreSQL. This concept looks at how the other two engines get it wrong. **MySQL** has no statistics at all for a column that has no index and no histogram, so it uses a fixed guess: 10% for an equality. `customers.tier = 'basic'` actually keeps **75%** of customers. MySQL expected **9,942** customers, started the join from `customers` and made **75,253** index lookups into `orders` (**662–889 ms**). After `ANALYZE TABLE customers UPDATE HISTOGRAM ON tier`, the estimate became **74,846**. The customers-first plan now cost 296,151 against 241,873 for scanning `orders` first, the join order flipped, and the query took a median **97 ms**. **MongoDB** keeps no statistics. It picks a plan by a short **trial**, and the trial only sees the first keys each plan reads. For `status: 'paid'` on **1 January** the `status_1` index happened to return 1 January orders first: 101 matches in 101 works. It won the trial and then read **350,000** keys (median **138 ms**), where `created_at_1` needed **2,740** (3 ms). For any other day the trial chose correctly. A compound index `{ status: 1, created_at: 1 }` removed the trap: 959 keys, 3 ms.
+</Tldr>
+
+## Two ways to be wrong
+
+| Term | Meaning |
+|---|---|
+| Fixed guess | MySQL's selectivity for a condition on a column with no index and no histogram: 10% for `=` (Concept 1) |
+| Histogram | `ANALYZE TABLE t UPDATE HISTOGRAM ON col WITH n BUCKETS`: value frequencies for one column, stored in the data dictionary, never refreshed automatically (Concept 3) |
+| Join order | Which table the nested loop reads first (the driving or outer table) and which one it looks up per row |
+| `STRAIGHT_JOIN` | MySQL join that forces the left table to be read first; used here to time the plan the optimizer rejected |
+| Trial period | MongoDB runs each candidate plan in turns until one returns 101 documents or reaches the end of its keys (Session 1) |
+| Works / score | A unit of work in the trial, and the ranking computed from results per work |
+| **✓ / ✗** | Estimate (or trial result) close to / far from what the full query really does |
+
+All numbers are from database `qe34` on one laptop, with other databases busy on the same servers. Times are best read as ranges and medians. MySQL customers: 75,253 `basic`, 19,835 `silver`, 4,912 `gold`. Orders with `amount < 0.50`: 1,000.
+
+## MySQL InnoDB
+
+The query: orders under 0.50 from basic-tier customers. `orders` has an index on `customer_id`. `orders.amount` and `customers.tier` have no index.
+
+```sql
+SELECT count(*), sum(o.amount)
+FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE o.amount < 0.50 AND c.tier = 'basic';
+```
+
+MySQL can start from either table:
+
+| Join order | What it does |
+|---|---|
+| customers first | Scan 100,000 customers, keep the basic ones, look up each one's orders in `orders_customer_id_idx` (about 10 each) |
+| orders first | Scan 1,000,000 orders, keep the 1,000 under 0.50, look up each one's customer by primary key |
+
+<Flow
+  title="MySQL: the tier estimate decides which table drives the join"
+  height={400}
+  nodes={[
+    { id: 'q', label: "c.tier = 'basic'", sub: 'no index on tier', x: 20, y: 20, w: 240 },
+    { id: 'guess', label: 'Fixed guess', sub: '10% for =', x: 290, y: 20, w: 220 },
+    { id: 'hist', label: 'Histogram on tier', sub: 'ANALYZE … UPDATE HISTOGRAM', x: 560, y: 20, w: 220 },
+    { id: 'est', label: 'Customers estimate', sub: 'rows after the filter', x: 290, y: 160, w: 220 },
+    { id: 'cf', label: 'customers first', sub: 'lookup orders per customer', x: 20, y: 300, w: 240 },
+    { id: 'of', label: 'orders first', sub: 'scan, lookup customer', x: 560, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-guess', from: 'q', to: 'guess' },
+    { id: 'guess-hist', from: 'guess', to: 'hist' },
+    { id: 'guess-est', from: 'guess', to: 'est', label: '10%' },
+    { id: 'hist-est', from: 'hist', to: 'est' },
+    { id: 'est-cf', from: 'est', to: 'cf' },
+    { id: 'est-of', from: 'est', to: 'of' },
+  ]}
+  cases={[
+    {
+      title: 'No histogram',
+      path: 'fixed guess ✗ 9,942 basic (real 75,253) → customers first ✗ 75,253 lookups, 662–889 ms',
+      summary: 'Ten percent of customers looks like a small outer table.',
+      steps: [
+        {
+          title: 'The guess',
+          note: 'EXPLAIN FORMAT=TREE: Filter (c.tier = basic) rows=9942 over a table scan of 99,416. That is 10%. The real share is 75%.',
+          active: ['q', 'guess', 'est'],
+          edges: ['q-guess', 'guess-est'],
+          subs: { est: '✗ 9,942 (real 75,253)' },
+        },
+        {
+          title: 'Customers drive the join',
+          note: 'For 9,942 customers, about 10 index lookups each (cost 64,096) looks cheaper than scanning 1,000,000 orders. EXPLAIN ANALYZE: 75,253 loops of the index lookup, 10 orders each, 720 rows out. 662–889 ms over 3 runs.',
+          active: ['est', 'cf'],
+          edges: ['est-cf'],
+          subs: { cf: '✗ 75,253 lookups' },
+        },
+      ],
+    },
+    {
+      title: 'Histogram on tier',
+      path: 'histogram ✓ 74,846 → customers first ✗ cost 296,151 → orders first ✓ cost 241,873, median 97 ms',
+      summary: 'Same data, same indexes: the right count makes the other order cheaper.',
+      steps: [
+        {
+          title: 'Build the histogram',
+          note: 'Three values fit in 8 buckets, so MySQL builds a singleton histogram: one entry per value with its cumulative frequency (basic 0.7527). The estimate becomes 74,846.',
+          code: 'ANALYZE TABLE customers UPDATE HISTOGRAM ON tier WITH 8 BUCKETS;',
+          active: ['q', 'guess', 'hist', 'est'],
+          edges: ['q-guess', 'guess-hist', 'hist-est'],
+          subs: { hist: '✓ basic 0.75', est: '✓ 74,846' },
+        },
+        {
+          title: 'Customers first is now expensive',
+          note: 'Forced with STRAIGHT_JOIN, the customers-first plan costs 296,151 and takes 652–1,114 ms (median 769, 5 runs).',
+          active: ['est', 'cf'],
+          edges: ['est-cf'],
+          subs: { cf: '✗ cost 296,151, 769 ms' },
+        },
+        {
+          title: 'Orders drive the join',
+          note: 'Chosen plan, cost 241,873: table scan of orders, filter amount < 0.50 (1,000 rows), primary-key lookup of the customer, filter tier. 83–146 ms, median 97 over 5 runs, alternating with the forced plan.',
+          active: ['est', 'of'],
+          edges: ['est-of'],
+          subs: { of: '✓ 1,000 lookups, 97 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Statistics | Customers estimate (real 75,253) | Orders estimate (real 1,000) | Join order | Time |
+|---|---|---|---|---|
+| none | ✗ 9,942 | ✗ 332,004 (33% guess for `<`) | customers first | 662–889 ms (3 runs) |
+| histogram on `tier` | ✓ 74,846 | ✗ 332,004 | orders first | median 97 ms (83–146) |
+| histograms on `tier` and `amount` (64 buckets) | ✓ 74,846 | ✓ 1,005 | orders first, cost 101,104 | same plan |
+
+Which histogram fixes a plan depends on which wrong number decided it. Here the deciding number was how many customers drive the loop. The histogram on `tier` corrected it and opened a clear gap: 296,151 against 241,873. A histogram on `amount` **alone** corrected the other side instead, and left the two orders almost level: customers-first 103,330, orders-first 104,616. Across repeated EXPLAINs the choice went both ways. MySQL costs also drift with what is in the buffer pool (Session 1): the no-histogram customers-first plan cost 64,096 in one run and 106,583 in a later one. A plan that depends on a near-tie is not fixed.
+
+## MongoDB
+
+MongoDB has no statistics to fix. When several indexes could answer a query, it runs each candidate for a short trial and keeps the one that returned the most documents per unit of work. The trial ends when a plan has returned **101** documents or has read all its keys. Whatever happens in those first keys decides the plan for the whole query.
+
+The query: paid orders on one day, with single-field indexes `{ status: 1 }` and `{ created_at: 1 }`.
+
+```js
+db.orders.find({ status: 'paid',
+  created_at: { $gte: ISODate('2025-01-05'), $lt: ISODate('2025-01-06') } })
+```
+
+The trap: `status_1` stores the 350,000 `paid` keys in record order, which is insertion order, which is `created_at` order. Its first keys are 1 January orders.
+
+<Flow
+  title="MongoDB: what the first 101 keys of each plan say"
+  height={400}
+  nodes={[
+    { id: 'q', label: 'paid, one day', sub: 'status + created_at', x: 20, y: 20, w: 220 },
+    { id: 'ps', label: 'Plan A: status_1', sub: '350,000 paid keys', x: 290, y: 20, w: 220 },
+    { id: 'pc', label: 'Plan B: created_at_1', sub: '2,740 keys per day', x: 560, y: 20, w: 220 },
+    { id: 'trial', label: 'Trial', sub: '101 results or EOF', x: 290, y: 160, w: 220 },
+    { id: 'win', label: 'Winning plan', sub: 'runs to the end', x: 290, y: 300, w: 220 },
+    { id: 'fix', label: 'status_1_created_at_1', sub: 'compound index', x: 560, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-ps', from: 'q', to: 'ps' },
+    { id: 'ps-pc', from: 'ps', to: 'pc' },
+    { id: 'ps-trial', from: 'ps', to: 'trial' },
+    { id: 'pc-trial', from: 'pc', to: 'trial' },
+    { id: 'trial-win', from: 'trial', to: 'win' },
+    { id: 'win-fix', from: 'win', to: 'fix' },
+  ]}
+  cases={[
+    {
+      title: '5 January (the trial is right)',
+      path: 'status_1 ✗ 0 results in 289 works → created_at_1 ✓ 101 in 289 → 2,740 keys, 3 ms',
+      summary: "The status index's first keys are from 1 January, so they match nothing.",
+      steps: [
+        {
+          title: 'Run both plans',
+          note: 'created_at_1 reaches 101 paid orders after 289 works (35% of a day is paid). status_1 walks the earliest paid keys, all from 1 January, and matches none.',
+          active: ['q', 'ps', 'pc', 'trial'],
+          edges: ['q-ps', 'ps-pc', 'ps-trial', 'pc-trial'],
+          subs: { ps: '✗ 0 in 289 works', pc: '✓ 101 in 289 works' },
+        },
+        {
+          title: 'created_at_1 wins',
+          note: 'Scores 1.3497 against 1.0002. Full query: 2,740 keys and documents, 959 returned. 3–5 ms, median 3 over 5 runs (plan cache cleared before each).',
+          active: ['trial', 'win'],
+          edges: ['trial-win'],
+          subs: { win: '✓ 2,740 keys, 3 ms' },
+        },
+      ],
+    },
+    {
+      title: '1 January (the trial is misled)',
+      path: 'status_1 ✓ 101 in 101 works → created_at_1 ✗ 35 in 101 → status_1 wins ✗ 350,000 keys, 138 ms',
+      summary: 'The first 101 paid keys are exactly the rows the query wants; the next 349,000 are not.',
+      steps: [
+        {
+          title: 'A perfect start',
+          note: 'Every one of the first 101 paid keys is a 1 January order, so status_1 returns 101 documents in 101 works. created_at_1 returns 35 in 101 works (only 35% are paid).',
+          code: "db.orders.find({ status: 'paid', created_at: { $gte: ISODate('2025-01-01'), $lt: ISODate('2025-01-02') } })\n  .explain('allPlansExecution')",
+          active: ['q', 'ps', 'pc', 'trial'],
+          edges: ['q-ps', 'ps-pc', 'ps-trial', 'pc-trial'],
+          subs: { ps: '✓ 101 in 101 works', pc: '✗ 35 in 101 works' },
+        },
+        {
+          title: 'status_1 runs to the end',
+          note: 'Scores 2.0002 against 1.3467. The index has no bounds on created_at, so it reads all 350,000 paid keys and fetches every document to check the date: 959 returned. 131–140 ms, median 138 over 5 runs. With hint({ created_at: 1 }): 2,740 keys, median 3 ms.',
+          active: ['trial', 'win'],
+          edges: ['trial-win'],
+          subs: { win: '✗ 350,000 keys, 138 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Compound index',
+      path: 'status_1_created_at_1 ✓ bounds on both fields → 959 keys for 959 documents, 3 ms',
+      summary: 'Give the query an index whose bounds stop at the end of the day.',
+      steps: [
+        {
+          title: 'Add the index',
+          note: 'Three candidates in the trial. The compound index and status_1 both score 2.0002; the compound index won the tie.',
+          code: 'db.orders.createIndex({ status: 1, created_at: 1 })',
+          active: ['q', 'ps', 'pc', 'trial', 'fix'],
+          edges: ['q-ps', 'ps-pc', 'ps-trial', 'pc-trial'],
+          subs: { fix: '✓ ties at 101 in 101' },
+        },
+        {
+          title: 'Bounded on both fields',
+          note: 'Index bounds status [paid, paid], created_at [1 Jan, 2 Jan): 959 keys, 959 documents. 2–4 ms, median 3 over 5 runs with a new trial each time.',
+          active: ['trial', 'win', 'fix'],
+          edges: ['trial-win', 'win-fix'],
+          subs: { win: '✓ 959 keys', fix: '✓ 3 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Day | Trial winner | Keys examined | Time (median of 5) |
+|---|---|---|---|
+| 5 January | ✓ `created_at_1` | 2,740 | 3 ms |
+| 1 June | ✓ `created_at_1` | 2,740 | 2 ms (explain, one run) |
+| 1 January | ✗ `status_1` | 350,000 | 138 ms |
+| 1 January, `hint({ created_at: 1 })` | forced | 2,740 | 3 ms |
+| 1 January, with `{ status: 1, created_at: 1 }` | ✓ compound | 959 | 3 ms |
+
+The plan cache makes this worse or better depending on which day runs first. The wrong plan cached for 1 January was replaced on the next 5 January query, which replanned and ran in 4 ms. A plan cached from 5 January served 1 January in 2 ms. [Session 5](/blogs/databases/query-execution/session-5-plan-caching/concept-4-mongodb-plan-cache) measures that in detail.
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Column with no index | statistics from `ANALYZE` anyway | fixed guess (10% for `=`, 33% for `<`) unless a histogram exists | not relevant: no estimates |
+| What can mislead the choice | correlated filters, expressions, stale snapshot (Concepts 1–3) | guesses, per-column histograms that are stale or multiplied | an unrepresentative first part of each plan in the trial |
+| Measured here | — | 9,942 for 75,253: customers-first, 662–889 ms | `status_1` won for 1 January: 350,000 keys, 138 ms |
+| Fix | `ANALYZE`, `CREATE STATISTICS` | histogram on the column whose guess decided the plan: median 97 ms | compound index (or `hint`): 959 keys, 3 ms |
+
+<Pitfall>
+A MySQL histogram is a snapshot that nothing refreshes (Concept 3). It fixes today's plan and can break next quarter's: if `basic` drops to 5% after a re-tiering, the histogram still says 75%. Rebuild histograms in the same job that changes the data, and keep them on columns that decide plans, not on every column. In MongoDB, testing one representative value is not enough: the misled trial showed up only for the first day of the data.
+</Pitfall>
+
+## Real-world scenario: two reports that are slow only sometimes
+
+A CRM report joins orders to customers filtered by a loyalty tier that has no index. It is fast for `gold` and slow for `basic`, because MySQL guesses 10% for both. A histogram on the tier column fixes the join order for every tier in one statement. In MongoDB, a "paid orders per day" backfill is fast for every day except the first days of the data set, where the status index's first keys happen to match. Those days take about 45 times longer and also leave a bad plan in the cache for the next query.
+
+| Fix | Effect in the lab |
+|---|---|
+| MySQL: `UPDATE HISTOGRAM ON tier` | 9,942 → 74,846; orders-first; 662–889 ms → median 97 ms |
+| MongoDB: compound `{ status: 1, created_at: 1 }` | 350,000 → 959 keys; 138 → 3 ms |
+| MongoDB: `hint({ created_at: 1 })` in the backfill job | 2,740 keys, 3 ms, no trial |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) | The dataset and containers |
+| [Concept 1](/blogs/databases/query-execution/session-3-bad-estimates/concept-1-correlated-columns) | MySQL's 10% guesses and why histograms do not fix correlation |
+| [Concept 3](/blogs/databases/query-execution/session-3-bad-estimates/concept-3-stale-statistics) | Histograms are never refreshed automatically |
+| [Session 4: join order](/blogs/databases/query-execution/session-4-join-planning/concept-1-join-order-search) | How the optimizer searches join orders once it has the row counts |
+| [Session 5: MongoDB plan cache](/blogs/databases/query-execution/session-5-plan-caching/concept-4-mongodb-plan-cache) | What happens after the trial picked a plan |
+
+## Key takeaways
+
+1. MySQL's fixed 10% guess for `tier = 'basic'` (real 75%) made customers drive the join: 75,253 index lookups, 662–889 ms.
+2. A histogram on that column gave 74,846, made the customers-first plan cost 296,151 against 241,873 and flipped the order: median 97 ms.
+3. Put histograms on the column whose wrong estimate decided the plan; a histogram on `amount` alone left the two orders within 2% of each other, and the choice flipped between runs.
+4. MongoDB's trial judged `status_1` by its first 101 keys. For 1 January those were perfect matches, and the full run read 350,000 keys (138 ms) instead of 2,740 (3 ms).
+5. A compound index with bounds on both fields (959 keys) removes the dependence on what the trial happens to see first.
+
+## Check questions
+
+1. Where did MySQL's estimate of 9,942 basic customers come from?
+2. Why did 9,942 customers make the customers-first plan look cheap, and what did it really do?
+3. Why did the histogram on `tier` settle the join order while a histogram on `amount` alone did not?
+4. Why did `status_1` win MongoDB's trial for 1 January but lose it for 5 January?
+5. Why does a compound `{ status: 1, created_at: 1 }` index fix the problem, when two single-field indexes did not?
+6. Name one risk of fixing a MySQL plan with a histogram.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-3-bad-estimates/concept-4-histograms-and-trials/answers">Worked answers to Q1–Q6</DeepDive>

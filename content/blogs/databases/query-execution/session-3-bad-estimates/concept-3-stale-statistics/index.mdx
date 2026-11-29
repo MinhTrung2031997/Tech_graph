@@ -1,0 +1,346 @@
+---
+title: "Concept 3: Stale statistics after a big load"
+description: "Statistics are a snapshot taken by ANALYZE. Load 300,000 orders with a status the snapshot has never seen and PostgreSQL estimates 1 row: nested loop, a sort that spills to disk, 1.2 million buffers, median 310 ms. After ANALYZE: 298,480 estimated, hash join, 5,440 buffers, 89 ms. Autovacuum analyzed the table 33 s after the load. MySQL's table row count lagged (22 rows right after loading 1 million) and its histogram never updates by itself: 0.10% for 300,000 of 1.3 million rows. An index dive on the status column saw the new rows at once. MongoDB has no statistics: its trial re-plans with the current data and switched index after the load."
+type: "concept"
+tags: ["query-planner", "statistics", "analyze", "autovacuum", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/routine-vacuuming.html#VACUUM-FOR-STATISTICS"
+  - "https://www.postgresql.org/docs/17/runtime-config-autovacuum.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-persistent-stats.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-statistics.html"
+  - "https://www.mongodb.com/docs/manual/core/query-plans/"
+---
+
+<Tldr>
+Statistics are a **snapshot**: `ANALYZE` samples the table and stores what it saw. After a big load the snapshot describes yesterday's table. In the lab, 300,000 orders with a new status `refunded` were added to a 1,000,000-row copy of `orders`. **PostgreSQL** estimated **1** row for them: an index scan, a nested loop into `customers` 300,000 times, and a sort that expected 1 row and **spilled 5.3 MB to disk**: **1.2 million buffers**, median **310 ms**. After `ANALYZE`: 298,480 estimated, a hash join, **5,440 buffers**, **89 ms**. With autovacuum on, the table was analyzed **33 s** after the load. **MySQL**'s table statistics lagged too (22 rows right after loading 1,000,000, correct about 20 s later), and its **histograms never refresh on their own**: `refunded` stayed at 0.10%. An **index dive** on `status` saw the new rows immediately. **MongoDB** has no statistics to go stale: the trial ran on the new data and switched from `status_1` (300,000 keys, 100 ms) to `customer_id_1` (13,000 keys, 18 ms).
+</Tldr>
+
+## How each engine learns about new data
+
+| Term | Meaning |
+|---|---|
+| `ANALYZE` | Samples rows (300 × statistics target, 30,000 by default) and rewrites `pg_statistic` / InnoDB stats |
+| Autovacuum analyze | PostgreSQL runs ANALYZE on a table after `autovacuum_analyze_threshold` (50) + `autovacuum_analyze_scale_factor` (0.1) × rows have changed, checked every `autovacuum_naptime` (1 min) |
+| `n_mod_since_analyze` | Rows changed since the last analyze (`pg_stat_user_tables`) |
+| InnoDB persistent stats | Row count and index cardinality, recalculated in the background when more than 10% of the rows changed (`innodb_stats_auto_recalc`) |
+| MySQL histogram | Built only by `ANALYZE TABLE … UPDATE HISTOGRAM`; never updated automatically |
+| Index dive | MySQL reads the index at the range boundaries at plan time: always current |
+| **✓ / ✗** | Estimate close to / far from the real count |
+
+The test table is a copy, `orders_s`, of the 1,000,000 orders, with an index on `status` and **autovacuum disabled for that table** (`WITH (autovacuum_enabled = off)`) so the stale moment lasts. The load:
+
+```sql
+-- A promotion refunds 300,000 new orders: a status value the statistics have never seen.
+INSERT INTO orders_s
+SELECT g, 1 + (hashint4(g) & 2147483647) % 100000, 'refunded', 'app', 'SKU-000001', 10.00,
+       timestamptz '2026-01-01' + (g - 1000000) * interval '1 second'
+FROM generate_series(1000001, 1300000) g;
+```
+
+## PostgreSQL
+
+The report: refunds by customer country.
+
+```sql
+SELECT c.country, count(*), sum(o.amount)
+FROM orders_s o JOIN customers c ON c.id = o.customer_id
+WHERE o.status = 'refunded'
+GROUP BY c.country;
+```
+
+<Flow
+  title="PostgreSQL: the same query before and after ANALYZE"
+  height={400}
+  nodes={[
+    { id: 'load', label: 'INSERT 300,000 refunded', sub: 'new status value', x: 20, y: 20, w: 240 },
+    { id: 'stat', label: 'pg_statistic', sub: 'MCVs from last ANALYZE', x: 290, y: 20, w: 220 },
+    { id: 'an', label: 'ANALYZE', sub: 'manual or autovacuum', x: 560, y: 20, w: 220 },
+    { id: 'est', label: 'Estimate', sub: "status = 'refunded'", x: 290, y: 160, w: 220 },
+    { id: 'nl', label: 'Nested loop + sort', sub: 'built for 1 row', x: 20, y: 300, w: 240 },
+    { id: 'hj', label: 'Hash join + hash agg', sub: 'built for 300k rows', x: 560, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'load-stat', from: 'load', to: 'stat' },
+    { id: 'stat-an', from: 'stat', to: 'an' },
+    { id: 'stat-est', from: 'stat', to: 'est' },
+    { id: 'an-est', from: 'an', to: 'est' },
+    { id: 'est-nl', from: 'est', to: 'nl' },
+    { id: 'est-hj', from: 'est', to: 'hj' },
+  ]}
+  cases={[
+    {
+      title: 'Before ANALYZE',
+      path: 'pg_statistic ✗ knows 5 statuses → estimate ✗ 1 (real 300,000) → nested loop ✗ 1.2M buffers, sort to disk',
+      summary: 'A value missing from a complete MCV list is estimated as almost nothing.',
+      steps: [
+        {
+          title: 'The load does not touch the statistics',
+          note: 'The MCV list still holds the five statuses with frequencies summing to 1.0. refunded is not in it, so the planner assumes it is extremely rare.',
+          active: ['load', 'stat', 'est'],
+          edges: ['load-stat', 'stat-est'],
+          subs: { stat: '✗ 5 values, no refunded', est: '✗ 1 (real 300,000)' },
+        },
+        {
+          title: 'A plan for one row',
+          note: 'Index scan on orders_s_status_idx, nested loop with an index scan on customers_pkey (300,000 loops), then a Sort for GroupAggregate. The sort had room for 1 row: Sort Method external merge, Disk 5,304 kB. 1,203,332 buffers.',
+          active: ['est', 'nl'],
+          edges: ['est-nl'],
+          subs: { nl: '✗ 1.2M buffers, disk sort' },
+        },
+        {
+          title: 'Timing',
+          note: '5 runs: 305–344 ms, median 310 ms.',
+          active: ['nl'],
+          subs: { nl: '✗ median 310 ms' },
+        },
+      ],
+    },
+    {
+      title: 'After ANALYZE',
+      path: 'ANALYZE ✓ refunded 23% → estimate ✓ 298,480 → hash join ✓ 5,440 buffers, 89 ms',
+      summary: 'Same data, same indexes, new snapshot.',
+      steps: [
+        {
+          title: 'New snapshot',
+          note: 'ANALYZE orders_s took 69 ms. refunded is now in the MCV list at about 0.23.',
+          code: 'ANALYZE orders_s;',
+          active: ['stat', 'an', 'est'],
+          edges: ['stat-an', 'an-est'],
+          subs: { an: '✓ 69 ms', est: '✓ 298,480' },
+        },
+        {
+          title: 'A plan for 300,000 rows',
+          note: 'Bitmap heap scan on orders_s (3,093 pages), hash join with a sequential scan of customers, HashAggregate on 5 groups in 24 kB. 5,440 buffers; 5 runs 83–95 ms, median 89 ms.',
+          active: ['est', 'hj'],
+          edges: ['est-hj'],
+          subs: { hj: '✓ 5,440 buffers, 89 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Autovacuum on (default)',
+      path: 'load commits → 26 s: n_mod_since_analyze 300,000 → 33 s: last_autoanalyze set ✓',
+      summary: 'The stale window is up to about a minute after a load crosses the threshold.',
+      steps: [
+        {
+          title: 'Threshold crossed',
+          note: 'A second copy, orders_a, with autovacuum on. The threshold is 50 + 0.1 × 1,000,000 = 100,050 changed rows; the load changed 300,000. 26 s after the commit pg_stat_user_tables showed n_mod_since_analyze 300,000 and no autoanalyze yet.',
+          active: ['load', 'stat'],
+          edges: ['load-stat'],
+          subs: { stat: '✗ stale for now' },
+        },
+        {
+          title: 'Autovacuum analyzes',
+          note: 'At 33 s last_autoanalyze was set and reltuples became 1,300,000. The worker wakes every autovacuum_naptime (1 min), so the gap can be anywhere up to about a minute, longer if workers are busy with other tables.',
+          active: ['an', 'est'],
+          edges: ['an-est'],
+          subs: { an: '✓ after 33 s' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| | Before ANALYZE | After ANALYZE |
+|---|---|---|
+| Estimate for `refunded` | ✗ 1 | ✓ 298,480 (real 300,000) |
+| Plan | index scan → nested loop (300,000 probes) → sort → GroupAggregate | bitmap scan → hash join → HashAggregate |
+| Sort | external merge, 5,304 kB on disk | none |
+| Buffers | 1,203,332 | 5,440 |
+| Time, 5 runs | 305–344 ms (median 310) | 83–95 ms (median 89) |
+
+## MySQL InnoDB
+
+The same copy in MySQL, with a histogram on `status` built before the load.
+
+<Flow
+  title="MySQL: table statistics, a histogram and an index dive after the load"
+  height={400}
+  nodes={[
+    { id: 'load', label: 'INSERT 300,000 refunded', sub: 'into orders_s', x: 20, y: 20, w: 240 },
+    { id: 'tstat', label: 'Table statistics', sub: 'row count, auto recalc', x: 290, y: 20, w: 220 },
+    { id: 'hist', label: 'Histogram on status', sub: 'built before the load', x: 560, y: 20, w: 220 },
+    { id: 'est', label: 'rows × filtered', sub: "status = 'refunded'", x: 290, y: 160, w: 220 },
+    { id: 'dive', label: 'Index dive', sub: 'index on status', x: 560, y: 300, w: 220 },
+    { id: 'real', label: 'Real rows', sub: '300,000', x: 20, y: 300, w: 240 },
+  ]}
+  edges={[
+    { id: 'load-tstat', from: 'load', to: 'tstat' },
+    { id: 'tstat-hist', from: 'tstat', to: 'hist' },
+    { id: 'tstat-est', from: 'tstat', to: 'est' },
+    { id: 'hist-dive', from: 'hist', to: 'dive' },
+    { id: 'dive-est', from: 'dive', to: 'est' },
+    { id: 'est-real', from: 'est', to: 'real' },
+  ]}
+  cases={[
+    {
+      title: 'Histogram only (no index on status)',
+      path: 'table stats ✗ 22 → ✓ 1,294,601 after ~20 s → histogram ✗ 0.10% forever → estimate ✗ 1,295',
+      summary: 'The row count recovers by itself; the histogram does not.',
+      steps: [
+        {
+          title: 'Row count lags',
+          note: 'Right after CREATE TABLE orders_s LIKE orders and loading 1,000,000 rows, EXPLAIN showed rows = 22. After the 300,000-row load it showed 300,022, and about 20 s later 1,294,601: the background recalculation (more than 10% of rows changed) had run.',
+          active: ['load', 'tstat'],
+          edges: ['load-tstat'],
+          subs: { tstat: '22 → 1,294,601' },
+        },
+        {
+          title: 'The histogram stays as built',
+          note: "EXPLAIN filtered for status = 'refunded': 0.10% before and after the load, and still after 20 s. information_schema.COLUMN_STATISTICS last-updated stayed at the time of ANALYZE TABLE … UPDATE HISTOGRAM.",
+          active: ['tstat', 'hist', 'est'],
+          edges: ['tstat-hist', 'tstat-est'],
+          subs: { hist: '✗ 0.10%, never refreshed', est: '✗ 1,295' },
+        },
+        {
+          title: 'Against reality',
+          note: '1,294,601 × 0.10% ≈ 1,295 estimated; 300,000 real (23%).',
+          active: ['est', 'real'],
+          edges: ['est-real'],
+          subs: { real: '300,000 (23%)' },
+        },
+      ],
+    },
+    {
+      title: 'Index on status',
+      path: 'index dive ✓ reads the index at plan time → estimate ✓ 628,368 (real 300,000), no ANALYZE needed',
+      summary: 'A dive looks at the live index, so it cannot be stale.',
+      steps: [
+        {
+          title: 'Dive',
+          note: 'CREATE INDEX orders_s_status_idx ON orders_s (status). EXPLAIN: type ref, rows 628,368, filtered 100. The dive extrapolates from the pages it reads (2× high here) but it sees the new rows immediately.',
+          active: ['hist', 'dive', 'est', 'real'],
+          edges: ['hist-dive', 'dive-est', 'est-real'],
+          subs: { dive: '✓ 628,368', est: '✓ same order as real' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Estimate source | Refreshes | `refunded` estimate after the load |
+|---|---|---|
+| Table row count (persistent stats) | automatically, in the background after 10% change | 22 → 300,022 → 1,294,601 |
+| Histogram | only on `ANALYZE TABLE … UPDATE HISTOGRAM` | ✗ 0.10% |
+| Index dive | at every plan | ✓ 628,368 |
+
+## MongoDB
+
+MongoDB keeps no statistics, so nothing can go stale. Each new query shape is planned by a **trial on the current data**. The test: a copy `orders_s` with indexes `{ status: 1 }` and `{ customer_id: 1 }`, and the query `{ status: 'refunded', customer_id: { $lte: 1000 } }`, explained before and after loading 300,000 refunded orders.
+
+<Flow
+  title="MongoDB: the trial before and after the load"
+  height={380}
+  nodes={[
+    { id: 'q', label: 'refunded, customer ≤ 1000', sub: 'same query twice', x: 20, y: 20, w: 240 },
+    { id: 'ps', label: 'Plan: status_1', sub: 'refunded keys', x: 290, y: 20, w: 220 },
+    { id: 'pc', label: 'Plan: customer_id_1', sub: 'customers 1..1000', x: 560, y: 20, w: 220 },
+    { id: 'trial', label: 'Trial', sub: 'on current data', x: 290, y: 160, w: 220 },
+    { id: 'win', label: 'Winner', sub: 'index used', x: 290, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-ps', from: 'q', to: 'ps' },
+    { id: 'ps-pc', from: 'ps', to: 'pc' },
+    { id: 'ps-trial', from: 'ps', to: 'trial' },
+    { id: 'pc-trial', from: 'pc', to: 'trial' },
+    { id: 'trial-win', from: 'trial', to: 'win' },
+  ]}
+  cases={[
+    {
+      title: 'Before the load',
+      path: 'status_1 ✓ EOF after 1 work (no refunded keys) → winner status_1, 0 keys',
+      summary: 'With no refunded orders the status index ends at once.',
+      steps: [
+        {
+          title: 'Trial',
+          note: 'status_1 finds no refunded keys and reaches EOF after 1 work; customer_id_1 had done 1 work too and was not finished.',
+          active: ['q', 'ps', 'pc', 'trial'],
+          edges: ['q-ps', 'ps-pc', 'ps-trial', 'pc-trial'],
+          subs: { ps: '✓ EOF in 1 work' },
+        },
+        {
+          title: 'Winner',
+          note: 'status_1: 0 keys, 0 documents, 3 ms.',
+          active: ['trial', 'win'],
+          edges: ['trial-win'],
+          subs: { win: '✓ status_1' },
+        },
+      ],
+    },
+    {
+      title: 'After the load',
+      path: 'customer_id_1 ✓ 101 results in 441 works → status_1 ✗ 4 results → winner customer_id_1, 13,000 keys',
+      summary: 'No ANALYZE needed: the trial saw the 300,000 new keys.',
+      steps: [
+        {
+          title: 'Trial',
+          note: 'customer_id_1 reached 101 results after 441 works; status_1 had found 4 (it walks 300,000 refunded keys, 1% of them for customers 1–1000).',
+          active: ['q', 'ps', 'pc', 'trial'],
+          edges: ['q-ps', 'ps-pc', 'ps-trial', 'pc-trial'],
+          subs: { ps: '✗ 4 in 441 works', pc: '✓ 101 in 441 works' },
+        },
+        {
+          title: 'Winner',
+          note: 'customer_id_1: 13,000 keys and documents, 3,000 returned, median 18 ms over 5 runs. Forced with hint(status_1): 300,000 keys, median 100 ms.',
+          active: ['trial', 'win'],
+          edges: ['trial-win'],
+          subs: { win: '✓ customer_id_1, 18 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+MongoDB's version of staleness is the **plan cache**: once a shape's plan is cached, later queries reuse it without a new trial until it is evicted or its performance degrades enough to trigger replanning. Session 5 measures that.
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| What goes stale | `pg_statistic` (MCVs, histograms, `reltuples`) | persistent table/index stats; histograms | nothing (no statistics); cached plans |
+| Automatic refresh | autovacuum analyze after 50 + 10% changes, checked every minute (33 s here) | table stats after 10% change (about 20 s here); histograms never | trial per new plan |
+| New value after a load | ✗ estimated 1 for 300,000 | ✗ histogram 0.10%; ✓ index dive 628,368 | ✓ trial picked the other index |
+| Fix | `ANALYZE` right after the load | `ANALYZE TABLE … UPDATE HISTOGRAM`; index dives for indexed columns | — (see plan cache, Session 5) |
+
+<Pitfall>
+A batch job that loads data and then immediately queries it (load staging table, then `INSERT … SELECT … JOIN`) runs inside the stale window every time: autovacuum has not had its minute yet, and a freshly created table has **no** statistics at all. Put `ANALYZE <table>` in the job right after the load. It took 69 ms on 1.3 million rows; the stale plan cost 220 ms extra on a single query.
+</Pitfall>
+
+## Real-world scenario: the 11.11 refund wave
+
+After a mega-sale, a nightly job inserts hundreds of thousands of refund rows with a new status, then runs the finance report that joins them to customers and sellers. The report's plan was made for "almost no refunds": nested loops and an in-memory sort sized for a handful of rows. It spills to disk and runs several times longer than the same report the next morning, after autovacuum has analyzed the table.
+
+| Fix | Effect in the lab |
+|---|---|
+| `ANALYZE orders` as the last step of the load | estimate 1 → 298,480; 310 ms → 89 ms |
+| MySQL: rebuild histograms in the same job | without it, `refunded` stays at 0.10% indefinitely |
+| MySQL: an index on the filtered column | index dives see new rows at plan time |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) | The dataset and containers |
+| Concept 1 | Extended statistics are a snapshot too: they need the same ANALYZE |
+| Session 5 | MongoDB's cached plans, and PostgreSQL's generic plans, which keep an old estimate even after ANALYZE |
+| [Indexing: statistics](/blogs/databases/indexing/session-3-query-planner/concept-2-statistics) | How the statistics are sampled (Indexing course) |
+
+## Key takeaways
+
+1. Statistics are a snapshot. A value the snapshot never saw is estimated as nearly absent: 1 row for 300,000.
+2. That estimate gave a nested loop and a disk sort: 1.2 million buffers and 310 ms; after `ANALYZE`, 5,440 buffers and 89 ms.
+3. Autovacuum analyzed the table 33 s after the load: the stale window is up to about a minute, and every load-then-query job sits in it.
+4. MySQL table statistics refreshed on their own in about 20 s; histograms never refresh on their own; index dives are always current.
+5. MongoDB has no statistics; its trial adapted to the new data at once. Its staleness lives in the plan cache.
+
+## Check questions
+
+1. Why did PostgreSQL estimate exactly 1 row for `refunded`?
+2. Why did the stale plan write a sort to disk?
+3. With default settings, how many rows must change before autovacuum analyzes a 1,000,000-row table, and how long can it take after that?
+4. Which MySQL statistics refreshed by themselves, and which did not?
+5. Why didn't the index dive need an ANALYZE?
+6. Where does staleness show up in MongoDB, if not in statistics?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-3-bad-estimates/concept-3-stale-statistics/answers">Worked answers to Q1–Q6</DeepDive>

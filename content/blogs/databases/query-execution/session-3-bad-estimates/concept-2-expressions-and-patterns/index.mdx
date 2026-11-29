@@ -1,0 +1,333 @@
+---
+title: "Concept 2: Functions, expressions and LIKE"
+description: "Wrap a column in a function and the planner loses its statistics. PostgreSQL falls back to fixed guesses: 0.5% for an equality (5,000 rows for 2,740 on one day, and for 84,932 on one month) and 33% for an inequality (333,333 for 99,585). The month estimate turned a join into 84,932 index probes (349,830 buffers vs 26,769). Statistics on the expression fixed every estimate. MySQL gives a function filter no selectivity at all (filtered 100%): 99,366 rows expected for 126, 196 ms; a functional index made it 3.7 ms. MongoDB's $expr with $dateTrunc scanned all 1,000,000 documents (302 ms); the same month as a range read 84,932 index keys (6 ms). LIKE was estimated well whenever the column had a full histogram."
+type: "concept"
+tags: ["query-planner", "statistics", "estimates", "expressions", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/sql-createstatistics.html"
+  - "https://www.postgresql.org/docs/17/row-estimation-examples.html"
+  - "https://github.com/postgres/postgres/blob/REL_17_STABLE/src/include/utils/selfuncs.h"
+  - "https://dev.mysql.com/doc/refman/8.4/en/create-index.html#create-index-functional-key-parts"
+  - "https://dev.mysql.com/doc/refman/8.4/en/explain-output.html#explain_filtered"
+  - "https://www.mongodb.com/docs/manual/reference/operator/query/expr/"
+---
+
+<Tldr>
+Statistics describe **columns**. Once a filter applies a function (`date_trunc(created_at)`, `amount * 2`, `lower(email)`), the column's statistics no longer apply and each engine falls back to something fixed. **PostgreSQL** uses default selectivities: **0.5%** for an equality and **33.3%** for an inequality. One day was estimated at 5,000 rows (real 2,740), one **month** also at 5,000 (real **84,932**), and `amount * 2 > 900` at 333,333 (real 99,585). The month estimate turned a join into 84,932 index probes: **349,830** buffers against **26,769** for a hash join. `CREATE STATISTICS` on the expression fixed every estimate. **MySQL** gives a function no selectivity at all (`filtered` = 100): 99,366 rows expected for 126; a **functional index** gave it a real count and cut the query from 196 ms to **3.7 ms**. **MongoDB**'s `$expr` with `$dateTrunc` cannot use an index: 1,000,000 documents scanned (302 ms) against 84,932 index keys (6 ms) for the same month written as a range. `LIKE` was estimated well in PostgreSQL whenever the column had a 100-entry histogram.
+</Tldr>
+
+## Fixed guesses
+
+| Term | Meaning |
+|---|---|
+| Default selectivity | The fraction a planner assumes when it has no statistics for the filtered thing |
+| `DEFAULT_EQ_SEL` | PostgreSQL's guess for `expression = constant`: 0.005 (0.5%) |
+| `DEFAULT_INEQ_SEL` | PostgreSQL's guess for `expression > constant`: 0.3333 |
+| Expression statistics | `CREATE STATISTICS … ON (expression)`: ANALYZE computes MCVs and a histogram for the expression's values (PostgreSQL 14+) |
+| `filtered` | MySQL EXPLAIN column: the percentage of rows expected to pass the conditions not used for access |
+| Functional index | MySQL 8.0.13+ index on an expression, e.g. `((CAST(created_at AS DATE)))` |
+| **✓ / ✗** | Estimate close to / far from the real count |
+
+All three engines run on the same 1,000,000 `orders` (one year from 2025-01-01, about 2,740 a day and 85,000 a month) and 100,000 `customers`.
+
+## PostgreSQL
+
+| Filter | Real rows | Estimate (no expression stats) | Where the estimate comes from |
+|---|---|---|---|
+| `date_trunc('day', created_at) = '2025-06-01'` | 2,740 | ✗ 5,000 | 0.5% of 1,000,000 |
+| `created_at::date = '2025-06-01'` | 2,740 | ✗ 5,000 | 0.5% |
+| `date_trunc('month', created_at) = '2025-03-01'` | 84,932 | ✗ 5,000 | 0.5%, whatever the unit |
+| `amount * 2 > 900` | 99,585 | ✗ 333,333 | 33.3% |
+| `lower(email) = 'c42@example.com'` | 1 | ✗ 500 | 0.5% of 100,000 |
+| `created_at >= '2025-03-01' AND created_at < '2025-04-01'` | 84,932 | ✓ 86,459 | the column's histogram |
+
+<Flow
+  title="PostgreSQL: one month through a function, then joined to order items"
+  height={400}
+  nodes={[
+    { id: 'f', label: 'date_trunc(month) = Mar', sub: 'filter on orders', x: 20, y: 20, w: 240 },
+    { id: 'dflt', label: 'Default 0.5%', sub: 'no stats for the call', x: 290, y: 20, w: 220 },
+    { id: 'xst', label: 'Expression stats', sub: 'CREATE STATISTICS', x: 560, y: 20, w: 220 },
+    { id: 'est', label: 'Orders estimate', sub: 'rows feeding the join', x: 290, y: 160, w: 220 },
+    { id: 'nl', label: 'Nested loop', sub: 'probe order_items index', x: 20, y: 300, w: 240 },
+    { id: 'hj', label: 'Hash join', sub: 'scan order_items once', x: 560, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'f-dflt', from: 'f', to: 'dflt' },
+    { id: 'dflt-xst', from: 'dflt', to: 'xst' },
+    { id: 'dflt-est', from: 'dflt', to: 'est' },
+    { id: 'xst-est', from: 'xst', to: 'est' },
+    { id: 'est-nl', from: 'est', to: 'nl' },
+    { id: 'est-hj', from: 'est', to: 'hj' },
+  ]}
+  cases={[
+    {
+      title: 'Function, no statistics for it',
+      path: 'default ✗ 0.5% → estimate ✗ 5,000 (real 84,932) → nested loop ✗ 84,932 probes, 349,830 buffers',
+      summary: 'The guess is the same for a day and for a month.',
+      steps: [
+        {
+          title: 'The planner cannot look inside date_trunc',
+          note: 'pg_stats has statistics for created_at, not for date_trunc(month, created_at). An equality on an expression with no statistics gets 0.005.',
+          code: "SELECT count(*), sum(i.price * i.qty)\nFROM orders o JOIN order_items i ON i.order_id = o.id\nWHERE date_trunc('month', o.created_at) = '2025-03-01';",
+          active: ['f', 'dflt', 'est'],
+          edges: ['f-dflt', 'dflt-est'],
+          subs: { est: '✗ 5,000 (real 84,932)' },
+        },
+        {
+          title: '5,000 orders: probe the index',
+          note: 'Nested loop with an index scan on order_items_order_id_idx per order. Real: 84,932 loops, 169,864 items, 349,830 buffers (337,986 hits). Median 177 ms over 5 runs (158–211).',
+          active: ['est', 'nl'],
+          edges: ['est-nl'],
+          subs: { nl: '✗ 349,830 buffers' },
+        },
+      ],
+    },
+    {
+      title: 'Statistics on the expression',
+      path: 'expression stats ✓ 12 months → estimate ✓ 83,633 → hash join ✓ 26,769 buffers',
+      summary: 'ANALYZE samples the expression like a column.',
+      steps: [
+        {
+          title: 'Create and analyze',
+          note: 'PostgreSQL 14+ accepts an expression in CREATE STATISTICS. pg_stats_ext_exprs then shows n_distinct 12 and an MCV list of months.',
+          code: "CREATE STATISTICS orders_month ON (date_trunc('month', created_at)) FROM orders;\nANALYZE orders;",
+          active: ['f', 'dflt', 'xst'],
+          edges: ['f-dflt', 'dflt-xst'],
+          subs: { xst: '✓ 12 values, MCVs' },
+        },
+        {
+          title: 'Estimate 83,633, hash join',
+          note: 'Orders estimate 83,633 (real 84,932). The plan hashes the March orders and scans order_items once: 26,769 buffers. Median 243 ms over 5 runs (237–271): slower than the nested loop on this warm cache, see below.',
+          active: ['xst', 'est', 'hj'],
+          edges: ['xst-est', 'est-hj'],
+          subs: { est: '✓ 83,633', hj: '✓ 26,769 buffers' },
+        },
+      ],
+    },
+  ]}
+/>
+
+The better estimate produced the plan the cost model prefers, and on this laptop it was **not** faster: the nested loop's 340,000 page visits were almost all cache hits (337,986 of 349,830), while the hash join scanned all 2,000,000 order items. The cost model assumes a random page costs 4× a sequential one (`random_page_cost = 4`), which is true on a cold disk and not in a warm cache. The estimate fix is still right: it makes the cost model's choice depend on its real assumptions instead of a guess, and a cold or larger table turns those 340,000 hits into reads.
+
+**Three fixes, in order of preference**
+
+| Fix | What it changes | Measured |
+|---|---|---|
+| Rewrite as a range on the bare column | Column statistics and the column's indexes apply | 86,459 estimated for 84,932 |
+| `CREATE STATISTICS … ON (expr)` | Statistics for exactly that expression; no index needed | month 83,633; `amount * 2` 102,253; `lower(email)` 1 |
+| Expression index `CREATE INDEX ON t ((expr))` | Statistics **and** an index for the expression | — (index statistics behave like expression statistics) |
+
+`date_trunc(text, timestamptz)` depends on the session's `TimeZone`; the statistics were gathered with `TimeZone = UTC`. A session in another time zone computes different months from the same rows.
+
+### LIKE
+
+`LIKE` on a plain column is estimated from the column's own statistics: PostgreSQL tests the pattern against the MCV list and, when the histogram has at least 100 entries, against the histogram values themselves.
+
+| Pattern on `customers.email` (unique) | Real rows | Statistics target 100 | Statistics target 50 |
+|---|---|---|---|
+| `LIKE 'c4%'` | 11,111 | ✓ 11,111 | — |
+| `LIKE '%42@%'` | 1,000 | ✓ 1,010 | ✗ 1,960 |
+| `LIKE '%@example.com'` | 100,000 | ✓ 99,990 | ✗ 51,000 |
+
+With fewer than 100 histogram entries PostgreSQL falls back to a heuristic that scores the pattern's fixed characters.
+
+## MySQL InnoDB
+
+MySQL does not guess a selectivity for a function. It gives the condition none: `filtered = 100.00`, every row assumed to pass.
+
+| Filter | EXPLAIN `filtered` | Real fraction |
+|---|---|---|
+| `DATE(created_at) = '2025-06-01'` | 100.00 | 0.27% |
+| `amount * 2 > 900` | 100.00 | 9.96% |
+| `LOWER(email) = 'c42@example.com'` | 100.00 | 0.001% |
+| `created_at >= … AND created_at < …` (no index) | 11.11 | 0.27% |
+| `email LIKE '%42@%'` (no index) | 11.11 | 1% |
+
+<Flow
+  title="MySQL: a function filter in a join, before and after a functional index"
+  height={380}
+  nodes={[
+    { id: 'f', label: 'DATE(created_at) = day', sub: 'plus c.tier = gold', x: 20, y: 20, w: 240 },
+    { id: 'none', label: 'No selectivity', sub: 'filtered = 100%', x: 290, y: 20, w: 220 },
+    { id: 'fidx', label: 'Functional index', sub: '((CAST(created_at AS DATE)))', x: 560, y: 20, w: 220 },
+    { id: 'order', label: 'Join order', sub: 'which table drives', x: 290, y: 160, w: 220 },
+    { id: 'cust', label: 'customers first', sub: 'gold, then their orders', x: 20, y: 290, w: 240 },
+    { id: 'ord', label: 'orders first', sub: 'that day, then customer', x: 560, y: 290, w: 220 },
+  ]}
+  edges={[
+    { id: 'f-none', from: 'f', to: 'none' },
+    { id: 'none-fidx', from: 'none', to: 'fidx' },
+    { id: 'none-order', from: 'none', to: 'order' },
+    { id: 'fidx-order', from: 'fidx', to: 'order' },
+    { id: 'order-cust', from: 'order', to: 'cust' },
+    { id: 'order-ord', from: 'order', to: 'ord' },
+  ]}
+  cases={[
+    {
+      title: 'Function, no index',
+      path: 'filtered ✗ 100% → orders look like 1M rows → customers first ✗ 4,912 × 10 probes, 196 ms',
+      summary: 'The optimizer expects 99,366 rows and gets 126.',
+      steps: [
+        {
+          title: 'Orders look unfiltered',
+          note: 'DATE(o.created_at) = 2025-06-01 gets no selectivity, so orders count as 996,111 rows. Customers with tier gold look like 9,942 (10% guess for an unindexed equality).',
+          code: "SELECT count(*), sum(o.amount) FROM orders o JOIN customers c ON c.id = o.customer_id\nWHERE DATE(o.created_at) = '2025-06-01' AND c.tier = 'gold';",
+          active: ['f', 'none', 'order'],
+          edges: ['f-none', 'none-order'],
+          subs: { order: '✗ expects 99,366 rows' },
+        },
+        {
+          title: 'Customers drive the join',
+          note: 'EXPLAIN ANALYZE: table scan of customers (4,912 gold), then 4,912 index lookups on orders_customer_id_idx (10 orders each), each filtered by the date: 126 rows, 196 ms.',
+          active: ['order', 'cust'],
+          edges: ['order-cust'],
+          subs: { cust: '✗ 49,120 orders read' },
+        },
+      ],
+    },
+    {
+      title: 'Functional index on the date',
+      path: 'functional index ✓ dive: 2,740 → orders first ✓ 2,740 + 2,740 lookups → 3.7 ms',
+      summary: 'An index on the expression gives MySQL both a count and an access path.',
+      steps: [
+        {
+          title: 'Index the expression',
+          note: 'MySQL indexes the expression through a hidden generated column and matches DATE(created_at) in queries to it (DATE() and CAST AS DATE are the same expression).',
+          code: 'CREATE INDEX orders_day_idx ON orders ((CAST(created_at AS DATE)));',
+          active: ['f', 'none', 'fidx'],
+          edges: ['f-none', 'none-fidx'],
+          subs: { fidx: '✓ dive: 2,740' },
+        },
+        {
+          title: 'Orders drive the join',
+          note: 'Index lookup on orders_day_idx (2,740 rows, estimate 2,740), then a primary-key lookup on customers for each: 126 rows. 3.6–3.8 ms over 3 runs.',
+          active: ['fidx', 'order', 'ord'],
+          edges: ['fidx-order', 'order-ord'],
+          subs: { ord: '✓ 3.7 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB
+
+A plain filter on a field can use an index on that field. An aggregation expression inside `$expr` is evaluated per document; an index on the field cannot answer it.
+
+<Flow
+  title="MongoDB: one month through $dateTrunc vs a range"
+  height={360}
+  nodes={[
+    { id: 'expr', label: '$expr: $dateTrunc = Mar', sub: 'computed per document', x: 20, y: 20, w: 240 },
+    { id: 'range', label: 'created_at in [Mar, Apr)', sub: 'plain range filter', x: 560, y: 20, w: 220 },
+    { id: 'idx', label: 'created_at_1', sub: 'index on the field', x: 290, y: 140, w: 220 },
+    { id: 'coll', label: 'COLLSCAN', sub: 'every document', x: 20, y: 270, w: 240 },
+    { id: 'ix', label: 'IXSCAN + FETCH', sub: 'matching keys only', x: 560, y: 270, w: 220 },
+  ]}
+  edges={[
+    { id: 'expr-idx', from: 'expr', to: 'idx' },
+    { id: 'expr-coll', from: 'expr', to: 'coll' },
+    { id: 'range-idx', from: 'range', to: 'idx' },
+    { id: 'idx-ix', from: 'idx', to: 'ix' },
+  ]}
+  cases={[
+    {
+      title: '$expr with $dateTrunc',
+      path: 'index ✗ cannot evaluate $dateTrunc → COLLSCAN ✗ 1,000,000 docs, 302 ms',
+      summary: 'The function hides the field from the index.',
+      steps: [
+        {
+          title: 'No index bounds',
+          note: 'The planner cannot turn the expression into bounds on created_at_1, so the only plan is a collection scan.',
+          code: "db.orders.countDocuments({ $expr: { $eq: [\n  { $dateTrunc: { date: '$created_at', unit: 'month' } }, ISODate('2025-03-01') ] } })",
+          active: ['expr', 'idx'],
+          edges: ['expr-idx'],
+          subs: { idx: '✗ not usable' },
+        },
+        {
+          title: 'Scan everything',
+          note: 'explain: COLLSCAN, 1,000,000 documents examined, 84,932 returned. countDocuments: 291–331 ms, median 302 ms over 5 runs.',
+          active: ['expr', 'coll'],
+          edges: ['expr-coll'],
+          subs: { coll: '✗ 1M docs, 302 ms' },
+        },
+      ],
+    },
+    {
+      title: 'The same month as a range',
+      path: 'index ✓ bounds [Mar 1, Apr 1) → IXSCAN ✓ 84,932 keys, 6 ms',
+      summary: 'Write the filter on the stored field.',
+      steps: [
+        {
+          title: 'Bounds on created_at_1',
+          note: 'created_at >= 2025-03-01 and < 2025-04-01 maps directly to index bounds.',
+          code: "db.orders.countDocuments({ created_at: { $gte: ISODate('2025-03-01'), $lt: ISODate('2025-04-01') } })",
+          active: ['range', 'idx'],
+          edges: ['range-idx'],
+          subs: { idx: '✓ bounds' },
+        },
+        {
+          title: 'Read only March',
+          note: 'explain: IXSCAN, 84,932 keys and documents. countDocuments: 6 ms median over 5 runs.',
+          active: ['idx', 'ix'],
+          edges: ['idx-ix'],
+          subs: { ix: '✓ 84,932 keys, 6 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Filter on a function of a column | fixed guess: 0.5% (=), 33.3% (`>`) | no selectivity: `filtered` 100% | no estimate; `$expr` cannot use the field's index |
+| Fix that keeps the query | `CREATE STATISTICS ON (expr)` or an expression index | functional index | none for `$expr`; rewrite |
+| Best fix | rewrite as a range on the bare column | same | same: 302 ms → 6 ms |
+| `LIKE` with a leading `%` | estimated from the histogram (✓ with 100 entries) | 11.11% guess | regex; no estimate |
+
+<Pitfall>
+Expression statistics, expression indexes and MySQL functional indexes match the expression **as written**. `date_trunc('month', created_at)` statistics do not help `date_trunc('day', created_at)` or `extract(month from created_at)`, and a session in another `TimeZone` gets different results from the same `timestamptz` expression. When an ORM or a reporting tool generates the filter, look at the exact SQL before adding the statistics.
+</Pitfall>
+
+## Real-world scenario: "orders this month" in a BI tool
+
+A dashboard filters with `DATE_TRUNC('month', created_at) = DATE_TRUNC('month', now())`. On PostgreSQL the planner expects 0.5% of the table for any month and plans nested loops into the line items; on MySQL the equivalent `DATE_FORMAT(created_at, '%Y-%m') = …` expects every row to match and drives the join from the wrong table.
+
+| Fix | Effect in the lab |
+|---|---|
+| Generate `created_at >= first_day AND created_at < next_first_day` | Column statistics and index: 86,459 estimated for 84,932; MongoDB 302 → 6 ms |
+| PostgreSQL `CREATE STATISTICS` on the tool's exact expression | 5,000 → 83,633 |
+| MySQL functional index on the tool's exact expression | 196 → 3.7 ms |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) | The dataset and containers |
+| Concept 1 | The same CREATE STATISTICS command, for column combinations |
+| Concept 3 | Expression statistics go stale like any other |
+| [Indexing: expression indexes](/blogs/databases/indexing/session-5-covering-partial-expression/concept-4-expression-indexes) | Indexes on expressions as access paths (Indexing course) |
+
+## Key takeaways
+
+1. A function on a column hides the column's statistics; PostgreSQL guesses 0.5% for `=` and 33.3% for `>` whatever the function.
+2. The guess was 5,000 for one day (2,740) and for one month (84,932); the month estimate made a join probe an index 84,932 times.
+3. `CREATE STATISTICS ON (expr)` fixed every PostgreSQL estimate; a range on the bare column fixed it and kept index use.
+4. MySQL gives function filters `filtered` 100%; a functional index gave it a count and an access path: 196 → 3.7 ms.
+5. MongoDB's `$expr` with `$dateTrunc` scanned the whole collection (302 ms); the range read 84,932 keys (6 ms).
+6. A correct estimate is not automatically faster: on a warm cache the misestimated nested loop beat the hash join.
+
+## Check questions
+
+1. Why did PostgreSQL estimate 5,000 rows for both one day and one month?
+2. Which three fixes correct the month estimate, and which one also lets an index be used?
+3. Why was the hash join slower than the misestimated nested loop on this laptop?
+4. What does `filtered = 100.00` mean in MySQL's EXPLAIN, and how did it change the join order?
+5. Why can't MongoDB use the `created_at_1` index for `$dateTrunc`?
+6. When does PostgreSQL estimate `LIKE '%42@%'` well, and when not?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-3-bad-estimates/concept-2-expressions-and-patterns/answers">Worked answers to Q1–Q6</DeepDive>
