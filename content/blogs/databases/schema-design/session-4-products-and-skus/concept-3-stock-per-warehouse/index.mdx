@@ -1,0 +1,365 @@
+---
+title: "Concept 3: Stock per SKU per warehouse"
+description: "One stock row per SKU per warehouse, with on_hand and reserved and a CHECK that reserved never exceeds on_hand; which warehouses serve which shop is a table, not code. Availability for a product page read 35 buffers; a full TikTok/Shopee stock feed for 59,996 listing variants took 121 ms. With one unit left and two buyers, a read-then-write reservation sold it twice in PostgreSQL and MySQL and left reserved = 1 (a lost update no constraint can see); an unguarded reserved = reserved + 1 was stopped only by the CHECK (and oversold to reserved = 2 without it); a guarded UPDATE … WHERE on_hand - reserved >= 1 gave the second buyer 0 rows."
+type: "concept"
+tags: ["schema-design", "inventory", "constraints", "concurrency", "postgresql", "mysql"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/ddl-constraints.html#DDL-CONSTRAINTS-CHECK-CONSTRAINTS"
+  - "https://www.postgresql.org/docs/17/transaction-iso.html#XACT-READ-COMMITTED"
+  - "https://dev.mysql.com/doc/refman/8.4/en/create-table-check-constraints.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-consistent-read.html"
+---
+
+<Tldr>
+Stock belongs to the SKU **and** the place it sits: `stock (variant_id, warehouse_id, on_hand, reserved)`, primary key on the pair, `CHECK (on_hand >= 0)` and `CHECK (reserved BETWEEN 0 AND on_hand)`. Which warehouses can fulfil which shop is data too (`shop_warehouse`: VN shops from HCM and HN, cross-border TH shops from BKK with HCM as fallback), so a listing's available quantity is `sum(on_hand − reserved)` over its shop's warehouses. In the lab (90,000 SKUs, 171,000 stock rows) a product page's availability read **35 buffers** (0.28 ms) and a full stock feed for one shop's **59,996** listing variants took **121 ms**. The schema's real test is the last unit. Two buyers, one unit, in both **PostgreSQL** and **MySQL**: reading the stock, checking it in the application and writing back `reserved = <value read> + 1` accepted **both** orders and left `reserved = 1`: a **lost update**, invisible to every constraint. `reserved = reserved + 1` without a condition made the second buyer wait and then fail on the **CHECK** (`stock_reserved_le_on_hand`); with the CHECK dropped it **oversold** (`reserved = 2`, `on_hand = 1`). `UPDATE … SET reserved = reserved + 1 WHERE … AND on_hand - reserved >= 1` gave the second buyer **0 rows**: a clean "sold out".
+</Tldr>
+
+## The tables
+
+```sql
+CREATE TABLE shop_warehouse (
+  shop_id smallint NOT NULL REFERENCES shop (id),
+  warehouse_id smallint NOT NULL REFERENCES warehouse (id),
+  PRIMARY KEY (shop_id, warehouse_id)
+);
+CREATE TABLE stock (
+  variant_id   bigint   NOT NULL REFERENCES variant (id),
+  warehouse_id smallint NOT NULL REFERENCES warehouse (id),
+  on_hand      int      NOT NULL CHECK (on_hand >= 0),
+  reserved     int      NOT NULL DEFAULT 0,
+  CONSTRAINT stock_reserved_le_on_hand CHECK (reserved BETWEEN 0 AND on_hand),
+  PRIMARY KEY (variant_id, warehouse_id)
+);
+```
+
+| Term | Meaning |
+|---|---|
+| `on_hand` | Units physically in the warehouse |
+| `reserved` | Units promised to orders not yet shipped |
+| Available | `on_hand − reserved`, summed over the warehouses that serve the shop |
+| Lost update | Two writers read the same value, and the second write overwrites the first without including it |
+| Guarded update | `UPDATE … WHERE <the condition still holds>`: the check and the write are one statement |
+| **✓ / ✗** | Correct / wrong (oversold or lost) |
+
+Lab rows: every SKU in HCM-01 (90,000), 60% also in HN-01 (54,000), 30% also in BKK-01 (27,000): 171,000 rows, 14 MB with the primary key.
+
+## PostgreSQL: availability
+
+<Flow
+  title="PostgreSQL: available quantity for a listing"
+  height={400}
+  nodes={[
+    { id: 'app', label: 'Marketplace stock sync', sub: 'push available qty', x: 290, y: 20, w: 220 },
+    { id: 'lv', label: 'listing + listing_variant', sub: 'which SKUs, which shop', x: 20, y: 160, w: 220 },
+    { id: 'sw', label: 'shop_warehouse', sub: '12 rows', x: 290, y: 160, w: 220 },
+    { id: 'stock', label: 'stock', sub: '171,000 rows', x: 560, y: 160, w: 220 },
+    { id: 'res', label: 'Available per model', sub: 'sum(on_hand − reserved)', x: 290, y: 310, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-lv', from: 'app', to: 'lv' },
+    { id: 'a-sw', from: 'app', to: 'sw' },
+    { id: 'a-st', from: 'app', to: 'stock' },
+    { id: 'sw-res', from: 'sw', to: 'res' },
+  ]}
+  cases={[
+    {
+      title: 'One product page',
+      path: 'listing_variant ✓ 6 rows → shop_warehouse ✓ 2 warehouses → stock ✓ 12 rows → 35 buffers, 0.28 ms',
+      summary: 'Availability is a join and a sum, computed when needed.',
+      steps: [
+        {
+          title: 'The query',
+          note: 'Listing 5 is Lipstick 2 on TikTok Shop VN: 6 models.',
+          code: `SELECT lv.external_model_id, sum(s.on_hand - s.reserved) AS available
+FROM listing l
+JOIN listing_variant lv ON lv.listing_id = l.id
+JOIN shop_warehouse sw ON sw.shop_id = l.shop_id
+JOIN stock s ON s.variant_id = lv.variant_id AND s.warehouse_id = sw.warehouse_id
+WHERE l.id = 5
+GROUP BY lv.external_model_id;`,
+          active: ['app', 'lv', 'sw', 'stock'],
+          edges: ['a-lv', 'a-sw', 'a-st'],
+          subs: { lv: '✓ 6 listing variants', sw: '✓ HCM-01, HN-01', stock: '✓ up to 12 rows' },
+        },
+        {
+          title: 'Result',
+          note: '6 rows, e.g. model 2000000002-10 → 72 available. 35 buffers, 0.28 ms best of 5.',
+          active: ['sw', 'res'],
+          edges: ['sw-res'],
+          subs: { res: '✓ 6 rows, 35 buffers' },
+        },
+      ],
+    },
+    {
+      title: 'Full feed for one shop',
+      path: 'listing_variant ✓ 59,996 → stock ✓ their HCM-01 and BKK-01 rows → 5,801 buffers, 121 ms',
+      summary: 'A sync job can recompute the whole shop in a fraction of a second.',
+      steps: [
+        {
+          title: 'Same query, WHERE l.shop_id = 4',
+          note: 'Shopee CB TH is served from BKK-01 and HCM-01: 59,996 listing variants.',
+          active: ['app', 'lv', 'sw', 'stock'],
+          edges: ['a-lv', 'a-sw', 'a-st'],
+          subs: { lv: '✓ 59,996 rows', sw: '✓ BKK-01, HCM-01' },
+        },
+        {
+          title: 'Result',
+          note: '59,996 rows, 5,801 buffers, 121 ms best of 5 (161 ms median). No denormalized "available" column is needed for a feed that runs every few minutes.',
+          active: ['sw', 'res'],
+          edges: ['sw-res'],
+          subs: { res: '✓ 59,996 rows, 121 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Writes the constraints reject',
+      path: 'stock ✗ reserved above on_hand → ✗ negative on_hand → ✗ unknown warehouse',
+      summary: 'The last line of defence for every code path.',
+      steps: [
+        {
+          title: 'Three bad writes',
+          note: 'reserved = on_hand + 1 → ERROR: new row for relation "stock" violates check constraint "stock_reserved_le_on_hand", Failing row contains (2, 1, 27, 28). on_hand = -1 → violates "stock_on_hand_check". warehouse 9 → violates foreign key "stock_warehouse_id_fkey".',
+          active: ['app', 'stock'],
+          edges: ['a-st'],
+          subs: { stock: '✗ 3 writes rejected' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## PostgreSQL: the last unit
+
+The stock row for SKU 1 in HCM-01 is set to `on_hand = 1, reserved = 0`. Two sessions run the same reservation; B starts 0.3 s after A, and A sleeps 1 s before committing (default `READ COMMITTED`).
+
+<Flow
+  title="PostgreSQL: two buyers, one unit"
+  height={380}
+  nodes={[
+    { id: 'a', label: 'Buyer A', sub: 'session 1', x: 20, y: 20, w: 220 },
+    { id: 'row', label: 'stock row', sub: 'SKU 1, HCM-01: 1 on hand', x: 290, y: 150, w: 220 },
+    { id: 'b', label: 'Buyer B', sub: 'session 2, +0.3 s', x: 560, y: 20, w: 220 },
+    { id: 'av', label: 'A result', sub: 'order', x: 20, y: 290, w: 220 },
+    { id: 'fin', label: 'Final row', sub: 'on_hand / reserved', x: 290, y: 290, w: 220 },
+    { id: 'bv', label: 'B result', sub: 'order', x: 560, y: 290, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-row', from: 'a', to: 'row' },
+    { id: 'b-row', from: 'b', to: 'row' },
+    { id: 'row-fin', from: 'row', to: 'fin' },
+    { id: 'a-av', from: 'a', to: 'av' },
+    { id: 'b-bv', from: 'b', to: 'bv' },
+  ]}
+  cases={[
+    {
+      title: 'Read, check in the app, write the value',
+      path: 'A ✓ reads 1 available → B ✗ reads 1 available → both write reserved = 1 → 2 orders, reserved 1',
+      summary: 'A lost update: the CHECK sees a valid row.',
+      steps: [
+        {
+          title: 'Both read before either writes',
+          note: 'Each session: SELECT on_hand - reserved, reserved … → avail=1, reserved=0. The application decides "in stock".',
+          code: "SELECT on_hand - reserved AS avail, reserved AS r FROM stock WHERE variant_id = 1 AND warehouse_id = 1 \\gset\nSELECT pg_sleep(1);\nUPDATE stock SET reserved = :r + 1 WHERE variant_id = 1 AND warehouse_id = 1;",
+          active: ['a', 'b', 'row'],
+          edges: ['a-row', 'b-row'],
+          subs: { a: 'read avail=1', b: 'read avail=1' },
+        },
+        {
+          title: 'Both write reserved = 1',
+          note: 'A: UPDATE 1, COMMIT. B waited for A\'s row lock, then wrote its own value 0 + 1 = 1: UPDATE 1, COMMIT. Two orders accepted.',
+          active: ['a', 'av', 'b', 'bv'],
+          edges: ['a-av', 'b-bv'],
+          subs: { av: '✓ order accepted', bv: '✗ order accepted too' },
+        },
+        {
+          title: 'The row looks fine',
+          note: 'Final: on_hand=1 reserved=1. The CHECK passed both writes. One order has no unit.',
+          active: ['row', 'fin'],
+          edges: ['row-fin'],
+          subs: { fin: '✗ 1 / 1, 2 orders' },
+        },
+      ],
+    },
+    {
+      title: 'Relative increment, no condition',
+      path: 'A ✓ reserved 0 → 1 → B waits, re-reads 1, writes 2 → ✗ CHECK violation → final 1 / 1',
+      summary: 'The CHECK turns an oversell into an error.',
+      steps: [
+        {
+          title: 'Both run reserved = reserved + 1',
+          note: 'A: UPDATE 1, sleeps holding the row lock. B blocks on the row.',
+          code: 'UPDATE stock SET reserved = reserved + 1 WHERE variant_id = 1 AND warehouse_id = 1;',
+          active: ['a', 'b', 'row'],
+          edges: ['a-row', 'b-row'],
+        },
+        {
+          title: 'B re-evaluates on the new row',
+          note: 'After A commits, B applies + 1 to A\'s version (READ COMMITTED re-reads the updated row): reserved 2 > on_hand 1 → ERROR: new row … violates check constraint "stock_reserved_le_on_hand", Failing row contains (1, 1, 1, 2).',
+          active: ['a', 'av', 'b', 'bv', 'row', 'fin'],
+          edges: ['a-av', 'b-bv', 'row-fin'],
+          subs: { av: '✓ reserved', bv: '✓ error: sold out', fin: '✓ 1 / 1' },
+        },
+        {
+          title: 'Without the CHECK',
+          note: 'Same two sessions after ALTER TABLE stock DROP CONSTRAINT stock_reserved_le_on_hand: both UPDATE 1, final on_hand=1 reserved=2. Oversold.',
+          active: ['row', 'fin', 'bv'],
+          edges: ['row-fin'],
+          subs: { bv: '✗ accepted', fin: '✗ 1 / 2: oversold' },
+        },
+      ],
+    },
+    {
+      title: 'Guarded increment',
+      path: 'A ✓ UPDATE 1 → B waits, condition false on the new row → UPDATE 0 → final 1 / 1',
+      summary: 'Check and write in one statement; the row count is the answer.',
+      steps: [
+        {
+          title: 'The condition is in the UPDATE',
+          note: 'A: UPDATE 1, RETURNING reserved now 1.',
+          code: 'UPDATE stock SET reserved = reserved + 1\nWHERE variant_id = 1 AND warehouse_id = 1 AND on_hand - reserved >= 1\nRETURNING reserved;',
+          active: ['a', 'row', 'av'],
+          edges: ['a-row', 'a-av'],
+          subs: { av: '✓ reserved (UPDATE 1)' },
+        },
+        {
+          title: 'B gets zero rows',
+          note: 'B waited, re-checked the WHERE on A\'s committed row (on_hand - reserved = 0) and updated nothing: UPDATE 0. No error to parse; the application reads the row count.',
+          active: ['b', 'row', 'bv', 'fin'],
+          edges: ['b-row', 'b-bv', 'row-fin'],
+          subs: { bv: '✓ UPDATE 0: sold out', fin: '✓ 1 / 1' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MySQL: the last unit
+
+Same table and rows in MySQL 8.4 (`CHECK` constraints are enforced since 8.0.16), default `REPEATABLE READ`, same timing.
+
+<Flow
+  title="MySQL: two buyers, one unit"
+  height={380}
+  nodes={[
+    { id: 'a', label: 'Buyer A', sub: 'session 1', x: 20, y: 20, w: 220 },
+    { id: 'row', label: 'stock row', sub: 'SKU 1, HCM-01: 1 on hand', x: 290, y: 150, w: 220 },
+    { id: 'b', label: 'Buyer B', sub: 'session 2, +0.3 s', x: 560, y: 20, w: 220 },
+    { id: 'av', label: 'A result', sub: 'order', x: 20, y: 290, w: 220 },
+    { id: 'fin', label: 'Final row', sub: 'on_hand / reserved', x: 290, y: 290, w: 220 },
+    { id: 'bv', label: 'B result', sub: 'order', x: 560, y: 290, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-row', from: 'a', to: 'row' },
+    { id: 'b-row', from: 'b', to: 'row' },
+    { id: 'row-fin', from: 'row', to: 'fin' },
+    { id: 'a-av', from: 'a', to: 'av' },
+    { id: 'b-bv', from: 'b', to: 'bv' },
+  ]}
+  cases={[
+    {
+      title: 'Read, check in the app, write the value',
+      path: 'A ✓ reads 1 → B ✗ reads 1 (snapshot) → both write 1 → B "0 rows affected", no error → final 1 / 1',
+      summary: 'The same lost update; the client even reports it as a no-op.',
+      steps: [
+        {
+          title: 'Both read',
+          note: 'SELECT on_hand - reserved, reserved INTO @avail, @r → read avail=1 reserved=0 in both sessions (a plain SELECT is a non-locking snapshot read).',
+          code: "SELECT on_hand - reserved, reserved INTO @avail, @r FROM stock WHERE variant_id = 1 AND warehouse_id = 1;\nDO SLEEP(1);\nUPDATE stock SET reserved = @r + 1 WHERE variant_id = 1 AND warehouse_id = 1;",
+          active: ['a', 'b', 'row'],
+          edges: ['a-row', 'b-row'],
+          subs: { a: 'read avail=1', b: 'read avail=1' },
+        },
+        {
+          title: 'Both write 1',
+          note: 'A: Query OK, 1 row affected. B waited for A, then set reserved = 1 on a row that already had 1: Query OK, 0 rows affected (the mysql client counts changed rows), no error. Final on_hand=1 reserved=1 with two orders.',
+          active: ['av', 'bv', 'row', 'fin', 'a', 'b'],
+          edges: ['a-av', 'b-bv', 'row-fin'],
+          subs: { av: '✓ accepted', bv: '✗ accepted, 0 changed', fin: '✗ 1 / 1, 2 orders' },
+        },
+      ],
+    },
+    {
+      title: 'Relative increment, no condition',
+      path: 'A ✓ 0 → 1 → B waits, current read 1, writes 2 → ✗ ERROR 3819 → final 1 / 1',
+      summary: 'An UPDATE reads the latest committed row, not the snapshot.',
+      steps: [
+        {
+          title: 'B after A commits',
+          note: 'UPDATE uses the current row version even under REPEATABLE READ: 1 + 1 = 2 → ERROR 3819 (HY000): Check constraint \'stock_reserved_le_on_hand\' is violated.',
+          code: 'UPDATE stock SET reserved = reserved + 1 WHERE variant_id = 1 AND warehouse_id = 1;',
+          active: ['a', 'b', 'row', 'av', 'bv', 'fin'],
+          edges: ['a-row', 'b-row', 'a-av', 'b-bv', 'row-fin'],
+          subs: { av: '✓ reserved', bv: '✓ ERROR 3819', fin: '✓ 1 / 1' },
+        },
+      ],
+    },
+    {
+      title: 'Guarded increment',
+      path: 'A ✓ 1 row affected → B waits, condition false → 0 rows affected → final 1 / 1',
+      summary: 'Same pattern, same result as PostgreSQL.',
+      steps: [
+        {
+          title: 'B matches nothing',
+          note: 'A: 1 row affected. B: 0 rows affected, because on_hand - reserved >= 1 is false on the current row. Check the affected-row count, as in PostgreSQL.',
+          code: 'UPDATE stock SET reserved = reserved + 1\nWHERE variant_id = 1 AND warehouse_id = 1 AND on_hand - reserved >= 1;',
+          active: ['a', 'b', 'row', 'av', 'bv', 'fin'],
+          edges: ['a-row', 'b-row', 'a-av', 'b-bv', 'row-fin'],
+          subs: { av: '✓ 1 row', bv: '✓ 0 rows: sold out', fin: '✓ 1 / 1' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Last unit, two buyers | PostgreSQL 17 | MySQL 8.4 | Final `on_hand / reserved` |
+|---|---|---|---|
+| Read, check in app, `SET reserved = <read> + 1` | both accepted | both accepted (B: 0 rows changed, no error) | ✗ 1 / 1, two orders |
+| `SET reserved = reserved + 1`, CHECK present | B: check violation | B: ERROR 3819 | ✓ 1 / 1 |
+| same, CHECK dropped (PostgreSQL) | both accepted | — | ✗ 1 / 2, oversold |
+| `… WHERE on_hand - reserved >= 1` | B: `UPDATE 0` | B: 0 rows affected | ✓ 1 / 1 |
+
+In MySQL, "0 rows affected" means "matched but unchanged" in the first case and "not matched" in the guarded case. Drivers that report **found** rows instead of changed rows (an option in most connectors, from the documentation) return 1 in the first case. Use the guarded form, so that 0 always means sold out.
+
+<Pitfall>
+A `CHECK (reserved <= on_hand)` catches oversells written as relative increments, but not lost updates: when the application writes a value it computed from an earlier read, every individual row it writes is valid. Make the decision and the write one statement (`UPDATE … WHERE on_hand - reserved >= :qty`), or lock the row first (`SELECT … FOR UPDATE`), and keep the CHECK as the last line of defence.
+</Pitfall>
+
+## Real-world scenario: a 12.12 flash sale
+
+At midnight on 12 December, 500 units of one SKU are on sale on Shopee, TikTok Shop and Lazada at once. Orders arrive from three webhooks.
+
+| Design choice | Effect |
+|---|---|
+| One stock row per SKU per warehouse, shared by all listings | All three marketplaces draw from the same count; no per-marketplace split to rebalance |
+| Guarded `UPDATE … WHERE on_hand - reserved >= qty` per order | Exactly 500 reservations succeed; the 501st gets 0 rows |
+| `CHECK (reserved BETWEEN 0 AND on_hand)` | Any other code path that forgets the guard fails loudly |
+| Stock feed recomputed from `stock` every minute (121 ms per shop) and pushed to each marketplace | Marketplace counts follow the database; a hot single row can still become a lock queue under thousands of orders per second (see Transactions) |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Transactions: lost updates](/blogs/databases/transactions/session-2-anomalies/concept-4-lost-updates) | The anomaly in the first case |
+| [Transactions: atomic updates](/blogs/databases/transactions/session-7-application-patterns/concept-1-atomic-updates) | Guarded updates and their alternatives |
+| Concept 1 | Why stock is per variant |
+| [Session 3, rewrites](/blogs/databases/schema-design/session-3-json-columns/concept-5-rewrites-and-type-drift) | Why stock should not live inside a big JSON document |
+
+## Key takeaways
+
+1. Stock is per SKU per warehouse; the shop-to-warehouse mapping is a table.
+2. Availability is a join and a sum: 35 buffers for a product page, 121 ms for a 60,000-row shop feed.
+3. Read-then-write in the application lost an update in both engines, and no constraint noticed.
+4. The CHECK turned an unguarded increment's oversell into an error; without it the row read 1 on hand, 2 reserved.
+5. A guarded `UPDATE … WHERE on_hand - reserved >= qty` makes "sold out" a row count of 0.
+
+## Check questions
+
+1. Why is `shop_warehouse` a table and not a rule in the sync code?
+2. In the read-then-write case, why did both buyers succeed, and why did the CHECK not stop the second?
+3. Why did B's unguarded `reserved = reserved + 1` see A's change in MySQL, although MySQL's default isolation is `REPEATABLE READ`?
+4. What did the row look like after the unguarded increment with the CHECK dropped?
+5. MySQL reported "0 rows affected" for B in two different cases. What did it mean in each?
+6. Write the reservation statement for an order of 3 units, and say how the application knows it failed.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-4-products-and-skus/concept-3-stock-per-warehouse/answers">Worked answers to Q1–Q6</DeepDive>

@@ -1,0 +1,235 @@
+---
+title: "Concept 5: The MongoDB catalog document"
+description: "The same catalog in MongoDB, two shapes: one document per product with variants and every marketplace listing embedded (3.8 kB average), or a product document with variants (595 B) plus one document per listing variant (231 B). A product page was one read either way (1 vs 2 ms). A shop's price feed took 340 ms through $unwind against 190 ms from the listing collection. A price change was stored as a 16-byte delta in both shapes, but each touched the whole 4.2 kB document when embedded; a change that grew the document rewrote all of it (22.4 MB for 5,000 updates). Dot notation across an array returned 5,000 T-shirts for a size/color pair that does not exist; $elemMatch returned 0. A unique index on variants.sku allowed the same SKU twice inside one document."
+type: "concept"
+tags: ["schema-design", "mongodb", "catalog", "embedding", "multikey-index"]
+status: "draft"
+sources:
+  - "https://www.mongodb.com/docs/manual/reference/operator/query/elemMatch/"
+  - "https://www.mongodb.com/docs/manual/core/indexes/index-types/index-multikey/"
+  - "https://www.mongodb.com/docs/manual/core/index-unique/"
+  - "https://www.mongodb.com/docs/manual/reference/operator/update/positional-filtered/"
+---
+
+<Tldr>
+A product with its variants is a natural document: read together, written by the same team, bounded (2–6 variants). Marketplace listings are different: 4 shops per product, written by sync jobs on the marketplaces' schedule, and read per shop. Two shapes were measured on the same 20,000 products / 90,000 SKUs / 360,000 listing variants. **Embedded** (`catalog_embedded`): one document per product with `variants[].listings[]`, **3,756 bytes** average. **Referenced**: `catalog_product` with `variants[]` (**595 bytes**) plus `catalog_listing`, one **231-byte** document per listing variant. A product page cost one read (1 ms) or two (2 ms). A shop's price feed (59,996 prices) took **340 ms** through two `$unwind`s against **190 ms** with an index on `shop_id`. A same-size price change was stored as a **16-byte delta** in both shapes, but WiredTiger counted the whole document as affected: **21.2 MB for 5,000 updates embedded vs 1.15 MB** separate; a change that **grew** the embedded document rewrote it entirely (**22.4 MB**). Two traps of arrays of sub-documents: `{'variants.attrs.size': 'XL', 'variants.attrs.color': 'white'}` returned **5,000** T-shirts although no white XL exists (the conditions matched different variants); `$elemMatch` returned **0**. A unique index on `variants.sku` rejected a SKU used in another document (E11000) but **accepted the same SKU twice in one document**.
+</Tldr>
+
+## Two shapes
+
+```js
+// catalog_embedded: everything about a product
+{ _id: 5, brand: 'b06', category: 'tshirt', name: 'Tee 5',
+  variants: [ { variant_id: 19, sku: 'SKU-00005-0',
+                attrs: { color: 'black', size: 'S', fabric: 'polyester', fit: 'regular' },
+                listings: [ { shop_id: 2, marketplace: 'tiktok', external_item_id: '2000000005',
+                              external_model_id: '2000000005-19',
+                              price: { amount: Decimal128('274550.00'), currency: 'VND' } }, … ] }, … ] }
+// catalog_product: the same without listings;  catalog_listing: one document per listing variant
+{ _id: 1, product_id: 1, variant_id: 1, sku: 'SKU-00001-0', shop_id: 1, marketplace: 'shopee',
+  external_item_id: '1000000001', external_model_id: '1000000001-1',
+  price: { amount: Decimal128('…'), currency: 'VND' } }
+```
+
+| Term | Meaning |
+|---|---|
+| Embedded | Child data stored inside the parent document |
+| Referenced | Child data in its own collection, joined by an id |
+| Multikey index | An index on a field inside an array: one entry per array element |
+| `$elemMatch` | Requires all conditions to match the **same** array element |
+| `arrayFilters` | Names array elements to update: `variants.$[v].listings.$[l]` |
+| WiredTiger modify | Storage update applied as a small delta instead of a full new value |
+| **✓ / ✗** | Correct and cheap / wrong or expensive |
+
+| Collection | Documents | Average size | Data | On disk (compressed) | Indexes |
+|---|---|---|---|---|---|
+| `catalog_embedded` | 20,000 | 3,756 B (max 5,054) | 71.6 MB | 10.5 MB | 0.1 MB |
+| `catalog_product` | 20,000 | 595 B (max 836) | 11.3 MB | 3.1 MB | 0.1 MB + secondary |
+| `catalog_listing` | 360,000 | 231 B | 79.3 MB | 11.4 MB | 13.3 MB |
+
+<Flow
+  title="MongoDB: embedded listings vs a listing collection"
+  height={400}
+  nodes={[
+    { id: 'app', label: 'Catalog / sync service', sub: 'one request', x: 290, y: 20, w: 220 },
+    { id: 'emb', label: 'catalog_embedded', sub: '20,000 docs, 3.8 kB', x: 20, y: 160, w: 220 },
+    { id: 'prod', label: 'catalog_product', sub: '20,000 docs, 595 B', x: 290, y: 160, w: 220 },
+    { id: 'lst', label: 'catalog_listing', sub: '360,000 docs, 231 B', x: 560, y: 160, w: 220 },
+    { id: 'embv', label: 'Embedded result', sub: 'outcome', x: 20, y: 310, w: 300 },
+    { id: 'refv', label: 'Referenced result', sub: 'outcome', x: 480, y: 310, w: 300 },
+  ]}
+  edges={[
+    { id: 'a-emb', from: 'app', to: 'emb' },
+    { id: 'a-prod', from: 'app', to: 'prod' },
+    { id: 'a-lst', from: 'app', to: 'lst' },
+    { id: 'emb-v', from: 'emb', to: 'embv' },
+    { id: 'prod-v', from: 'prod', to: 'refv' },
+    { id: 'lst-v', from: 'lst', to: 'refv' },
+  ]}
+  cases={[
+    {
+      title: 'Product page',
+      path: 'catalog_embedded ✓ 1 document, 1 ms → catalog_product + catalog_listing ✓ 1 + 24 documents, 2 ms',
+      summary: 'Both are cheap; embedding saves one indexed query.',
+      steps: [
+        {
+          title: 'Embedded',
+          note: 'find({ _id: 5 }): one 4,978-byte document with 6 variants × 4 listings. 1–2 ms (best of 5: 1 ms).',
+          active: ['app', 'emb', 'embv'],
+          edges: ['a-emb', 'emb-v'],
+          subs: { embv: '✓ 1 read, 1 ms' },
+        },
+        {
+          title: 'Referenced',
+          note: 'find({ _id: 5 }) on catalog_product (832 bytes), then find({ product_id: 5 }) on catalog_listing (24 documents, index on product_id): 2 ms best of 5. Before that index existed the second query was a COLLSCAN, 89 ms.',
+          active: ['app', 'prod', 'lst', 'refv'],
+          edges: ['a-prod', 'a-lst', 'prod-v', 'lst-v'],
+          subs: { refv: '✓ 2 reads, 2 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Filter variants: white XL T-shirts',
+      path: 'dot notation ✗ 5,000 products, none correct → $elemMatch ✓ 0',
+      summary: 'Each dot-notation condition may match a different array element.',
+      steps: [
+        {
+          title: 'Dot notation',
+          note: 'Every T-shirt has an XL variant (black) and a white variant (S or M), so both conditions are true for the document. Index on { variants.attrs.size, variants.attrs.color }: 5,000 keys, 5,000 documents returned, 23 ms. No white XL exists.',
+          code: "db.catalog_product.find({ category: 'tshirt', 'variants.attrs.size': 'XL', 'variants.attrs.color': 'white' })",
+          active: ['app', 'prod', 'refv'],
+          edges: ['a-prod', 'prod-v'],
+          subs: { refv: '✗ 5,000 wrong matches' },
+        },
+        {
+          title: '$elemMatch',
+          note: 'Both conditions on the same variant: 0 returned, 0 keys examined, 2 ms. White M: 5,000, correct.',
+          code: "db.catalog_product.find({ category: 'tshirt', variants: { $elemMatch: { 'attrs.size': 'XL', 'attrs.color': 'white' } } })",
+          active: ['prod', 'refv'],
+          edges: ['prod-v'],
+          subs: { refv: '✓ 0 (correct)' },
+        },
+      ],
+    },
+    {
+      title: 'Price feed for one shop',
+      path: 'catalog_embedded ✗ $unwind × 2, 340 ms → catalog_listing ✓ index on shop_id, 190 ms',
+      summary: 'Data read per shop is easier to read when stored per shop.',
+      steps: [
+        {
+          title: 'Embedded',
+          note: '$match on variants.listings.shop_id = 4, $unwind variants, $unwind variants.listings, $match again, $project: 59,996 prices, 340 ms best of 3. Every matching product document is read whole.',
+          active: ['app', 'emb', 'embv'],
+          edges: ['a-emb', 'emb-v'],
+          subs: { embv: '✗ 340 ms' },
+        },
+        {
+          title: 'Listing collection',
+          note: 'find({ shop_id: 4 }, { external_model_id: 1, price: 1 }) with the { shop_id, external_model_id } index: 59,996 documents, 190 ms best of 3.',
+          active: ['app', 'lst', 'refv'],
+          edges: ['a-lst', 'lst-v'],
+          subs: { refv: '✓ 190 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Update 5,000 prices',
+      path: 'embedded: delta 16 B, whole 4.2 kB doc affected (21.2 MB), growth rewrites it (22.4 MB) → separate: 1.15 MB affected',
+      summary: 'The document is the unit the storage engine handles.',
+      steps: [
+        {
+          title: 'Embedded, same-size change',
+          note: "updateOne({ _id: product }, { $set: { 'variants.$[v].listings.$[l].price.amount': … } }, { arrayFilters: [{ 'v.variant_id': … }, { 'l.shop_id': 4 }] }), 5,000 times: 880 ms best of 3. WiredTiger cursor stats: 5,000 modify calls, 80,000 bytes modified (16 per update), 21,186,862 bytes affected (the whole document each time).",
+          active: ['app', 'emb', 'embv'],
+          edges: ['a-emb', 'emb-v'],
+          subs: { embv: '16 B delta, 21.2 MB affected' },
+        },
+        {
+          title: 'Embedded, a change that grows the document',
+          note: "Adding a promo field to the same 5,000 listings: 0 modify calls, 5,000 insert calls (full overwrite), 22,447,154 bytes written. Any sync that adds a field rewrites the product's whole document.",
+          active: ['emb', 'embv'],
+          edges: ['emb-v'],
+          subs: { embv: '✗ growth: 22.4 MB rewritten' },
+        },
+        {
+          title: 'Listing collection',
+          note: "updateOne({ _id: listing variant }, { $set: { 'price.amount': … } }), 5,000 times: 709 ms best of 3; 5,000 modify calls, 80,000 bytes modified, 1,149,266 bytes affected.",
+          active: ['app', 'lst', 'refv'],
+          edges: ['a-lst', 'lst-v'],
+          subs: { refv: '✓ 1.15 MB affected' },
+        },
+      ],
+    },
+    {
+      title: 'Unique SKU inside an array',
+      path: 'other document ✓ E11000 → same document ✗ duplicate accepted',
+      summary: 'A unique multikey index compares documents, not elements of one document.',
+      steps: [
+        {
+          title: 'Across documents',
+          note: "createIndex({ 'variants.sku': 1 }, { unique: true }). A new product reusing SKU-00001-0: E11000 duplicate key error collection: sd34.catalog_product index: variants.sku_1 dup key: { variants.sku: \"SKU-00001-0\" }.",
+          active: ['app', 'prod', 'refv'],
+          edges: ['a-prod', 'prod-v'],
+          subs: { refv: '✓ E11000' },
+        },
+        {
+          title: 'Inside one document',
+          note: 'A new product whose two variants both have sku SKU-NEW-0: inserted. The index stores one entry per distinct value per document. Check duplicates within the array in the application or with a validator expression.',
+          active: ['prod', 'refv'],
+          edges: ['prod-v'],
+          subs: { refv: '✗ same SKU twice accepted' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Measurement | Embedded listings | Product + listing collection |
+|---|---|---|
+| Product page | 1 read, 1 ms | 2 reads, 2 ms (89 ms without an index on `product_id`) |
+| Shop price feed (59,996) | 340 ms (`$unwind` × 2) | 190 ms |
+| 5,000 price changes | 880 ms, 21.2 MB affected | 709 ms, 1.15 MB affected |
+| 5,000 changes that add a field | 22.4 MB rewritten | (one 231-byte document each) |
+| Data / on disk | 71.6 / 10.5 MB | 11.3 + 79.3 / 3.1 + 11.4 MB, plus 13.3 MB of indexes |
+
+Timings are from a JavaScript loop in `mongosh` on the shared server (best of 3 or 5); the WiredTiger counters come from `db.collection.stats().wiredTiger.cursor` before and after, and belong to these collections only.
+
+<Pitfall>
+Two silent traps sit in every array of sub-documents. Dot notation (`'variants.attrs.size': 'XL', 'variants.attrs.color': 'white'`) asks "does some variant have XL and some variant have white", and it returned 5,000 T-shirts that do not exist as a white XL; use `$elemMatch` whenever two conditions must hold for the same element. And a `unique: true` index on `variants.sku` does not stop a duplicate inside the same document.
+</Pitfall>
+
+## Real-world scenario: who writes the document
+
+| Data | Writer | Read by | Shape |
+|---|---|---|---|
+| Product, brand, category, variants with attributes | Brand team, rarely | Product pages, search | One document per product, variants embedded (bounded: 2–6) |
+| Listings: ids, titles, prices per shop | Three marketplace sync jobs, often | Sync jobs per shop, order import | One document per listing variant, indexed by `(shop_id, external_model_id)` |
+| Stock per warehouse | Every order | Stock feed, order allocation | Own collection, one document per SKU per warehouse, guarded updates as in Concept 3 |
+| Price history | Pricing team, campaigns | Disputes, campaign uploads | Own collection, append-only (Concept 4) |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Indexing: MongoDB special indexes](/blogs/databases/indexing/session-7-specialist-indexes/concept-3-mongodb-special) | Multikey and wildcard indexes |
+| [Session 3, type drift](/blogs/databases/schema-design/session-3-json-columns/concept-5-rewrites-and-type-drift) | `$jsonSchema` validation for these collections |
+| Concept 1 | The relational version of the same three levels |
+
+## Key takeaways
+
+1. Embed what is bounded and written together (variants); reference what has its own writers and readers (marketplace listings, stock, price history).
+2. A product page is cheap in both shapes (1 vs 2 ms); per-shop reads and writes favour a listing collection (190 vs 340 ms, 1.15 vs 21.2 MB affected).
+3. Growing an embedded document rewrites it whole: 22.4 MB for 5,000 small additions.
+4. Use `$elemMatch` for conditions on the same array element: dot notation returned 5,000 wrong matches.
+5. Unique multikey indexes do not see duplicates inside one document.
+
+## Check questions
+
+1. Why are variants a good fit for embedding and listings a poor one?
+2. Why did the dot-notation query return 5,000 T-shirts for "white XL", and how many did `$elemMatch` return?
+3. Both shapes changed 16 bytes per price update. Why did the embedded shape affect 21.2 MB and the separate one 1.15 MB?
+4. What happened when the update added a field instead of changing a value?
+5. Which duplicate SKU did the unique index on `variants.sku` reject, and which did it accept?
+6. Where would you put stock in this MongoDB model, and why not inside `variants`?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-4-products-and-skus/concept-5-mongodb-catalog-shape/answers">Worked answers to Q1–Q6</DeepDive>
