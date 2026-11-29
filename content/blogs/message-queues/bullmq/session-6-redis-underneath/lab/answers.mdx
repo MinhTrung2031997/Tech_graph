@@ -1,0 +1,79 @@
+---
+title: "Answers: Redis underneath BullMQ session quiz"
+description: "Worked answers to the Session 6 quiz, with the lab's measured values."
+companion: "answers"
+tags: ["bullmq", "redis", "aof", "eviction", "sentinel", "redis-cluster", "lab", "answers"]
+status: "draft"
+sources:
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/"
+  - "https://redis.io/docs/latest/develop/reference/eviction/"
+  - "https://redis.io/docs/latest/commands/wait/"
+---
+
+<Tldr>
+BullMQ inherits every property of the Redis underneath it: what a crash keeps, what a full memory does, what a failover loses, how keys are placed. The queue can only be as reliable as that Redis plus the checks your application adds.
+</Tldr>
+
+## Q1. The lost id counter
+
+**Question:** with no persistence, even the id counter was gone after the restart. What problem does that cause besides the lost jobs?
+
+`bull:labels:id` restarts at 1, so new jobs reuse ids that were handed out before the crash. Any record outside Redis that stored a job id (an order row, a log line, a support ticket) now points at a different job. Custom ids derived from business keys (`label:<orderId>:<parcel>`) avoid this.
+
+> **Common mistake:** treating auto-generated BullMQ ids as stable references.
+
+## Q2. everysec vs no
+
+**Question:** AOF `no` survived `kill -9` while AOF `everysec` lost jobs in this lab. Why is `everysec` still the better production choice?
+
+`kill -9` tests a process crash. With `no`, Redis never fsyncs; the bytes survive only because the kernel is still alive to flush them later (up to about 30 s on Linux by default). In a machine crash or power loss those unflushed seconds are gone. `everysec` caps the unsynced window at about 1 s. The `everysec` losses in this lab (only the fsynced part came back, 1 job in 5 of 5 runs here) came from the Docker-on-macOS runtime, and they show what any machine crash does to unsynced data: the bound is what matters, and `everysec`'s bound is about 1 s, `no`'s about 30 s.
+
+> **Common mistake:** choosing a durability setting from `kill -9` tests alone.
+
+## Q3. Empty jobs without errors
+
+**Question:** why did jobs whose hash was evicted complete without any error under `allkeys-lru`?
+
+Eviction deleted the job hashes but not the ids in the wait list. The fetch script moved each id to active and wrote a few fields (`processedOn`, attempt count) into a fresh hash; the worker called the processor with empty data, the processor did not validate its input and returned, so the job completed. The lab run: 20,000 processed, about 13,000 with empty data, 0 failed (2 errors for hashes evicted while their jobs were active).
+
+> **Common mistake:** assuming missing data makes a job fail. Validate required fields in the processor and throw.
+
+## Q4. A full queue cannot drain
+
+**Question:** why can a full Redis under `noeviction` not drain its own queue?
+
+Fetching a job runs a script that writes (lock key, active list, events). Under `noeviction`, Redis rejects scripts that may write while memory is above `maxmemory`, without looking at whether they would eventually free memory. So workers got only OOM errors (44,725 in 6 s in this run) and processed 0 of the 9,937 waiting jobs. Someone must free memory (clean finished jobs, raise `maxmemory`) first.
+
+> **Common mistake:** waiting for the workers to catch up. They cannot start.
+
+## Q5. Which jobs case b lost
+
+**Question:** in Exercise 3 case b, which acknowledged jobs were lost, and why exactly those?
+
+The jobs acknowledged in roughly the last 2 s before the primary was killed (216 in this run, acknowledged between +5,794 and +7,570 ms; 321 and 257 in earlier runs). While the replica was paused, the primary kept acknowledging adds and streaming them; earlier writes of the pause most likely still reached the replica through its socket buffer and were applied after it resumed, the latest ones did not. The promoted replica therefore lacked exactly the newest acknowledged jobs.
+
+> **Common mistake:** expecting the loss to be all writes during the pause, or none. It is whatever the replica had not received when it was promoted.
+
+## Q6. WAIT returned 0
+
+**Question:** what does `WAIT 1 200` returning 0 mean for the job just added, and how should the producer react?
+
+The job is on the primary, but no replica confirmed it within 200 ms; it would be lost if the primary died now. The producer should not re-add it at once with a new id. It should record it as unconfirmed (an outbox row or a retry list) and re-add later with the same custom `jobId`, so that a job that did survive is deduplicated. In the lab, 48 adds were unconfirmed and all 30,716 confirmed adds survived.
+
+> **Common mistake:** treating 0 as "the add failed". It means "not yet known to be safe".
+
+## Q7. CROSSSLOT and its fix
+
+**Question:** why did the first add fail on Redis Cluster with the default prefix, and what is the cost of the hash-tag fix?
+
+The add script touches several keys of the queue, which hashed to different slots (`bull:labels:wait` 2384, `…:active` 3684, `…:1` 16329), and Redis Cluster refuses any script with keys in more than one slot: `CROSSSLOT Keys in request don't hash to the same slot`. A hash tag (`prefix: '{labels}'`) makes every key hash only `labels` (slot 9188). The cost: the whole queue lives on one master and cannot use the others; to spread load you need several queues with different tags (three tags landed on three masters).
+
+> **Common mistake:** expecting a cluster to make one queue faster.
+
+## Q8. Sizing 500,000 jobs
+
+**Question:** using Exercise 5, estimate the memory for 500,000 waiting label jobs and for 500,000 completed jobs kept by default.
+
+Exercise 5 measured 686 bytes per waiting job and 1,079 bytes per completed job kept by default, with a 268-byte payload. 500,000 waiting: 500,000 × 686 B ≈ 343 MB. 500,000 completed and kept: 500,000 × 1,079 B ≈ 540 MB, and it keeps growing with every processed job. With `removeOnComplete: { count: 1000 }`, completed jobs stay at about 1 MB per queue (1.8 MB measured after 100,000 jobs).
+
+> **Common mistake:** forgetting that the default keeps every completed job. Over a day of 11.11 traffic, completed jobs outgrow the backlog.

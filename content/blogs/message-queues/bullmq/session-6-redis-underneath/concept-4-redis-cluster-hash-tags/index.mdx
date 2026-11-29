@@ -1,0 +1,202 @@
+---
+title: "Concept 4: On Redis Cluster, a queue lives in one hash slot"
+description: "Every BullMQ script touches several keys of one queue at once, and Redis Cluster only runs a script whose keys hash to the same slot. Measured on a 3-master Redis 8.8.4 cluster: with the default prefix the keys of queue labels fell in slots 2384, 3684 and 16329 and the first add failed with CROSSSLOT; with a hash-tag prefix (labels in braces) every key hashed to slot 9188. Three queues tagged tiktok, shopee and lazada landed on three different nodes and processed 1,000 jobs each in 40–409 ms."
+type: "concept"
+tags: ["bullmq", "redis", "redis-cluster", "hash-tags", "sharding"]
+status: "draft"
+sources:
+  - "https://redis.io/docs/latest/operate/oss_and_stack/reference/cluster-spec/#hash-tags"
+  - "https://docs.bullmq.io/bull/patterns/redis-cluster"
+---
+
+<Tldr>
+Redis Cluster splits the key space into **16,384 hash slots** (CRC16 of the key, mod 16384) spread over the masters, and it refuses any multi-key command or Lua script whose keys fall in different slots. BullMQ's scripts always touch several keys of one queue: `moveToActive` reads `wait`, `active`, `prioritized`, `delayed`, `marker`, `meta` and the job hash. With the default prefix, those keys of the queue `labels` hashed to slots **2384** (`bull:labels:wait`), **3684** (`…:active`) and **16329** (`…:1`), and the first `add` failed: **`CROSSSLOT Keys in request don't hash to the same slot`**. A **hash tag** fixes it: only the part between `{` and `}` is hashed, so with `prefix: '{labels}'` every key of the queue went to slot **9188**. The cost: one queue lives on **one** node and cannot be spread. Scale out by using several queues: `{tiktok}`, `{shopee}` and `{lazada}` hashed to slots **14145**, **3429** and **6810**, on three different masters, and each processed 1,000 jobs in **40–409 ms**.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Hash slot | `CRC16(key) mod 16384`; each master owns ranges of slots (here split three ways by `redis-cli --cluster create`) |
+| `CROSSSLOT` | Error for a command or script whose keys are in different slots, even if the slots are on the same node |
+| Hash tag | If a key contains `{…}`, only the text inside the first braces is hashed: `{labels}:labels:wait` and `{labels}:labels:1` share a slot |
+| BullMQ `prefix` | Replaces `bull` at the start of every key: `prefix: '{labels}'` gives `{labels}:labels:wait`, `{labels}:labels:active`, … |
+| `IORedis.Cluster` | Client that knows the slot map and sends each command to the node owning the slot |
+| **✓ / ✗** | All keys of the script in one slot: it runs / keys in several slots: Redis refuses it |
+
+Slots computed by the cluster itself (`CLUSTER KEYSLOT`):
+
+```text
+bull:labels:wait          slot 2384
+bull:labels:active        slot 3684
+bull:labels:1             slot 16329
+{labels}:labels:wait      slot 9188
+{labels}:labels:active    slot 9188
+{labels}:labels:1         slot 9188
+{tiktok}:labels:wait      slot 14145
+{shopee}:labels:wait      slot 3429
+{lazada}:labels:wait      slot 6810
+```
+
+## Default prefix: the script is refused
+
+<Flow
+  title="Default prefix bull: the keys of one queue land in three slots"
+  height={360}
+  nodes={[
+    { id: 'client', label: 'Producer', sub: 'IORedis.Cluster', x: 20, y: 20, w: 180 },
+    { id: 'slot', label: 'Key → slot', sub: 'CRC16 mod 16384', x: 300, y: 20, w: 200 },
+    { id: 'a', label: 'Master A', sub: 'slots 0–5460', x: 610, y: 20, w: 170 },
+    { id: 'cross', label: '✗ CROSSSLOT', sub: 'script refused', x: 210, y: 160, w: 170 },
+    { id: 'b', label: 'Master B', sub: 'slots 5461–10922', x: 610, y: 160, w: 170 },
+    { id: 'c', label: 'Master C', sub: 'slots 10923–16383', x: 610, y: 290, w: 170 },
+  ]}
+  edges={[
+    { id: 'c-s', from: 'client', to: 'slot', label: 'EVALSHA' },
+    { id: 's-a', from: 'slot', to: 'a', quiet: true },
+    { id: 's-c', from: 'slot', to: 'c', quiet: true },
+    { id: 's-x', from: 'slot', to: 'cross' },
+  ]}
+  cases={[
+    {
+      title: 'queue.add on the default prefix',
+      path: 'add script keys → slots 2384, 3684, 16329 → ✗ different slots → CROSSSLOT, nothing stored',
+      summary: 'A queue with the default prefix cannot run a single command on Redis Cluster.',
+      steps: [
+        {
+          title: 'The add script declares its keys',
+          note: 'Like every BullMQ script, it passes all the keys it will touch (wait, meta, id counter, events, marker, the job key …) so Redis Cluster can route it.',
+          code: "const q = new Queue('labels', { connection: new IORedis.Cluster(nodes) });\nawait q.add('label', { order: 'SP-1' });",
+          active: ['client', 'slot'],
+          edges: ['c-s'],
+        },
+        {
+          title: 'The keys hash to different slots',
+          note: 'bull:labels:wait → 2384 and bull:labels:active → 3684 (both on master A), bull:labels:1 → 16329 (master C). Being on the same node would not help: the rule is one slot per command.',
+          active: ['slot', 'a', 'b', 'c'],
+          edges: ['s-a', 's-c'],
+          subs: { a: 'wait 2384, active 3684', b: 'none of these keys', c: 'job key 16329' },
+        },
+        {
+          title: '✗ CROSSSLOT',
+          note: 'ReplyError: CROSSSLOT Keys in request don\'t hash to the same slot. The add fails; nothing is stored. Every other BullMQ operation on this queue fails the same way.',
+          active: ['slot', 'cross', 'client'],
+          edges: ['s-x'],
+          subs: { cross: 'add failed' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Hash-tag prefix: one slot per queue, one queue per node
+
+<Flow
+  title="prefix {name}: each queue in one slot, queues spread over masters"
+  height={360}
+  nodes={[
+    { id: 'client', label: 'Producers', sub: 'one queue per market', x: 20, y: 20, w: 180 },
+    { id: 'slot', label: 'Key → slot', sub: 'hash only the {tag}', x: 300, y: 20, w: 200 },
+    { id: 'a', label: 'Master A', sub: 'slots 0–5460', x: 610, y: 20, w: 170 },
+    { id: 'one', label: '✓ One slot', sub: 'script runs', x: 20, y: 160, w: 170 },
+    { id: 'b', label: 'Master B', sub: 'slots 5461–10922', x: 610, y: 160, w: 170 },
+    { id: 'c', label: 'Master C', sub: 'slots 10923–16383', x: 610, y: 290, w: 170 },
+  ]}
+  edges={[
+    { id: 'c-s', from: 'client', to: 'slot', label: 'EVALSHA' },
+    { id: 's-a', from: 'slot', to: 'a', quiet: true },
+    { id: 's-b', from: 'slot', to: 'b', quiet: true },
+    { id: 's-c', from: 'slot', to: 'c', quiet: true },
+    { id: 's-one', from: 'slot', to: 'one' },
+  ]}
+  cases={[
+    {
+      title: 'One queue with prefix {labels}',
+      path: 'all keys {labels}:… → slot 9188 ✓ → master B runs every script of this queue',
+      summary: 'The hash tag puts the whole queue in one slot, so its scripts run, all on one master.',
+      steps: [
+        {
+          title: 'Only the tag is hashed',
+          note: '{labels}:labels:wait, {labels}:labels:active and {labels}:labels:1 all hash "labels": slot 9188, master B.',
+          code: "new Queue('labels', { connection: cluster, prefix: '{labels}' });",
+          active: ['client', 'slot', 'b'],
+          edges: ['c-s', 's-b'],
+          subs: { b: 'slot 9188: whole queue' },
+        },
+        {
+          title: '✓ Scripts run',
+          note: 'Every add, fetch and finish of this queue goes to master B. The flip side: this queue cannot use the CPU or memory of A and C.',
+          active: ['slot', 'one', 'b'],
+          edges: ['s-one', 's-b'],
+        },
+      ],
+    },
+    {
+      title: 'Three queues: {tiktok}, {shopee}, {lazada}',
+      path: '{tiktok} → 14145 (C), {shopee} → 3429 (A), {lazada} → 6810 (B) → ✓ each queue on its own master',
+      summary: 'Scale out with more queues, not with a bigger queue.',
+      steps: [
+        {
+          title: 'Each tag hashes to its own slot',
+          note: 'Slots 14145, 3429 and 6810: one per master in this cluster. Which master a tag lands on is decided by CRC16, not by you; check with CLUSTER KEYSLOT and rename tags if two hot queues share a master.',
+          active: ['client', 'slot', 'a', 'b', 'c'],
+          edges: ['c-s', 's-a', 's-b', 's-c'],
+          subs: { a: '{shopee} 3429', b: '{lazada} 6810', c: '{tiktok} 14145' },
+        },
+        {
+          title: '✓ 1,000 jobs per queue',
+          note: 'Each queue added and processed 1,000 jobs (worker concurrency 20) in 40–409 ms over four runs. Afterwards DBSIZE was 1,005–1,006 on each master: the load is spread because the queues are.',
+          active: ['slot', 'one', 'a', 'b', 'c'],
+          edges: ['s-one'],
+          subs: { a: 'DBSIZE 1006', b: 'DBSIZE 1005', c: 'DBSIZE 1005' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+| Property | Consequence |
+|---|---|
+| Scripts need one slot | Every BullMQ queue on Redis Cluster needs a hash tag in its prefix (or its name) |
+| One queue = one slot = one master | A single hot queue gets no benefit from more masters |
+| Several queues spread | Split by marketplace, brand or job type to use the whole cluster |
+| Flows across queues | A parent and its children in different queues may be on different masters; BullMQ's flow scripts then need the same tag on both queues (put related queues under one prefix, from the documentation) |
+| CRC16 decides placement | Verify with `CLUSTER KEYSLOT` that hot queues do not share a master |
+
+<Pitfall>
+Moving an existing BullMQ deployment from a single Redis to Redis Cluster is not a connection-string change. With the default prefix, every queue operation fails with `CROSSSLOT` the moment you switch. Changing the prefix also changes every key name, so jobs already waiting under `bull:…` are invisible to workers using `{labels}`: drain the old queues first or migrate them, and roll producers and workers over together.
+</Pitfall>
+
+## Real-world scenario: label generation across three marketplaces
+
+An enabler's single Redis for label jobs hit 90 % CPU during 11.11 from one huge queue. Moving to a 3-master Redis Cluster did nothing at first: the queue, behind a hash tag, still lived on one master. The team split it by marketplace (`{tiktok}`, `{shopee}`, `{lazada}`), which also matched the carriers' separate rate limits per marketplace account (Session 4, Concept 4). Each queue now has its own master, its own limiter and its own workers; a TikTok Shop backlog no longer slows Shopee labels. They kept the order flow parent in the same tag group as its label children so the flow scripts stay in one slot.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Partitioning Session 5 (shard keys)](/blogs/databases/partitioning-sharding/session-5-choosing-a-shard-key/concept-3-targeted-vs-scatter-gather) | The same trade-off: the shard key decides what can be done in one place |
+| [Session 4, Concept 4](/blogs/message-queues/bullmq/session-4-delays-priorities-schedules/concept-4-rate-limits-and-concurrency) | Splitting queues also splits rate limits |
+| Concept 3 | Each master in a cluster still needs replicas for failover |
+| [Kafka Session 1 lab](/blogs/message-queues/kafka/session-1-the-log/lab) | Kafka spreads one topic over partitions; a BullMQ queue cannot be spread |
+
+## Key takeaways
+
+1. Redis Cluster runs a script only when all its keys are in one hash slot; BullMQ scripts touch many keys of a queue.
+2. Default prefix: slots 2384, 3684, 16329 for one queue, and the first add failed with `CROSSSLOT`.
+3. `prefix: '{labels}'` put every key in slot 9188, so the queue works, on one master.
+4. To use the cluster, split work into several queues with different tags: three queues landed on three masters.
+5. Changing the prefix renames every key: plan the migration.
+
+## Check questions
+
+1. Why did the first `add` fail on Redis Cluster with the default prefix, even though two of the keys were on the same master?
+2. What part of `{labels}:labels:wait` does Redis hash, and why does that fix the error?
+3. A team moves its one large queue to a 6-master cluster with a hash-tag prefix. How much faster does it get, and why?
+4. How would you split the label work of three marketplaces across a cluster, and what else does the split give you?
+5. What happens to jobs already waiting when you change a queue's prefix from `bull` to `{labels}`?
+6. Two hot queues' tags hash to slots on the same master. How do you find out, and what can you do?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-6-redis-underneath/concept-4-redis-cluster-hash-tags/answers">Worked answers to Q1–Q6</DeepDive>

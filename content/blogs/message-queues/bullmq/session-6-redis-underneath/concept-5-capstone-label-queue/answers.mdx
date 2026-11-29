@@ -1,0 +1,69 @@
+---
+title: "Answers: Capstone: a label queue for marketplace orders"
+description: "Worked answers to the Session 6 Concept 5 check questions."
+companion: "answers"
+tags: ["bullmq", "redis", "capstone", "sizing", "answers"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/going-to-production"
+  - "https://docs.bullmq.io/guide/jobs/job-ids"
+---
+
+<Tldr>
+A production queue is sized from measured bytes per job, isolated per downstream limit, made durable as far as Redis allows, and backed by a reconciler against the system of record for the rest.
+</Tldr>
+
+## Q1. Memory for 2 million waiting labels
+
+**Question:** estimate the Redis memory for a backlog of 2 million waiting label jobs with this payload, and what you would set `maxmemory` to.
+
+Measured: 686 bytes per waiting job with the 268-byte payload. 2,000,000 × 686 B ≈ 1.37 GB. Add the parents (one per order, similar size, so about 0.7 GB more if orders average 3 parcels, less for single-parcel orders), the events streams (about 0.5 MB per queue), completed jobs within the retention cap (1,000 per queue × 1,079 B ≈ 1 MB) and Redis overhead (replication buffers, AOF rewrite copy-on-write during a rewrite). A `maxmemory` of about 4 GB with an alert at 75 % (3 GB) leaves room for the backlog to double before anyone has to act, and the host needs extra RAM beyond `maxmemory` for fork-based AOF rewrites.
+
+> **Common mistake:** sizing from the payload size (268 B). Redis spent 686 B per waiting job, about 2.6 times the payload, on the hash fields, list entry and key overhead.
+
+## Q2. One queue per marketplace
+
+**Question:** why does the design use one label queue per marketplace instead of one queue with priorities?
+
+The limits are per marketplace and carrier account: a 429 from TikTok Shop's carrier must pause only TikTok labels, but the open-source limiter and `worker.rateLimit` act on a whole queue (Session 4, Concept 4). Separate queues also give separate backlogs and metrics, stop one marketplace's backlog from occupying all worker slots, and, on Redis Cluster, let the queues live on different masters (Concept 4). Priorities only order one backlog; they do not isolate limits or capacity.
+
+> **Common mistake:** using priorities to keep a slow marketplace from blocking others. Priority-ordered jobs still share one limiter and one set of slots.
+
+## Q3. Ask the database, not Redis
+
+**Question:** after a failover, why does the reconciler query the order database instead of checking whether the job exists in Redis?
+
+Because "no job in Redis" has two meanings: the job was lost (it must be re-added), or it completed and retention removed it (it must not be re-added). Redis cannot tell them apart. The order database can: an order that is ready for a label and has no label row needs one; an order with a label row does not, whatever Redis holds. The database is also what survived the failover with its committed state.
+
+> **Common mistake:** reconciling by `queue.getJob(id)`. With `removeOnComplete`, finished work looks exactly like lost work.
+
+## Q4. A second run of the same jobId
+
+**Question:** a re-add with `jobId: label:TT-58001:1` ran a second time. Under which condition, and what prevents a second label being bought?
+
+Measured: a re-add was ignored while a job with that id existed (waiting, or kept as completed), and ran again after the completed job had been removed (`queue.remove`, which is what `removeOnComplete` does when the cap is exceeded). Protection comes from the side effect: the label job first checks the order database for an existing label for this order and parcel and skips the carrier call if there is one, and it passes `label:TT-58001:1` as the carrier's idempotency key where the carrier supports one, so a duplicate request returns the existing label.
+
+> **Common mistake:** keeping all completed jobs forever to make jobId dedup permanent. That is unbounded memory growth (1,079 B per job) in exchange for a guarantee the database gives for free.
+
+## Q5. Payment captures instead of labels
+
+**Question:** which settings from Concepts 1–3 would you change if the queue issued payment captures instead of labels?
+
+- **Concept 1:** consider AOF `always` if the add rate fits (399 sequential adds/s measured per connection; more with batching), since a lost capture costs money and is not retried by any customer.
+- **Concept 3:** `min-replicas-to-write 1` with a small `min-replicas-max-lag`, and `add` + `WAIT 1 200` on the producer, writing unconfirmed adds to an outbox table; measured 0 of 11,360 and 0 of 30,716 confirmed jobs lost.
+- **Concept 2:** unchanged (`noeviction` is already required), with a tighter memory alert.
+- **Application:** gateway idempotency key = order id, and a reconciler against the payment gateway's records, not only the order database.
+
+> **Common mistake:** applying the same settings to every queue. Labels can be re-created cheaply; captures need the stricter, slower path.
+
+## Q6. Three alerts
+
+**Question:** list three alerts you would configure for this queue and the threshold for each, using numbers from this session.
+
+1. **Redis memory:** `used_memory` above 75 % of `maxmemory` (3 GB of 4 GB). Concept 2 showed that at 100 % adds fail and workers stop (19,680 OOM errors in 6 s, 0 processed), so the alert must fire well before.
+2. **Oldest waiting job / backlog age:** age of the oldest job in each `{market}:label` wait list above the SLA (for example 30 minutes), plus the age of the oldest parent in `waiting-children` (Session 5, Concept 2: a stuck parent never fails on its own).
+3. **Replication and failover:** replica `master_link_down_since_seconds` or lag above 2 s (the window in which acknowledged jobs can be lost, Concept 3), and any `+switch-master` event from Sentinel, which should trigger an immediate reconciler run.
+
+Also useful: `CONFIG GET maxmemory-policy` ≠ `noeviction` as a deploy-time check, and the failed-job rate per queue.
+
+> **Common mistake:** alerting only on failed jobs. Silent eviction and stuck parents produce no failed jobs at all.

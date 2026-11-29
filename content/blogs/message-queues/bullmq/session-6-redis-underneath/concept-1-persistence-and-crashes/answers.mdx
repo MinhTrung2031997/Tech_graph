@@ -1,0 +1,65 @@
+---
+title: "Answers: What a Redis crash takes from your queue"
+description: "Worked answers to the Session 6 Concept 1 check questions."
+companion: "answers"
+tags: ["bullmq", "redis", "aof", "rdb", "durability", "answers"]
+status: "draft"
+sources:
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/"
+---
+
+<Tldr>
+"Acknowledged" and "durable" are different promises. Redis acknowledges from memory; the persistence mode decides how much of what it acknowledged a crash can take back.
+</Tldr>
+
+## Q1. Losing the id counter
+
+**Question:** with no persistence, even `bull:labels:id` was gone after the restart. Why is that worse than losing the jobs alone?
+
+`bull:<queue>:id` is the counter `INCR`ed for every job without a custom id. After the restart it starts again at 1, so new jobs get ids 1, 2, 3 … that were already used before the crash. Anything outside Redis that stored a job id (an order row saying "label job 1834", logs, a support ticket) now points at a different job, and lookups by id return the wrong job. Lost jobs are a gap; reused ids are wrong data.
+
+> **Common mistake:** keying business records by BullMQ's auto-generated ids. Use your own ids (`label:<orderId>:<parcel>`) when the id must mean something outside Redis.
+
+## Q2. RDB and the 2,000 jobs
+
+**Question:** why did RDB snapshots keep none of the 2,000 jobs, and what would come back if a snapshot had been taken 10 minutes earlier?
+
+The rule `save 60 10000` takes a snapshot only after 60 s **and** 10,000 changes; the test ran for under a second with 2,000 adds, so no snapshot existed when the process was killed: 0 of 2,000 in every run. With a snapshot from 10 minutes earlier, Redis would restart with the queue as it was then: jobs added since are missing, and jobs that completed since are back in `wait` or `active` and run again (stalled active jobs are moved back to wait by the stalled check).
+
+> **Common mistake:** thinking snapshots lose "only a little". They lose everything since the last snapshot and resurrect what finished since.
+
+## Q3. Between the script and the reply
+
+**Question:** what does Redis do with each write between running the script and replying, under `everysec` and under `always`?
+
+Under both, the effects of the script are appended to the AOF buffer and written to the AOF file in the event loop before replies are sent (so after the reply, the bytes are at least in the kernel's page cache). Under `always`, Redis also calls `fsync` on the file before sending the reply, so the bytes are on the disk. Under `everysec`, a background thread calls `fsync` about once a second; the reply goes out before the bytes are on disk. Measured cost: 0.14 ms per sequential add with `everysec`, 2.5 ms with `always`.
+
+> **Common mistake:** believing `everysec` buffers writes in Redis for a second. It writes immediately; only the `fsync` is deferred.
+
+## Q4. appendfsync no
+
+**Question:** `appendfsync no` kept all jobs in 10 of 10 kills. Why is it still a weak setting for a job queue?
+
+The test killed the **process**. The AOF bytes were already written to the kernel, which survived and later put them on disk, so Redis replayed all 2,000. A **machine** crash (power loss, kernel panic, a VM that is stopped hard) loses everything the kernel had not yet flushed, and with `no` Redis never asks it to: on Linux the kernel flushes dirty pages within about 30 s by default (from the documentation). So `no` can lose tens of seconds of acknowledged jobs, against about 1 s with `everysec`.
+
+> **Common mistake:** testing durability only with `kill -9`. It tests the process, not the disk.
+
+## Q5. always: sequential vs bulk
+
+**Question:** why did `always` cost 2.5 ms per sequential add but only doubled the time of `addBulk`?
+
+A sequential add waits for its own reply, so each add pays one `fsync` (about 2.4 ms here) on top of 0.1 ms of work: 399 adds/s. `addBulk` sends 1,000 adds in one pipeline; Redis runs the scripts back to back and the writes of the whole batch are flushed and fsynced together before the replies go out, so 20 fsyncs cover 20,000 jobs: 635 ms instead of 315 ms. Producers that batch (webhook handlers that add jobs per page of orders) pay little for `always`; producers that add one job per HTTP request pay the full fsync each time.
+
+> **Common mistake:** benchmarking `always` with `addBulk` only and concluding it is nearly free.
+
+## Q6. Invoice jobs
+
+**Question:** which mode would you choose for a queue of invoice jobs, and what would you add on the application side?
+
+AOF `everysec` with a replica (Concept 3) is the usual choice: about 1 s of acknowledged jobs at risk on a machine crash, at almost no cost. Choose `always` if the producer cannot re-create lost jobs and its add rate fits (399 sequential adds/s per connection measured, more with batching). Either way, on the application side:
+
+1. Make the job idempotent: the invoice service rejects a second invoice for the same order id, so a resurrected or retried job is harmless.
+2. Reconcile: a scheduled job that finds delivered orders without an invoice and re-adds their jobs, so a lost job is recreated within minutes.
+3. Use your own job ids (`invoice:<orderId>`), so a re-added job is deduplicated rather than doubled.
+
+> **Common mistake:** relying on Redis persistence alone. Even `always` does not protect against a job lost before `add` returned, or a bug that removes jobs; reconciliation does.

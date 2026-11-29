@@ -1,0 +1,211 @@
+---
+title: "Concept 2: A full Redis either drops jobs silently or stops everything"
+description: "BullMQ needs maxmemory-policy noeviction. Measured on Redis 8.8.4 with maxmemory 20 MB and 1.5 KB jobs: with allkeys-lru all 20,000 adds were acknowledged while 10,075 job hashes were evicted; a worker then completed all 20,000 jobs, 13,024 of them with empty data, and reported 0 failures. With noeviction, adds failed with an OOM error from add 9,830 on, and workers could not fetch the 9,854 waiting jobs either: 19,680 OOM errors in 6 s, 0 jobs processed."
+type: "concept"
+tags: ["bullmq", "redis", "maxmemory", "eviction", "noeviction"]
+status: "draft"
+sources:
+  - "https://redis.io/docs/latest/develop/reference/eviction/"
+  - "https://docs.bullmq.io/guide/going-to-production"
+---
+
+<Tldr>
+When Redis reaches `maxmemory`, its **eviction policy** decides what happens. With **`allkeys-lru`** (common on caches) Redis deletes the least recently used keys to make room, and for a queue those are the **job hashes** of jobs waiting longest, while their ids stay in the wait list. Measured with 20 MB and 1.5 KB jobs: all **20,000** adds acknowledged, **10,075** keys evicted, and a worker "completed" all 20,000 jobs, **13,024 with empty data**, **0 failed**. Silent data loss. BullMQ warns at start-up: `IMPORTANT! Eviction policy is allkeys-lru. It should be "noeviction"`. With **`noeviction`**, writes fail instead: adds got `OOM command not allowed when used memory > 'maxmemory'` from add **9,830** on. But a full Redis also blocks the **workers**, because fetching a job writes (lock, active list, events): **19,680 OOM errors in 6 s, 0 jobs processed**. `noeviction` is required, and you must never let the queue's Redis fill up.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `maxmemory` | Memory limit for the dataset (20 MB in the test, `used_memory` 19.97–20.11 MB when full) |
+| `allkeys-lru` | When full, evict the least recently used keys of any kind until the write fits |
+| `noeviction` | When full, reject commands that may add memory with `OOM command not allowed …` |
+| `evicted_keys` | `INFO stats` counter of keys deleted by eviction |
+| Script flags | BullMQ's Lua scripts may write, so Redis rejects them as a whole when memory is over the limit, even scripts that would free memory |
+| **✓ / ✗** | The write fits (or the job hash is present) / the write is rejected (or the hash was evicted) |
+
+## allkeys-lru: jobs lose their data
+
+<Flow
+  title="allkeys-lru: Redis evicts job hashes, the ids stay"
+  height={370}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: '20,000 × 1.5 KB', x: 20, y: 20, w: 180 },
+    { id: 'mem', label: 'Redis 20 MB', sub: 'allkeys-lru', x: 300, y: 20, w: 200 },
+    { id: 'evict', label: 'Eviction', sub: 'delete LRU keys', x: 600, y: 20, w: 180 },
+    { id: 'wait', label: 'labels:wait', sub: 'list of ids', x: 20, y: 160, w: 180 },
+    { id: 'hash', label: 'job hashes', sub: 'bull:labels:<id>', x: 300, y: 160, w: 200 },
+    { id: 'worker', label: 'Worker', sub: 'concurrency 20', x: 600, y: 160, w: 180 },
+    { id: 'present', label: '✓ Hash present', sub: 'real job data', x: 420, y: 290, w: 170 },
+    { id: 'missing', label: '✗ Hash evicted', sub: 'empty data, completed', x: 610, y: 290, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-m', from: 'producer', to: 'mem', label: 'add' },
+    { id: 'm-w', from: 'mem', to: 'wait', label: 'LPUSH' },
+    { id: 'm-e', from: 'mem', to: 'evict', label: 'full' },
+    { id: 'e-h', from: 'evict', to: 'hash', label: 'DEL' },
+    { id: 'wk-h', from: 'worker', to: 'hash', label: 'HGETALL' },
+    { id: 'wk-p', from: 'worker', to: 'present' },
+    { id: 'wk-m', from: 'worker', to: 'missing' },
+  ]}
+  cases={[
+    {
+      title: '20,000 adds into 20 MB',
+      path: 'add → memory full → evict LRU ✓ → job hashes deleted, ids kept in wait → every add acknowledged',
+      summary: 'The producer sees no error at all.',
+      steps: [
+        {
+          title: 'Adds until memory is full',
+          note: 'Each add writes the job hash (1.5 KB data) and LPUSHes the id. BullMQ printed IMPORTANT! Eviction policy is allkeys-lru. It should be "noeviction" when it connected, and carried on.',
+          active: ['producer', 'mem', 'wait'],
+          edges: ['p-m', 'm-w'],
+          subs: { mem: 'used 19.97 MB' },
+        },
+        {
+          title: 'Eviction makes room',
+          note: 'Every further write first evicts least-recently-used keys. The oldest untouched keys are the hashes of the jobs added first, which wait longest. evicted_keys = 10,075 after the run.',
+          active: ['mem', 'evict', 'hash'],
+          edges: ['m-e', 'e-h'],
+          subs: { hash: '10,075 evicted' },
+        },
+        {
+          title: 'All 20,000 acknowledged',
+          note: 'The wait list holds all 20,000 ids; 10,075 of them point to a hash that no longer exists. No error reached the producer.',
+          active: ['producer', 'wait', 'hash'],
+          subs: { wait: '20,000 ids', hash: '9,925 left' },
+        },
+      ],
+    },
+    {
+      title: 'A worker drains the queue',
+      path: 'fetch id → HGETALL: ✓ data present or ✗ hash evicted → processor gets empty data → job completed, 0 failed',
+      summary: 'Jobs without data run and "succeed".',
+      steps: [
+        {
+          title: '✓ Jobs whose hash survived',
+          note: 'Normal processing with the real data.',
+          active: ['worker', 'hash', 'present'],
+          edges: ['wk-h', 'wk-p'],
+        },
+        {
+          title: '✗ Jobs whose hash was evicted',
+          note: 'The fetch script moves the id to active and recreates a hash with only the fields it sets (processedOn, attempts); the processor receives a job with empty data. Measured over 6 s: 20,000 processed, 13,024 with empty data (more than the 10,075 evicted before, because processing also writes and evicts), 0 failed, 0 errors.',
+          active: ['worker', 'hash', 'missing'],
+          edges: ['wk-h', 'wk-m'],
+          subs: { missing: '13,024 empty, 0 failed' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## noeviction: writes fail, including the workers'
+
+<Flow
+  title="noeviction: a full Redis rejects adds and fetches"
+  height={300}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: '1.5 KB jobs', x: 20, y: 20, w: 180 },
+    { id: 'mem', label: 'Redis 20 MB', sub: 'noeviction', x: 300, y: 20, w: 200 },
+    { id: 'worker', label: 'Worker', sub: 'concurrency 20', x: 600, y: 20, w: 180 },
+    { id: 'addok', label: '✓ Add accepted', sub: 'below maxmemory', x: 20, y: 160, w: 170 },
+    { id: 'addoom', label: '✗ Add rejected', sub: 'OOM error', x: 210, y: 160, w: 170 },
+    { id: 'fetchok', label: '✓ Fetch works', sub: 'below maxmemory', x: 420, y: 160, w: 170 },
+    { id: 'fetchoom', label: '✗ Fetch rejected', sub: 'OOM, 0 processed', x: 610, y: 160, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-m', from: 'producer', to: 'mem', label: 'add' },
+    { id: 'm-ok', from: 'mem', to: 'addok' },
+    { id: 'm-oom', from: 'mem', to: 'addoom' },
+    { id: 'wk-m', from: 'worker', to: 'mem', label: 'fetch' },
+    { id: 'wk-ok', from: 'worker', to: 'fetchok' },
+    { id: 'wk-oom', from: 'worker', to: 'fetchoom' },
+  ]}
+  cases={[
+    {
+      title: 'Adds until full',
+      path: 'add ✓ … 9,829 → add 9,830 ✗ OOM → the producer gets an error and can retry or alert',
+      summary: 'No silent loss: the producer knows the job was not stored.',
+      steps: [
+        {
+          title: '✓ Adds below the limit',
+          note: 'Same 1.5 KB jobs. Every add up to number 9,829 succeeded.',
+          active: ['producer', 'mem', 'addok'],
+          edges: ['p-m', 'm-ok'],
+          subs: { mem: 'filling' },
+        },
+        {
+          title: '✗ Add 9,830 rejected',
+          note: 'ReplyError: OOM command not allowed when used memory > \'maxmemory\'. script: 5ab432e8…, on @user_script:589. A few later adds slipped in as memory fluctuated: 9,854 jobs stored, 0 keys evicted, every stored job complete.',
+          active: ['producer', 'mem', 'addoom'],
+          edges: ['p-m', 'm-oom'],
+          subs: { mem: 'used 20.11 MB' },
+        },
+      ],
+    },
+    {
+      title: 'Workers on a full Redis',
+      path: 'fetch script may write → ✗ OOM → worker retries → ✗ OOM … → 0 jobs processed while memory stays full',
+      summary: 'A full queue cannot drain itself: freeing memory needs the writes that are now refused.',
+      steps: [
+        {
+          title: 'Below the limit: ✓ fetch',
+          note: 'Normally moveToActive writes the lock key, pushes to active and appends an event.',
+          active: ['worker', 'mem', 'fetchok'],
+          edges: ['wk-m', 'wk-ok'],
+        },
+        {
+          title: '✗ Full: every fetch is refused',
+          note: 'Redis rejects the whole script because it is flagged as writing, even though completing jobs would eventually free memory. Measured: in 6 s, 19,680 OOM errors from the worker and 0 jobs processed; all 9,854 stayed in wait. Recovery needs a human: raise maxmemory or delete keys (old completed/failed jobs) with commands that free memory.',
+          active: ['worker', 'mem', 'fetchoom'],
+          edges: ['wk-m', 'wk-oom'],
+          subs: { fetchoom: '19,680 errors in 6 s' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+| Policy | When Redis is full | For a queue |
+|---|---|---|
+| `allkeys-lru` / `allkeys-lfu` / `allkeys-random` | Deletes any keys | Silent loss of job data; jobs run with empty data and "succeed". Never |
+| `volatile-*` | Deletes keys that have a TTL | BullMQ keys mostly have no TTL, so it behaves like `noeviction` until it does not; do not rely on it |
+| `noeviction` | Rejects writes with an OOM error | Required. Adds fail loudly, but workers stop too |
+
+<Pitfall>
+Never share one Redis between a cache and BullMQ. The cache wants `allkeys-lru`, the queue needs `noeviction`; whichever you choose, one of them breaks. Run the queue on its own Redis (or database number on its own instance with its own policy), alert at 70–80 % of `maxmemory`, and cap retention with `removeOnComplete` / `removeOnFail` (Concept 5) so that finished jobs cannot fill it.
+</Pitfall>
+
+## Real-world scenario: the shared Redis that ate the labels
+
+A team moved its label queue onto the Redis already used for product-page caching to save a node. The cache's `allkeys-lru` policy had worked for months. On 11.11, cached pages and 400,000 waiting label jobs competed for memory; Redis evicted the oldest label jobs' hashes. Workers completed thousands of label jobs with empty data: the carrier API calls were skipped because the job had no order id, the jobs returned `undefined`, and the dashboard showed 0 failures. Customers' parcels left without labels until a warehouse lead noticed. The queue moved back to a dedicated Redis with `noeviction`, a memory alert at 75 %, and a guard in the processor that throws when required fields are missing.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 5 | Memory per job, and how retention settings keep Redis from filling |
+| Concept 1 | The other way to lose jobs: a restart without persistence |
+| [Session 5, Concept 3](/blogs/message-queues/bullmq/session-5-flows-and-events/concept-3-progress-and-logs) | Logs and progress also live in this memory |
+| [Comparing Session 1 lab](/blogs/message-queues/comparing/session-1-log-vs-queue-vs-job-store/lab) | Kafka and RabbitMQ keep messages on disk; a Redis queue lives in RAM |
+
+## Key takeaways
+
+1. With `allkeys-lru`, a full Redis deleted 10,075 job hashes while all 20,000 adds were acknowledged.
+2. Jobs whose hash was evicted ran with empty data and completed: 13,024 of them, 0 failures reported.
+3. With `noeviction`, adds failed with an OOM error from add 9,830: loud, not silent.
+4. A full Redis also refuses workers' fetches (19,680 errors, 0 processed): the queue cannot drain itself.
+5. Dedicated Redis, `noeviction`, a memory alert and retention limits are all required.
+
+## Check questions
+
+1. Why did `allkeys-lru` evict job hashes rather than wait-list entries?
+2. A worker processed 13,024 jobs with empty data and reported 0 failures. Why no errors?
+3. Why do workers fail on a full Redis with `noeviction`, although completing jobs would free memory?
+4. What does BullMQ print when it connects to a Redis with the wrong policy, and why does it not refuse to start?
+5. How would you recover a queue Redis that is full under `noeviction`?
+6. Name three measures that keep a queue's Redis from filling up during an 11.11 backlog.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-6-redis-underneath/concept-2-eviction-policy/answers">Worked answers to Q1–Q6</DeepDive>
