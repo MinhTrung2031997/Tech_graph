@@ -1,0 +1,266 @@
+---
+title: "Concept 3: Record batches and bytes on disk"
+description: "Kafka stores record batches, not single messages: a 61-byte batch header, then about 9 bytes of varint fields per record before its key and value. 10,000 orders of 979 bytes (key + value) took 10,486,058 bytes sent one per batch, 70 bytes of overhead each, and 9,886,028 bytes in batches of 1,000, 10 bytes each. For 31-byte stock updates the overhead was 69% of the disk space unbatched and 21% batched."
+type: "concept"
+tags: ["kafka", "record-batch", "storage", "overhead", "varint"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#recordbatch"
+  - "https://kafka.apache.org/documentation/#record"
+  - "https://kafka.apache.org/documentation/#producerconfigs_batch.size"
+  - "https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md"
+---
+
+<Tldr>
+The broker never stores "a message". It stores the **record batch** the producer sent, byte for byte: a **61-byte header** (base offset, length, CRC, timestamps, producer id …) followed by the records, each record carrying about **9 bytes** of variable-length fields before its key and value. So the per-message cost depends on how many records share a header. Measured with 10,000 orders (979 bytes of key + value on average): **70 bytes** of overhead per message sent one per batch (10,486,058 bytes on disk), **12.8 bytes** in batches of 16, **10.0 bytes** in batches of 1,000 (9,886,028 bytes). For 31-byte stock updates the same header turned **69%** of the disk into overhead when unbatched, against **21%** batched. Batching also cut the send time for 10,000 orders from 1,385 ms to 108 ms (Session 2).
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Record batch | The unit written to the log, replicated and returned to consumers: header + N records. `count` in `kafka-dump-log` output |
+| Batch header | 61 bytes: baseOffset 8, batchLength 4, partitionLeaderEpoch 4, magic 1, crc 4, attributes 2, lastOffsetDelta 4, baseTimestamp 8, maxTimestamp 8, producerId 8, producerEpoch 2, baseSequence 4, records count 4 |
+| Record | One message inside a batch: length, attributes, timestamp delta, offset delta, key length, key, value length, value, header count |
+| Varint | Variable-length integer: small numbers take 1 byte. Offsets and timestamps are stored as deltas from the batch header, so they stay small |
+| Overhead | Bytes on disk minus key and value bytes |
+| `batch.num.messages` / `batch.size` | Client settings capping records or bytes per batch (librdkafka defaults 10,000 and 1,000,000 bytes; the Java client's `batch.size` default is 16,384) |
+| **✓ / ✗** | Payload bytes / overhead bytes |
+
+Dump of one unbatched order, the first message in partition 0 of `orders`:
+
+```text
+baseOffset: 0 lastOffset: 0 count: 1 producerId: -1 ... position: 0 size: 1042 magic: 2 compresscodec: none
+| offset: 0 keySize: 6 valueSize: 966 key: shop-3 payload: {"order_id":"ORD-000001003", ...
+```
+
+1,042 bytes on disk for 972 bytes of key + value: 70 bytes = 61 (header) + 9 (record fields: length 2, attributes 1, timestamp delta 1, offset delta 1, key length 1, value length 2, header count 1).
+
+## One record per batch
+
+<Flow
+  title="Kafka: one order sent as its own batch"
+  height={380}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: '1 record per batch', x: 20, y: 20, w: 170 },
+    { id: 'hdr', label: 'Batch header', sub: '61 B, once per batch', x: 270, y: 20, w: 200 },
+    { id: 'rec', label: 'Record fields', sub: '9 B of varints', x: 270, y: 120, w: 200 },
+    { id: 'key', label: 'Key', sub: 'shop-3, 6 B', x: 270, y: 220, w: 200 },
+    { id: 'val', label: 'Value', sub: 'order JSON, 966 B', x: 270, y: 320, w: 200 },
+    { id: 's0', label: 'Log @0', sub: 'batch offset 0', x: 590, y: 20, w: 190 },
+    { id: 's1', label: 'Log @1042', sub: 'batch offset 1', x: 590, y: 120, w: 190 },
+    { id: 'ovh', label: '✗ Overhead', sub: 'per message', x: 590, y: 220, w: 190 },
+    { id: 'pay', label: '✓ Payload', sub: 'per message', x: 590, y: 320, w: 190 },
+  ]}
+  edges={[
+    { id: 'p-h', from: 'producer', to: 'hdr' },
+    { id: 'h-r', from: 'hdr', to: 'rec' },
+    { id: 'r-k', from: 'rec', to: 'key' },
+    { id: 'k-v', from: 'key', to: 'val' },
+    { id: 'h-s0', from: 'hdr', to: 's0', label: 'append' },
+    { id: 'r-s1', from: 'rec', to: 's1', quiet: true },
+    { id: 'k-o', from: 'key', to: 'ovh', quiet: true },
+    { id: 'v-p', from: 'val', to: 'pay', quiet: true },
+  ]}
+  cases={[
+    {
+      title: '1 KB order, one per batch',
+      path: 'header 61 B ✗ + record fields 9 B ✗ + key 6 B ✓ + value 966 B ✓ → 1,042 B at @0 → next batch at @1042',
+      summary: '70 bytes of every 1,042 are not your data: 6.7%.',
+      steps: [
+        {
+          title: 'The batch header',
+          note: 'Every batch starts with 61 bytes: where it starts (baseOffset), how long it is, a CRC over the batch, the first and last timestamps, the producer id and sequence used for idempotence (-1 here: idempotence off) and the record count (1).',
+          active: ['producer', 'hdr'],
+          edges: ['p-h'],
+          subs: { hdr: '✗ 61 B header' },
+        },
+        {
+          title: 'The record fields',
+          note: 'The record itself: total length (2-byte varint), attributes (1), timestamp delta from the batch (1, it is 0), offset delta (1, also 0), key length (1), value length (2), header count (1). 9 bytes.',
+          active: ['hdr', 'rec'],
+          edges: ['h-r'],
+          subs: { rec: '✗ 9 B fields' },
+        },
+        {
+          title: 'Key and value',
+          note: 'Then the 6 bytes of "shop-3" and the 966 bytes of JSON, unchanged: the broker does not parse or re-encode them.',
+          active: ['rec', 'key', 'val'],
+          edges: ['r-k', 'k-v'],
+          subs: { key: '✓ 6 B', val: '✓ 966 B' },
+        },
+        {
+          title: 'Appended: 1,042 bytes',
+          note: 'The broker appends the batch as it arrived at byte 0. The next order\'s batch starts at byte 1,042. Over 10,000 orders: 10,486,058 bytes on disk for 9,786,058 bytes of key + value, exactly 70 bytes each.',
+          code: 'baseOffset: 0 lastOffset: 0 count: 1 position: 0 size: 1042\nbaseOffset: 1 lastOffset: 1 count: 1 position: 1042 size: 1044',
+          active: ['hdr', 's0', 's1', 'ovh', 'pay'],
+          edges: ['h-s0', 'r-s1', 'k-o', 'v-p'],
+          subs: { s0: '✓ 1,042 B', s1: 'next batch', ovh: '70 B (6.7%)', pay: '972 B' },
+        },
+      ],
+    },
+    {
+      title: '31-byte stock update, one per batch',
+      path: 'header 61 B ✗ + record fields 7 B ✗ + key 8 B ✓ + value 23 B ✓ → 99 B per message, 69% overhead',
+      summary: 'The header does not shrink with the message.',
+      steps: [
+        {
+          title: 'A small message',
+          note: 'A stock-level update: key "SKU-1234" (8 bytes), value {"qty":17,"wh":"HCM1"} (about 23 bytes). The 61-byte header is the same, and the record fields are 7 bytes (the lengths fit in 1-byte varints).',
+          active: ['producer', 'hdr', 'rec', 'key', 'val'],
+          edges: ['p-h', 'h-r', 'r-k', 'k-v'],
+          subs: { hdr: '✗ 61 B header', rec: '✗ 7 B fields', key: '✓ 8 B', val: '✓ ~23 B' },
+        },
+        {
+          title: '10,000 updates: 987,800 bytes',
+          note: '10,000 updates with 307,800 bytes of key + value took 987,800 bytes on disk: 98.8 bytes per update, of which 68 are overhead. 69% of the partition is headers.',
+          active: ['s0', 'ovh', 'pay'],
+          edges: ['h-s0', 'k-o', 'v-p'],
+          subs: { s0: '98.8 B each', ovh: '68 B (69%)', pay: '30.8 B' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Many records per batch
+
+<Flow
+  title="Kafka: 16 orders sharing one batch header"
+  height={330}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'accumulates records', x: 20, y: 20, w: 170 },
+    { id: 'acc', label: 'Partition queue', sub: 'until batch is full', x: 20, y: 150, w: 170 },
+    { id: 'hdr', label: 'Batch header', sub: '61 B, once', x: 280, y: 20, w: 190 },
+    { id: 'r0', label: 'Record 0', sub: 'delta 0', x: 280, y: 130, w: 190 },
+    { id: 'r15', label: 'Record 15', sub: 'delta 15', x: 280, y: 250, w: 190 },
+    { id: 'log', label: 'Log segment', sub: 'one append', x: 590, y: 20, w: 190 },
+    { id: 'ovh', label: '✗ Overhead', sub: 'per message', x: 590, y: 130, w: 190 },
+    { id: 'pay', label: '✓ Payload', sub: 'per message', x: 590, y: 250, w: 190 },
+  ]}
+  edges={[
+    { id: 'p-a', from: 'producer', to: 'acc' },
+    { id: 'a-h', from: 'acc', to: 'hdr' },
+    { id: 'h-r0', from: 'hdr', to: 'r0' },
+    { id: 'r0-r15', from: 'r0', to: 'r15', label: '…' },
+    { id: 'h-l', from: 'hdr', to: 'log', label: 'append' },
+    { id: 'r0-o', from: 'r0', to: 'ovh', quiet: true },
+    { id: 'r15-p', from: 'r15', to: 'pay', quiet: true },
+  ]}
+  cases={[
+    {
+      title: '16 orders per batch (batch.size 16,384)',
+      path: 'queue fills 16 records ✓ → header 61 B once ✗ → 16 × (≈9 B fields ✗ + ≈979 B payload ✓) → 15.9 KB batch → 12.8 B per message',
+      summary: 'The Java client default batch size: the header cost drops to 3.8 bytes per message.',
+      steps: [
+        {
+          title: 'Records wait in the partition queue',
+          note: 'With batch.size = 16,384 bytes, the client groups records for the same partition until the next one would not fit: 16 orders of about 990 bytes.',
+          code: "kafka().producer({ 'batch.size': 16384 })",
+          active: ['producer', 'acc'],
+          edges: ['p-a'],
+          subs: { acc: '16 records' },
+        },
+        {
+          title: 'One header, sixteen records',
+          note: 'The batch gets one 61-byte header. Each record stores its offset and timestamp as a delta from the header (offset delta 0 … 15), so the record fields stay at about 9 bytes.',
+          active: ['acc', 'hdr', 'r0', 'r15'],
+          edges: ['a-h', 'h-r0', 'r0-r15'],
+          subs: { hdr: '✗ 61 B ÷ 16', r0: 'offset delta 0', r15: 'offset delta 15' },
+        },
+        {
+          title: '630 batches for 10,000 orders',
+          note: '10,000 orders became 630 batches and 9,914,488 bytes: 128,430 bytes of overhead = 630 × 61 for headers + about 9 per record. 12.8 bytes per message, 1.3%.',
+          active: ['hdr', 'log', 'ovh', 'pay'],
+          edges: ['h-l', 'r0-o', 'r15-p'],
+          subs: { log: '630 batches', ovh: '12.8 B (1.3%)', pay: '978.6 B' },
+        },
+      ],
+    },
+    {
+      title: '1,000 orders per batch (librdkafka default)',
+      path: 'queue fills 1,000 records ✓ (batch.size 1,000,000) → header once ✗ → 1,000 × (≈10 B ✗ + ≈979 B ✓) → 10.0 B per message',
+      summary: 'Bigger batches leave only the per-record fields.',
+      steps: [
+        {
+          title: 'The JavaScript client default',
+          note: 'The client used here is built on librdkafka, whose batch.size default is 1,000,000 bytes and batch.num.messages 10,000. The lab handed it 1,000 messages at a time, so each send became one batch of 1,000.',
+          active: ['producer', 'acc', 'hdr'],
+          edges: ['p-a', 'a-h'],
+          subs: { acc: '1,000 records', hdr: '✗ 61 B ÷ 1,000' },
+        },
+        {
+          title: '10 batches for 10,000 orders',
+          note: '9,886,028 bytes on disk: 100,000 bytes of overhead, 10.0 per message. The header is negligible; what is left are the record fields, slightly over 9 bytes because offset deltas up to 999 need 2-byte varints.',
+          active: ['r0', 'r15', 'log', 'ovh', 'pay'],
+          edges: ['h-r0', 'r0-r15', 'h-l', 'r0-o', 'r15-p'],
+          subs: { r15: 'offset delta 999', log: '10 batches', ovh: '10.0 B (1.0%)', pay: '978.6 B' },
+        },
+      ],
+    },
+    {
+      title: '31-byte stock updates, batched',
+      path: 'queue fills ✓ → header once ✗ → per record ≈8 B fields ✗ + 30.8 B ✓ → 38.8 B per message, 21% overhead',
+      summary: 'Batching rescues small messages: from 98.8 to 38.8 bytes each.',
+      steps: [
+        {
+          title: '10,000 small updates batched',
+          note: 'Same 10,000 stock updates as the unbatched case, default batching: 387,770 bytes instead of 987,800. 38.8 bytes per update, of which 8 are overhead (21%).',
+          active: ['producer', 'acc', 'hdr', 'r0', 'r15', 'log', 'ovh', 'pay'],
+          edges: ['p-a', 'a-h', 'h-r0', 'r0-r15', 'h-l', 'r0-o', 'r15-p'],
+          subs: { log: '387,770 B', ovh: '8 B (21%)', pay: '30.8 B' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## The numbers
+
+10,000 messages per row, one partition, sizes of the `.log` file:
+
+| Messages | Records per batch | Batches | Key + value | On disk | Overhead per message |
+|---|---|---|---|---|---|
+| Orders, 979 B avg | 1 | 10,000 | 9,786,058 B | 10,486,058 B | 70.0 B (6.7%) |
+| Orders | 16 | 630 | 9,786,058 B | 9,914,488 B | 12.8 B (1.3%) |
+| Orders | 1,000 | 10 | 9,786,058 B | 9,886,028 B | 10.0 B (1.0%) |
+| Stock updates, 31 B avg | 1 | 10,000 | 307,800 B | 987,800 B | 68.0 B (69% of disk) |
+| Stock updates | batched (default) | | 307,800 B | 387,770 B | 8.0 B (21% of disk) |
+
+Sending time for the 10,000 orders: **1,385 ms** one per batch, **108 ms** with 16 per batch, **122 ms** with 1,000 per batch (one run each on a shared laptop). Session 2 measures the latency side of that trade.
+
+<Pitfall>
+The batch is also what the broker **replicates, compresses and returns** to consumers. Compression (Session 2) works on a whole batch, so a batch of one record barely compresses. Small batches multiply overhead in every place at once: disk, network, replication and consumer fetches.
+</Pitfall>
+
+## Real-world scenario: a stock-sync topic three times bigger than expected
+
+A brand publishes one stock-level message per SKU per warehouse whenever stock changes, about 30 bytes each, from a service that sends every message with `await producer.send(...)` and waits for the reply. Capacity planning assumed 30 bytes × 50 million updates a day = 1.5 GB a day. The topic grows by **4.9 GB** a day. Every update went out as its own batch: 99 bytes on disk each, as measured here. Sending updates without awaiting each one (or collecting them and sending an array) lets the client batch them; the same traffic then costs about 39 bytes per update, 1.9 GB a day, before compression.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | Batches are what the index points at and what the broker skips over |
+| [Session 2](/blogs/message-queues/kafka/session-2-producers/concept-1-batching-and-linger) | `linger.ms` and `batch.size`: the latency price of bigger batches |
+| [Session 2, compression](/blogs/message-queues/kafka/session-2-producers/concept-2-compression) | Compression is applied per batch |
+| [Session 1 lab](/blogs/message-queues/kafka/session-1-the-log/lab) | Exercise 3 reproduces the table |
+
+## Key takeaways
+
+1. Kafka stores, replicates and serves record batches exactly as the producer built them.
+2. One batch costs a 61-byte header; each record costs about 9 bytes of varint fields plus its key and value.
+3. One order per batch cost 70 bytes of overhead; 1,000 per batch cost 10.
+4. Small messages suffer most: 69% overhead unbatched, 21% batched, for 31-byte updates.
+5. Batch size is a producer decision; the broker never re-batches.
+
+## Check questions
+
+1. Account for the 70 bytes between 972 bytes of key + value and a 1,042-byte batch.
+2. Why does a record store an offset *delta* and a timestamp *delta* instead of the full values?
+3. 16 records per batch cost 12.8 bytes of overhead each, 1,000 per batch cost 10.0. Why doesn't the overhead go to zero?
+4. Why did the 31-byte updates take 98.8 bytes each when sent one per batch?
+5. A team sets `batch.size` very high but every message is still its own batch. What in their code could cause this?
+6. Which three other costs, besides disk, grow when batches are small?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-1-the-log/concept-3-record-batches/answers">Worked answers to Q1–Q6</DeepDive>
