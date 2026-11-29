@@ -1,0 +1,205 @@
+---
+title: "Concept 1: One connection, many channels"
+description: "An AMQP 0-9-1 client opens one TCP connection to RabbitMQ and runs many lightweight channels over it. In RabbitMQ 4.3.8 one connection cost about 63.5 KB of broker memory and each extra channel about 19.3 KB. A protocol error on one channel (redeclaring a durable queue as non-durable: 406 PRECONDITION_FAILED) closed only that channel; declaring a deprecated transient non-exclusive queue closed the whole connection (541 INTERNAL_ERROR) and all 100 channels with it."
+type: "concept"
+tags: ["rabbitmq", "amqp", "connections", "channels", "errors"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/connections"
+  - "https://www.rabbitmq.com/docs/channels"
+  - "https://www.rabbitmq.com/tutorials/amqp-concepts"
+  - "https://www.rabbitmq.com/docs/deprecated-features"
+---
+
+<Tldr>
+RabbitMQ speaks **AMQP 0-9-1**. A client opens one **TCP connection** and then opens **channels** on it: numbered, independent sessions that share the socket. Every publish, consume and declare happens on a channel. Measured in RabbitMQ 4.3.8: 100 connections added **6.36 MB** of broker memory (**about 63.5 KB each**), and 1,000 channels on one connection added **19.3 MB** (**about 19.3 KB each**). The two kinds of error have different reach. A **channel error** closes only that channel: redeclaring the durable queue `s1.orders` as non-durable returned `406 PRECONDITION_FAILED`, and channel 2 kept working. A **connection error** closes everything: declaring a transient non-exclusive queue, a feature RabbitMQ 4.3 denies by default, returned `541 INTERNAL_ERROR` and closed all 100 channels.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Connection | One TCP socket from the client to the broker (port 5672), with a protocol handshake and a login. Expensive: one Erlang process group and buffers on the broker |
+| Channel | A numbered session inside a connection (1, 2, 3 … up to `channel_max` = 2047 here). Cheap; one per thread or per task |
+| Frame | A unit on the wire, tagged with its channel number. Frames of all channels are interleaved on the socket (`frame_max` = 131,072 bytes here) |
+| Channel error | A soft error (e.g. 404 NOT_FOUND, 406 PRECONDITION_FAILED, 405 RESOURCE_LOCKED): the broker closes that channel only |
+| Connection error | A hard error (e.g. 541 INTERNAL_ERROR, 501 FRAME_ERROR): the broker closes the connection and every channel on it |
+| Declare | `exchange.declare` / `queue.declare`: create if missing, otherwise check the existing object has the same properties |
+| **✓ / ✗** | Operation succeeded / failed and closed the channel or connection |
+
+Measured with `rabbitmq-diagnostics memory_breakdown` on an idle broker:
+
+| State | Connection memory on the broker | Per object |
+|---|---|---|
+| Idle | 2,752 B | |
+| 100 connections, 1 channel each | 6,356,352 B (readers 4.26 MB, other 2.10 MB) | about 63.5 KB per connection |
+| Plus 1,000 channels on one connection | 25,614,096 B (channels 3.34 MB, other 14.86 MB, writers 2.82 MB) | about 19.3 KB per channel |
+
+`rabbitmqctl list_connections name channels recv_oct send_oct` after opening 100 channels on one connection:
+
+```text
+192.168.215.1:47794 -> 192.168.215.13:5672   100   1667   2192
+```
+
+The 100 channel opens cost 1,667 bytes received by the broker: channels are cheap to open on the wire too.
+
+## One connection, three kinds of outcome
+
+<Flow
+  title="RabbitMQ: channels share one connection, errors have different reach"
+  height={390}
+  nodes={[
+    { id: 'app', label: 'Node app', sub: 'amqplib 2.4.2', x: 20, y: 150, w: 140 },
+    { id: 'conn', label: 'Connection', sub: '1 TCP socket :5672', x: 220, y: 150, w: 170 },
+    { id: 'ch1', label: 'Channel 1', sub: 'declare s1.orders', x: 450, y: 30, w: 150 },
+    { id: 'ch2', label: 'Channel 2', sub: 'checkQueue', x: 450, y: 150, w: 150 },
+    { id: 'chn', label: 'Channels 3–100', sub: 'idle', x: 450, y: 270, w: 150 },
+    { id: 'queue', label: 'Queue s1.orders', sub: 'durable = true', x: 640, y: 150, w: 150 },
+    { id: 'ch1x', label: '✗ Channel closed', sub: '406 on channel 1', x: 640, y: 30, w: 150 },
+    { id: 'ok', label: '✓ Reply ok', sub: 'channel stays open', x: 640, y: 270, w: 150 },
+    { id: 'connx', label: '✗ Connection closed', sub: '541, all channels', x: 220, y: 300, w: 170 },
+  ]}
+  edges={[
+    { id: 'app-conn', from: 'app', to: 'conn', label: 'TCP' },
+    { id: 'conn-ch1', from: 'conn', to: 'ch1', quiet: true },
+    { id: 'conn-ch2', from: 'conn', to: 'ch2', quiet: true },
+    { id: 'conn-chn', from: 'conn', to: 'chn', quiet: true },
+    { id: 'ch1-queue', from: 'ch1', to: 'queue' },
+    { id: 'ch2-queue', from: 'ch2', to: 'queue' },
+    { id: 'ch1-ch1x', from: 'ch1', to: 'ch1x' },
+    { id: 'queue-ok', from: 'queue', to: 'ok' },
+    { id: 'conn-connx', from: 'conn', to: 'connx' },
+  ]}
+  cases={[
+    {
+      title: 'Open one connection and 100 channels',
+      path: 'TCP connect ✓ → AMQP handshake + login ✓ → channel.open × 100 ✓ → 1 connection, 100 channels',
+      summary: 'The connection is the expensive part; channels are numbered sessions on the same socket.',
+      subs: { conn: 'not connected', ch1: 'closed', ch2: 'closed', chn: 'closed' },
+      steps: [
+        {
+          title: 'Connect',
+          note: 'amqp.connect opens one TCP socket to port 5672, sends the protocol header AMQP 0-9-1, negotiates channel_max = 2047 and frame_max = 131,072, and logs in as guest. On the broker this one connection cost about 63.5 KB of memory (100 connections: 6.36 MB).',
+          code: "const conn = await amqp.connect('amqp://localhost:5672');",
+          active: ['app', 'conn'],
+          edges: ['app-conn'],
+          subs: { conn: '✓ open, 0 channels' },
+        },
+        {
+          title: 'Open 100 channels',
+          note: 'Each createChannel() sends channel.open with the next number: channel 1, 2 … 100. They share the socket; every frame carries its channel number. rabbitmqctl list_connections: channels = 100, recv_oct = 1,667 bytes. Each channel cost about 19.3 KB of broker memory (1,000 channels: 19.3 MB).',
+          code: 'for (let i = 0; i < 100; i++) chans.push(await conn.createChannel());   // numbers 1..100',
+          active: ['conn', 'ch1', 'ch2', 'chn'],
+          edges: ['conn-ch1', 'conn-ch2', 'conn-chn'],
+          subs: { conn: '✓ open, 100 channels', ch1: '✓ open', ch2: '✓ open', chn: '✓ open' },
+        },
+        {
+          title: 'Declare a durable queue on channel 1',
+          note: 'queue.declare creates s1.orders with durable = true and replies declare-ok on the same channel. A second declare with the same properties is a no-op that returns the same reply.',
+          code: "await chans[0].assertQueue('s1.orders', { durable: true });",
+          active: ['ch1', 'queue', 'ok'],
+          edges: ['ch1-queue', 'queue-ok'],
+          subs: { queue: 'durable, 0 msgs', ok: '✓ declare-ok' },
+        },
+      ],
+    },
+    {
+      title: 'Channel error: redeclare with other properties',
+      path: 'channel 1 queue.declare durable=false ✗ 406 → channel 1 closed ✗ → channel 2 ✓ still works → connection ✓ open',
+      summary: 'A soft error closes the channel that caused it, nothing else.',
+      subs: { conn: '✓ open, 100 channels', ch1: '✓ open', ch2: '✓ open', chn: '✓ open', queue: 'durable, 0 msgs' },
+      steps: [
+        {
+          title: 'Redeclare s1.orders as non-durable',
+          note: 'A declare is also an assertion. The queue exists with durable = true, so the broker refuses and closes channel 1: 406 PRECONDITION_FAILED - inequivalent arg \'durable\' for queue \'s1.orders\' in vhost \'/\': received \'false\' but current is \'true\'.',
+          code: "await chans[1].assertQueue('s1.orders', { durable: false });   // 406",
+          active: ['ch1', 'queue', 'ch1x'],
+          edges: ['ch1-queue', 'ch1-ch1x'],
+          subs: { ch1: '✗ closed', ch1x: '406, durable mismatch' },
+        },
+        {
+          title: 'Channel 2 is not affected',
+          note: 'checkQueue on channel 2 right after: { queue: \'s1.orders\', messageCount: 0, consumerCount: 0 }. The connection and the other 99 channels stay open. To retry, the client must open a new channel; the closed number cannot be reused until it is reopened.',
+          code: "await chans[2].checkQueue('s1.orders');   // ✓",
+          active: ['ch2', 'queue', 'ok', 'conn'],
+          edges: ['ch2-queue', 'queue-ok'],
+          subs: { ch2: '✓ open', ok: '✓ ok on channel 2', conn: '✓ open, 99 channels' },
+        },
+        {
+          title: 'Publish to an exchange that does not exist',
+          note: 'Another soft error: publishing to no.such.exchange closes that channel with 404 NOT_FOUND - no exchange \'no.such.exchange\' in vhost \'/\'. A publish has no reply, so the client only learns about it from the channel close. The overview then counted 98 channels.',
+          code: "chans[5].publish('no.such.exchange', 'x', Buffer.from('x'));   // channel closed: 404",
+          active: ['chn', 'conn'],
+          subs: { chn: '✗ one closed (404)', conn: '✓ open, 98 channels' },
+        },
+      ],
+    },
+    {
+      title: 'Connection error: a denied feature',
+      path: 'channel 3 queue.declare transient, non-exclusive ✗ → connection.close 541 ✗ → channels 1–100 ✗ all closed',
+      summary: 'A hard error takes down the connection and every channel on it.',
+      subs: { conn: '✓ open, 100 channels', ch1: '✓ open', ch2: '✓ open', chn: '✓ open', queue: 'durable, 0 msgs' },
+      steps: [
+        {
+          title: 'Declare a transient, non-exclusive queue',
+          note: 'RabbitMQ 4.3 lists transient_nonexcl_queues as a deprecated feature, denied by default (rabbitmqctl list_deprecated_features). Declaring durable: false, exclusive: false is refused at connection level: 541 INTERNAL_ERROR - Feature `transient_nonexcl_queues` is deprecated. By default, this feature is not permitted anymore.',
+          code: "await chans[3].assertQueue('s1.transient', { durable: false, exclusive: false });   // 541",
+          active: ['chn', 'conn', 'connx'],
+          edges: ['conn-connx'],
+          subs: { connx: '541 INTERNAL_ERROR' },
+        },
+        {
+          title: 'Every channel is gone',
+          note: 'The broker sends connection.close. All 100 channels close with it: the next call on channel 2 threw IllegalOperationError: Channel closed. Allowed alternatives: a durable queue, or an exclusive queue (server-named, e.g. amq.gen-vCXtp5ozR6iS65LJF6FUjg, deleted when its connection closes).',
+          active: ['conn', 'ch1', 'ch2', 'chn', 'connx'],
+          subs: { conn: '✗ closed', ch1: '✗ closed', ch2: '✗ closed', chn: '✗ closed', connx: '✗ all 100 channels' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## How to use connections and channels
+
+| Rule | Why (measured or documented) |
+|---|---|
+| One long-lived connection per process, or two (publish and consume) | A connection costs about 63.5 KB on the broker plus a TCP handshake and login; opening one per message is the classic anti-pattern |
+| One channel per concurrent task, never one per message | Channels cost about 19.3 KB each; opening and closing one per publish adds two round trips |
+| Separate connections for publishing and consuming | When the broker blocks publishers (memory alarm, Session 6), it blocks the whole connection: consumers on it would stop acking too (from the documentation) |
+| Handle channel close events | A 404 or 406 closes the channel silently from your code's point of view; the next call on it throws `Channel closed` |
+| Declare with the same properties everywhere | Two services declaring `orders` with different `durable` or arguments: whichever runs second gets 406 |
+
+<Pitfall>
+Channel errors are asynchronous for publishes. `channel.publish()` returns immediately; a publish to a missing exchange is answered by a `channel.close` frame a moment later, and every publish sent on that channel after it is discarded. Without a `'close'` or `'error'` handler on the channel, the application keeps "publishing" into nothing. Listen for channel `'error'` and `'close'`, and use publisher confirms (Session 2) so a missing confirm tells you something went wrong.
+</Pitfall>
+
+## Real-world scenario: a webhook receiver that opened a connection per order
+
+A brand's order service receives Shopee and TikTok Shop webhooks and publishes each order to RabbitMQ. The first version opened a connection, a channel, published, and closed both for every webhook. At an 11.11 peak of 300 webhooks per second, that is 300 TCP handshakes, logins and teardowns per second; the management UI shows connection churn in the hundreds per second, and broker CPU is spent on setup, not on messages. The fix is one connection per process, opened at start-up, with a small pool of channels (one per concurrent request handler). Memory for that is about 63.5 KB plus 19.3 KB per channel, which is negligible; the churn disappears.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | Channels publish to exchanges; the exchange decides which queues get a copy |
+| [Session 2 lab](/blogs/message-queues/rabbitmq/session-2-publishing/lab) | Publisher confirms are per channel: a confirm channel numbers its own messages |
+| [Session 1 lab](/blogs/message-queues/rabbitmq/session-1-exchanges-and-queues/lab) | Exercise 1 opens 100 channels and triggers each error |
+
+## Key takeaways
+
+1. A client opens one TCP connection and many channels; everything happens on a channel.
+2. Measured broker memory: about 63.5 KB per connection, about 19.3 KB per channel.
+3. A channel error (404, 405, 406) closes only that channel; a connection error (541, 501) closes all of them.
+4. A declare is an assertion: redeclaring with other properties returns 406 PRECONDITION_FAILED.
+5. RabbitMQ 4.3 denies transient non-exclusive queues by default; declaring one closes the connection with 541.
+
+## Check questions
+
+1. Why is opening one connection per published message expensive, and what does the broker spend for each one?
+2. Channel 1 got 406 PRECONDITION_FAILED. What happened to channels 2–100 and to the connection?
+3. Name two channel errors and one connection error you can trigger with ordinary client code.
+4. A publish to a missing exchange "succeeded" in your code. How did the broker report the problem, and how do you notice it?
+5. Two services both declare the queue `orders`, one with `durable: true`, one without. What does each see, in which order of deployment?
+6. Which queue declarations are still allowed for a temporary per-client reply queue in RabbitMQ 4.3, and why?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-1-exchanges-and-queues/concept-1-connections-and-channels/answers">Worked answers to Q1–Q6</DeepDive>

@@ -1,0 +1,267 @@
+---
+title: "Concept 4: Unroutable messages"
+description: "When no binding matches, RabbitMQ drops the message: no error, the channel stays open, and with publisher confirms the publisher still gets an ack. The only trace is the drop_unroutable counter. Two ways to keep such messages: the mandatory flag returns them to the publisher (basic.return 312 NO_ROUTE, measured arriving before the ack), and an alternate exchange reroutes them to a catch-all queue (2 of 3 messages caught, with their original routing key)."
+type: "concept"
+tags: ["rabbitmq", "unroutable", "alternate-exchange", "mandatory", "drop-unroutable"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/ae"
+  - "https://www.rabbitmq.com/docs/publishers#unroutable"
+  - "https://www.rabbitmq.com/docs/confirms#when-publishes-are-confirmed"
+  - "https://www.rabbitmq.com/docs/management#http-api"
+---
+
+<Tldr>
+A message that matches no binding is **unroutable**, and by default RabbitMQ **drops** it: `publish()` returns normally, the channel stays open, and on a confirm channel the publisher even receives a **positive ack** (measured: delivery tag 12, unroutable, no `mandatory`, acked). The only evidence is the broker-wide `drop_unroutable` counter in the management API, which went 0 → 1 → 3 → 4 across this session's drops. Two remedies. **`mandatory: true`** makes the broker send the message back with `basic.return` (reply code **312 NO_ROUTE**), which arrived before the ack for the same message. An **alternate exchange** (AE), set when the exchange is declared, receives every message the exchange cannot route: with `orders.with-ae` bound only for `shopee`, the `lazada` and `tiktok` messages landed in the catch-all queue `unrouted` with their original routing key and exchange, and `drop_unroutable` did not move.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Unroutable | The exchange found no matching binding (or the exchange type found no queue) |
+| `drop_unroutable` | Management API counter (`/api/overview` → `message_stats.drop_unroutable`): messages dropped as unroutable. Sampled every 5 s |
+| `mandatory` | Publish flag: if the message is unroutable, return it with `basic.return` instead of dropping it (Session 2 measures it in detail) |
+| `basic.return` | Frame from broker to publisher carrying the whole message plus reply code 312 NO_ROUTE |
+| Alternate exchange (AE) | Exchange argument `alternate-exchange`: unroutable messages are republished to that exchange, with the same routing key |
+| `return_unroutable` | Counter of messages returned because of `mandatory` |
+| **✓ / ✗** | Routed to a queue / not routed by this exchange |
+
+The three behaviours, measured on the same direct exchange bound only for `shopee`:
+
+| Mode | `shopee` | `lazada` (unroutable) | Publisher sees | Counter |
+|---|---|---|---|---|
+| Default | queued | dropped | nothing; confirm ack | `drop_unroutable` +1 |
+| `mandatory: true` | queued | returned | `basic.return` 312 NO_ROUTE, then ack | `return_unroutable` +1 |
+| Alternate exchange | queued | queued in `unrouted` | nothing (it is routed) | none |
+
+## Default: dropped without a word
+
+<Flow
+  title="RabbitMQ default: an unroutable message is dropped and still confirmed"
+  height={270}
+  nodes={[
+    { id: 'pub', label: 'Producer', sub: 'confirm channel', x: 10, y: 110, w: 140 },
+    { id: 'ex', label: 'n.direct', sub: 'binding: shopee', x: 220, y: 110, w: 150 },
+    { id: 'q', label: 'n.shopee', sub: '0', x: 440, y: 20, w: 150 },
+    { id: 'drop', label: '✗ Dropped', sub: 'drop_unroutable', x: 440, y: 200, w: 150 },
+    { id: 'ack', label: '✓ basic.ack', sub: 'to publisher', x: 640, y: 110, w: 150 },
+  ]}
+  edges={[
+    { id: 'pub-ex', from: 'pub', to: 'ex', label: 'key' },
+    { id: 'ex-q', from: 'ex', to: 'q' },
+    { id: 'ex-drop', from: 'ex', to: 'drop' },
+    { id: 'q-ack', from: 'q', to: 'ack', quiet: true },
+    { id: 'drop-ack', from: 'drop', to: 'ack', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Key shopee: routed',
+      path: 'binding shopee ✓ → n.shopee enqueued ✓ → ack ✓',
+      summary: 'The normal path, for contrast.',
+      steps: [
+        {
+          title: 'Routed and confirmed',
+          note: 'The binding matches, the queue takes the message, and the broker confirms it with basic.ack (delivery tag 13 in the lab run).',
+          code: "cc.publish('n.direct', 'shopee', Buffer.from('c'), {}, cb);",
+          active: ['pub', 'ex', 'q', 'ack'],
+          edges: ['pub-ex', 'ex-q', 'q-ack'],
+          subs: { q: '✓ 1', ack: '✓ tag 13' },
+        },
+      ],
+    },
+    {
+      title: 'Key lazada, no mandatory: dropped',
+      path: 'binding ✗ → dropped ✗ → ack ✓ anyway → drop_unroutable +1',
+      summary: 'A positive confirm means "the broker has taken responsibility", not "a queue has it".',
+      steps: [
+        {
+          title: 'No binding matches',
+          note: 'No binding has key lazada. The exchange drops the message. No error is raised on the channel.',
+          code: "cc.publish('n.direct', 'lazada', Buffer.from('b'), {}, cb);",
+          active: ['pub', 'ex', 'drop'],
+          edges: ['pub-ex', 'ex-drop'],
+          subs: { drop: '✗ dropped' },
+        },
+        {
+          title: 'The publisher still gets an ack',
+          note: 'Measured on a confirm channel: basic.ack delivery-tag=12 for this message, and the callback reported ack. An unroutable message is confirmed once the exchange has decided it goes nowhere. The overview counter drop_unroutable is the only trace.',
+          active: ['drop', 'ack'],
+          edges: ['drop-ack'],
+          subs: { ack: '✓ tag 12 (dropped!)', drop: '✗ drop_unroutable +1' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## mandatory: returned to the publisher
+
+<Flow
+  title="RabbitMQ mandatory: an unroutable message comes back with basic.return"
+  height={270}
+  nodes={[
+    { id: 'pub', label: 'Producer', sub: 'mandatory: true', x: 10, y: 110, w: 140 },
+    { id: 'ex', label: 'n.direct', sub: 'binding: shopee', x: 220, y: 110, w: 150 },
+    { id: 'q', label: 'n.shopee', sub: '0', x: 440, y: 20, w: 150 },
+    { id: 'ret', label: '✗ basic.return', sub: '312 NO_ROUTE', x: 440, y: 200, w: 150 },
+    { id: 'ack', label: '✓ basic.ack', sub: 'after the return', x: 640, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'pub-ex', from: 'pub', to: 'ex', label: 'key' },
+    { id: 'ex-q', from: 'ex', to: 'q' },
+    { id: 'ex-ret', from: 'ex', to: 'ret' },
+    { id: 'ret-ack', from: 'ret', to: 'ack' },
+  ]}
+  cases={[
+    {
+      title: 'Key shopee with mandatory: routed',
+      path: 'binding shopee ✓ → n.shopee ✓ → ack ✓, no return',
+      summary: 'mandatory changes nothing for a message that has a route.',
+      steps: [
+        {
+          title: 'Routed, so no return',
+          note: 'The shopee binding matches, the message is enqueued in n.shopee and acked (delivery tag 13). mandatory only matters when no queue matches.',
+          code: "cc.publish('n.direct', 'shopee', Buffer.from('c'), { mandatory: true }, cb);",
+          active: ['pub', 'ex', 'q'],
+          edges: ['pub-ex', 'ex-q'],
+          subs: { q: '✓ 1, acked' },
+        },
+      ],
+    },
+    {
+      title: 'Key lazada with mandatory',
+      path: 'binding ✗ → basic.return 312 NO_ROUTE → basic.ack ✓ (return first)',
+      summary: 'The publisher gets the message back, then the confirm.',
+      steps: [
+        {
+          title: 'Publish with mandatory',
+          note: 'Same exchange, same key, but mandatory: true. No binding matches, so the broker sends the whole message back.',
+          code: "cc.on('return', m => console.log(m.fields.replyCode, m.fields.replyText));\ncc.publish('n.direct', 'lazada', Buffer.from('a'), { mandatory: true }, cb);",
+          active: ['pub', 'ex', 'ret'],
+          edges: ['pub-ex', 'ex-ret'],
+          subs: { ret: '312, key lazada' },
+        },
+        {
+          title: 'Then the ack',
+          note: 'Logged order at 13 ms: basic.return reply-code=312 reply-text=NO_ROUTE routing-key=lazada, then basic.ack delivery-tag=11. The return always comes first, so a publisher that waits for the ack has already seen the return. Session 2, Concept 3 measures this in detail.',
+          active: ['ret', 'ack'],
+          edges: ['ret-ack'],
+          subs: { ack: '✓ tag 11' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Alternate exchange: rerouted to a catch-all queue
+
+```js
+await ch.assertExchange('orders.ae', 'fanout', { durable: true });
+await ch.assertQueue('unrouted', { durable: true });
+await ch.bindQueue('unrouted', 'orders.ae', '');
+await ch.assertExchange('orders.with-ae', 'direct', { durable: true, alternateExchange: 'orders.ae' });
+await ch.bindQueue('ae.shopee', 'orders.with-ae', 'shopee');
+```
+
+<Flow
+  title="RabbitMQ alternate exchange: unroutable messages go to a catch-all queue"
+  height={300}
+  nodes={[
+    { id: 'pub', label: 'Producer', sub: 'no flags', x: 10, y: 120, w: 130 },
+    { id: 'ex', label: 'orders.with-ae', sub: 'binding: shopee', x: 200, y: 120, w: 160 },
+    { id: 'q', label: 'ae.shopee', sub: '0', x: 430, y: 20, w: 150 },
+    { id: 'ae', label: 'orders.ae', sub: 'fanout (the AE)', x: 430, y: 220, w: 150 },
+    { id: 'unr', label: 'unrouted', sub: '0', x: 640, y: 220, w: 150 },
+  ]}
+  edges={[
+    { id: 'pub-ex', from: 'pub', to: 'ex', label: 'key' },
+    { id: 'ex-q', from: 'ex', to: 'q' },
+    { id: 'ex-ae', from: 'ex', to: 'ae', label: 'no match' },
+    { id: 'ae-unr', from: 'ae', to: 'unr' },
+  ]}
+  cases={[
+    {
+      title: 'Key shopee: routed normally',
+      path: 'binding shopee ✓ → ae.shopee ✓ (AE not used)',
+      summary: 'The AE only sees what the main exchange cannot route.',
+      steps: [
+        {
+          title: 'Normal routing',
+          note: 'The shopee binding matches, so the message goes to ae.shopee. The alternate exchange is not involved.',
+          code: "ch.publish('orders.with-ae', 'shopee', Buffer.from('shopee'));",
+          active: ['pub', 'ex', 'q'],
+          edges: ['pub-ex', 'ex-q'],
+          subs: { q: '✓ 1' },
+        },
+      ],
+    },
+    {
+      title: 'Keys lazada and tiktok: caught by the AE',
+      path: 'binding ✗ → republished to orders.ae ✓ → unrouted ✓ (key and exchange kept)',
+      summary: 'Nothing is dropped; the catch-all queue holds what nobody bound.',
+      steps: [
+        {
+          title: 'No binding: hand over to the AE',
+          note: 'orders.with-ae has no binding for lazada or tiktok, so it republishes each message to its alternate exchange orders.ae, keeping the routing key.',
+          code: "ch.publish('orders.with-ae', 'lazada', Buffer.from('lazada'));\nch.publish('orders.with-ae', 'tiktok', Buffer.from('tiktok'));",
+          active: ['pub', 'ex', 'ae'],
+          edges: ['pub-ex', 'ex-ae'],
+          subs: { ae: '2 messages passed' },
+        },
+        {
+          title: 'The fanout AE delivers to unrouted',
+          note: 'Measured depths: ae.shopee 1, unrouted 2. A basic.get on unrouted returned routingKey = lazada and exchange = orders.with-ae: the message still says where it was published, so it can be inspected and replayed. drop_unroutable did not increase.',
+          active: ['ae', 'unr'],
+          edges: ['ae-unr'],
+          subs: { unr: '✓ 2 (lazada, tiktok)' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Watching for drops
+
+The counter is broker-wide and sampled every 5 seconds by the management plugin:
+
+```bash
+curl -s -u guest:guest localhost:15672/api/overview | jq '.message_stats.drop_unroutable, .message_stats.return_unroutable'
+```
+
+| Check | Tool |
+|---|---|
+| Any drops at all | `message_stats.drop_unroutable` and its `_details.rate` in `/api/overview`; the Prometheus plugin (enabled in this image) exports the same as `rabbitmq_global_messages_unroutable_dropped_total` (metric name from the documentation) |
+| Which exchange | Give important exchanges an AE and alert on the catch-all queue's depth |
+| At publish time | `mandatory: true` plus a `'return'` handler in the publisher |
+
+## Real-world scenario: a new marketplace goes live before its binding
+
+A brand launches on Lazada. The order adapter starts publishing `lazada` orders to the `orders` direct exchange on Monday at 09:00; the team that owns the Lazada fulfilment queue deploys its binding at 09:40. With the defaults, 40 minutes of orders are dropped and confirmed, so the adapter logs success for every one. With an alternate exchange on `orders` and a catch-all queue, those orders sit in `orders.unrouted` with their routing key, an alert fires on its depth, and after 09:40 a shovel or a small script republishes them to `orders`. Declare an AE on every exchange that carries business events; it costs one exchange and one queue.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 2, Concept 3](/blogs/message-queues/rabbitmq/session-2-publishing/lab) | `mandatory`, `basic.return` and their order relative to confirms, measured |
+| [Session 5 lab](/blogs/message-queues/rabbitmq/session-5-failures-and-scheduling/lab) | Dead-letter exchanges catch messages that were routed but then rejected or expired |
+| Concept 2 | The direct exchange used here and its case-sensitive matching |
+
+## Key takeaways
+
+1. An unroutable message is dropped by default, with no error and with a positive publisher confirm.
+2. `drop_unroutable` in the management API is the only trace of a default drop.
+3. `mandatory: true` returns the message with `basic.return` 312 NO_ROUTE, before the ack.
+4. An alternate exchange receives everything its exchange cannot route, keeping the original routing key.
+5. Give business exchanges an AE and alert on the catch-all queue.
+
+## Check questions
+
+1. A publisher uses confirms and every message is acked. Can messages still have been lost? How would you check?
+2. What is the difference between `mandatory` and an alternate exchange in who has to act on the unroutable message?
+3. Why was the `unrouted` queue's message still useful for replay?
+4. What happens to an unroutable message if the alternate exchange itself has no binding?
+5. The AE was declared as a fanout. What would change if it were a direct exchange with one binding `lazada`?
+6. Order the frames the publisher receives for a `mandatory` message that matches no binding.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-1-exchanges-and-queues/concept-4-unroutable-messages/answers">Worked answers to Q1–Q6</DeepDive>
