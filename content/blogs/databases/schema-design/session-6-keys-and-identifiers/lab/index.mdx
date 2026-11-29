@@ -1,0 +1,584 @@
+---
+title: "Lab and session quiz: Keys and identifiers"
+description: "Import 300,000 orders from three marketplaces with order_sn as the key and watch 10 shared numbers reject the batch; rename a SKU code used as a key; measure a composite key copied into child rows and InnoDB secondary indexes; store the same UUID natively and as text in all three engines; expose ids and lose digits in JavaScript; and time foreign keys on insert and delete, and orphans without them."
+type: "how-to"
+tags: ["schema-design", "primary-key", "uuid", "foreign-key", "postgresql", "mysql", "mongodb", "lab"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/ddl-constraints.html"
+  - "https://www.postgresql.org/docs/17/pgstattuple.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-persistent-stats.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/miscellaneous-functions.html#function_uuid-to-bin"
+  - "https://www.mongodb.com/docs/manual/reference/method/UUID/"
+---
+
+<Tldr>
+Everything runs in database `sd` on the shared containers (PostgreSQL 17 `idx-pg`, MySQL 8.4 `idx-mysql`, MongoDB 8.0 `idx-mongo`). It does not need the base schema from the [Session 1 lab](/blogs/databases/schema-design/session-1-normalization/lab). This session builds its own tables, all prefixed `k_`, so it does not touch other sessions' tables; run the exercises in order, because later ones reuse `k_import`, `k_orders` and `k_ord_sur`. Seeds are deterministic except the UUID and ObjectId values, which are random by nature (their sizes and timings are what matter). The marketplace order number formats are **synthetic**. The quoted numbers come from these scripts on a shared, busy laptop: medians of 3 unless stated; yours will differ.
+</Tldr>
+
+## Setup
+
+```bash
+alias lpg='docker exec -i idx-pg psql -U postgres -d sd'
+alias lmy='docker exec -i idx-mysql mysql -uroot -plab sd'
+alias lmg='docker exec -i idx-mongo mongosh --quiet sd'
+# example: lpg < k1_pg.sql
+```
+
+## Exercise 1: natural keys (Concept 1)
+
+**a. Three platforms, one key column.** PostgreSQL:
+
+```sql
+-- Session 6 seed, part 1: 300,000 imported marketplace orders, 100,000 per platform.
+-- The id formats are synthetic: Shopee-like 'YYMMDD' + 8 characters, TikTok-like and Lazada-like
+-- 18-digit numeric strings drawn from the same range.
+DROP TABLE IF EXISTS k_import, k_orders_nat, k_orders;
+CREATE TABLE k_import (marketplace text NOT NULL, order_sn text NOT NULL, shop_id int NOT NULL, created_at timestamptz NOT NULL);
+INSERT INTO k_import
+SELECT 'shopee', to_char((timestamptz '2026-01-01 00:00+07' + g * interval '5 minutes') AT TIME ZONE 'Asia/Ho_Chi_Minh', 'YYMMDD') || upper(substr(md5('s' || g), 1, 8)),
+       1 + g % 2, timestamptz '2026-01-01 00:00+07' + g * interval '5 minutes'
+FROM generate_series(1, 100000) g
+UNION ALL
+SELECT 'tiktok', (576000000000000000 + (g::bigint * 2654435761) % 1000000000)::text,
+       3, timestamptz '2026-01-01 00:00+07' + g * interval '5 minutes'
+FROM generate_series(1, 100000) g
+UNION ALL
+SELECT 'lazada', (576000000000000000 + (g::bigint * 40503 + 12345) % 1000000000)::text,
+       4, timestamptz '2026-01-01 00:00+07' + g * interval '5 minutes'
+FROM generate_series(1, 100000) g;
+SELECT marketplace, count(*), count(DISTINCT order_sn), min(order_sn), max(order_sn) FROM k_import GROUP BY 1 ORDER BY 1;
+SELECT count(*) AS sn_shared_by_two_platforms FROM (SELECT order_sn FROM k_import GROUP BY 1 HAVING count(DISTINCT marketplace) > 1) s;
+-- Natural key alone
+CREATE TABLE k_orders_nat (order_sn text PRIMARY KEY, marketplace text NOT NULL, shop_id int NOT NULL, created_at timestamptz NOT NULL);
+INSERT INTO k_orders_nat SELECT order_sn, marketplace, shop_id, created_at FROM k_import;
+-- Surrogate key + composite natural key
+CREATE TABLE k_orders (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, marketplace text NOT NULL, order_sn text NOT NULL,
+                       shop_id int NOT NULL, created_at timestamptz NOT NULL, UNIQUE (marketplace, order_sn));
+INSERT INTO k_orders (marketplace, order_sn, shop_id, created_at) SELECT marketplace, order_sn, shop_id, created_at FROM k_import ORDER BY created_at, marketplace;
+SELECT count(*) FROM k_orders;
+SELECT id, marketplace, order_sn FROM k_orders WHERE order_sn IN (SELECT order_sn FROM k_import GROUP BY 1 HAVING count(*) > 1 LIMIT 1);
+-- A re-import of the same order is still rejected
+INSERT INTO k_orders (marketplace, order_sn, shop_id, created_at) SELECT marketplace, order_sn, shop_id, created_at FROM k_import WHERE marketplace = 'tiktok' LIMIT 1;
+```
+
+Lab: 100,000 distinct numbers per platform; 10 shared by two platforms; `ERROR: duplicate key value violates unique constraint "k_orders_nat_pkey"` with `Key (order_sn)=(576000000238453506)`; `k_orders` loads 300,000; the re-import fails on `(tiktok, 576000000654435761)`. Then try the skipping importer:
+
+```sql
+INSERT INTO k_orders_nat SELECT order_sn, marketplace, shop_id, created_at FROM k_import
+ORDER BY created_at, marketplace ON CONFLICT DO NOTHING;      -- INSERT 0 299990
+SELECT marketplace, count(*) FROM k_orders_nat GROUP BY 1;    -- 5 TikTok and 5 Lazada orders missing
+TRUNCATE k_orders_nat;
+```
+
+MySQL (run with `--force` so the script continues after the expected error):
+
+```sql
+SET SESSION cte_max_recursion_depth = 100000;
+DROP TABLE IF EXISTS k_line_nofk, k_line_comp, k_ord_comp, k_line_sur, k_ord_sur, k_orders_nat, k_orders, k_import;
+-- The same 300,000 imported orders as the PostgreSQL seed
+CREATE TABLE k_import (marketplace VARCHAR(10) NOT NULL, order_sn VARCHAR(20) NOT NULL, shop_id INT NOT NULL, created_at DATETIME NOT NULL);
+INSERT INTO k_import
+WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM s WHERE g < 100000)
+SELECT 'shopee', CONCAT(DATE_FORMAT('2026-01-01 00:00:00' + INTERVAL 5 * g MINUTE, '%y%m%d'), UPPER(SUBSTRING(MD5(CONCAT('s', g)), 1, 8))),
+       1 + g % 2, '2026-01-01 00:00:00' + INTERVAL 5 * g MINUTE FROM s
+UNION ALL
+SELECT 'tiktok', CAST(576000000000000000 + (g * 2654435761) % 1000000000 AS CHAR), 3, '2026-01-01 00:00:00' + INTERVAL 5 * g MINUTE FROM s
+UNION ALL
+SELECT 'lazada', CAST(576000000000000000 + (g * 40503 + 12345) % 1000000000 AS CHAR), 4, '2026-01-01 00:00:00' + INTERVAL 5 * g MINUTE FROM s;
+SELECT COUNT(*) AS shared FROM (SELECT order_sn FROM k_import GROUP BY order_sn HAVING COUNT(DISTINCT marketplace) > 1) x;
+CREATE TABLE k_orders_nat (order_sn VARCHAR(20) PRIMARY KEY, marketplace VARCHAR(10) NOT NULL, shop_id INT NOT NULL, created_at DATETIME NOT NULL);
+INSERT INTO k_orders_nat SELECT order_sn, marketplace, shop_id, created_at FROM k_import;
+```
+
+Lab: 10 shared; `ERROR 1062 (23000): Duplicate entry '576000000238453506' for key 'k_orders_nat.PRIMARY'`; 0 rows.
+
+**b. A natural key that changes.** PostgreSQL:
+
+```sql
+-- Natural key that changes: the seller's SKU code
+DROP TABLE IF EXISTS k_lines_nat, k_skus_nat, k_lines_sur, k_skus_sur;
+CREATE TABLE k_skus_nat (sku_code text PRIMARY KEY, name text NOT NULL);
+CREATE TABLE k_lines_nat (order_id bigint NOT NULL, line_no smallint NOT NULL, qty int NOT NULL,
+  sku_code text NOT NULL REFERENCES k_skus_nat ON UPDATE CASCADE, PRIMARY KEY (order_id, line_no));
+CREATE TABLE k_skus_sur (id int PRIMARY KEY, sku_code text NOT NULL UNIQUE, name text NOT NULL);
+CREATE TABLE k_lines_sur (order_id bigint NOT NULL, line_no smallint NOT NULL, qty int NOT NULL,
+  sku_id int NOT NULL REFERENCES k_skus_sur, PRIMARY KEY (order_id, line_no));
+INSERT INTO k_skus_nat SELECT 'CUSH-' || lpad(g::text, 4, '0'), 'SKU ' || g FROM generate_series(1, 300) g;
+INSERT INTO k_skus_sur SELECT g, 'CUSH-' || lpad(g::text, 4, '0'), 'SKU ' || g FROM generate_series(1, 300) g;
+-- 1,000,000 lines: 400,000 orders x 2-3 lines
+INSERT INTO k_lines_nat SELECT o, l, 1 + (o + l) % 3, 'CUSH-' || lpad((1 + (o * 31 + l * 17) % 300)::text, 4, '0')
+FROM generate_series(1, 400000) o, generate_series(1, 3) l WHERE l <= 2 + o % 2;
+INSERT INTO k_lines_sur SELECT order_id, line_no, qty, substr(sku_code, 6)::int FROM k_lines_nat;
+CREATE INDEX ON k_lines_nat (sku_code);
+CREATE INDEX ON k_lines_sur (sku_id);
+VACUUM ANALYZE k_skus_nat, k_lines_nat, k_skus_sur, k_lines_sur;
+SELECT count(*) lines, count(*) FILTER (WHERE sku_code = 'CUSH-0042') lines_with_0042 FROM k_lines_nat;
+SELECT relname, pg_size_pretty(pg_total_relation_size(oid)) FROM pg_class WHERE relname IN ('k_lines_nat','k_lines_sur') ORDER BY 1;
+```
+
+```sql
+\timing on
+-- Rename one SKU code: natural key with ON UPDATE CASCADE, child indexed
+BEGIN;
+SELECT pg_current_wal_insert_lsn() AS l0 \gset
+UPDATE k_skus_nat SET sku_code = 'CUSH-0042-2026' WHERE sku_code = 'CUSH-0042';
+SELECT pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_insert_lsn(), :'l0')) AS wal_nat;
+ROLLBACK;
+-- Same, child index missing
+BEGIN;
+DROP INDEX k_lines_nat_sku_code_idx;
+SELECT pg_current_wal_insert_lsn() AS l0 \gset
+UPDATE k_skus_nat SET sku_code = 'CUSH-0042-2026' WHERE sku_code = 'CUSH-0042';
+SELECT pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_insert_lsn(), :'l0')) AS wal_nat_noidx;
+ROLLBACK;
+-- Surrogate key: the code is an attribute
+BEGIN;
+SELECT pg_current_wal_insert_lsn() AS l0 \gset
+UPDATE k_skus_sur SET sku_code = 'CUSH-0042-2026' WHERE sku_code = 'CUSH-0042';
+SELECT pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_insert_lsn(), :'l0')) AS wal_sur;
+ROLLBACK;
+```
+
+Lab: 1,000,000 lines, 2,667 with CUSH-0042. Natural key 39–51 ms and 856–891 kB of WAL (the first run after a checkpoint: 166 ms, 38 MB); without the child index 67–71 ms; surrogate 0.2–0.4 ms and 296 bytes.
+
+MySQL:
+
+```sql
+SET SESSION cte_max_recursion_depth = 400000;
+DROP TABLE IF EXISTS k_lines_nat, k_skus_nat, k_lines_sur, k_skus_sur;
+CREATE TABLE k_skus_nat (sku_code VARCHAR(20) PRIMARY KEY, name VARCHAR(50) NOT NULL);
+CREATE TABLE k_lines_nat (order_id BIGINT NOT NULL, line_no SMALLINT NOT NULL, qty INT NOT NULL,
+  sku_code VARCHAR(20) NOT NULL, PRIMARY KEY (order_id, line_no),
+  FOREIGN KEY (sku_code) REFERENCES k_skus_nat (sku_code) ON UPDATE CASCADE);
+CREATE TABLE k_skus_sur (id INT PRIMARY KEY, sku_code VARCHAR(20) NOT NULL UNIQUE, name VARCHAR(50) NOT NULL);
+CREATE TABLE k_lines_sur (order_id BIGINT NOT NULL, line_no SMALLINT NOT NULL, qty INT NOT NULL,
+  sku_id INT NOT NULL, PRIMARY KEY (order_id, line_no), FOREIGN KEY (sku_id) REFERENCES k_skus_sur (id));
+INSERT INTO k_skus_nat WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM s WHERE g < 300)
+  SELECT CONCAT('CUSH-', LPAD(g, 4, '0')), CONCAT('SKU ', g) FROM s;
+INSERT INTO k_skus_sur SELECT CAST(SUBSTRING(sku_code, 6) AS UNSIGNED), sku_code, name FROM k_skus_nat;
+INSERT INTO k_lines_nat
+WITH RECURSIVE o(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM o WHERE n < 400000), l(m) AS (SELECT 1 UNION ALL SELECT m + 1 FROM l WHERE m < 3)
+SELECT o.n, l.m, 1 + (o.n + l.m) % 3, CONCAT('CUSH-', LPAD(1 + (o.n * 31 + l.m * 17) % 300, 4, '0'))
+FROM o JOIN l ON l.m <= 2 + o.n % 2;
+INSERT INTO k_lines_sur SELECT order_id, line_no, qty, CAST(SUBSTRING(sku_code, 6) AS UNSIGNED) FROM k_lines_nat;
+SELECT COUNT(*), SUM(sku_code = 'CUSH-0042') FROM k_lines_nat;
+```
+
+```sql
+START TRANSACTION;
+SET @t = SYSDATE(6);
+UPDATE k_skus_nat SET sku_code = 'CUSH-0042-2026' WHERE sku_code = 'CUSH-0042';
+SELECT 'natural', ROW_COUNT(), TIMESTAMPDIFF(MICROSECOND, @t, SYSDATE(6)) / 1000;
+SELECT COUNT(*) FROM k_lines_nat WHERE sku_code = 'CUSH-0042-2026';
+ROLLBACK;
+START TRANSACTION;
+SET @t = SYSDATE(6);
+UPDATE k_skus_sur SET sku_code = 'CUSH-0042-2026' WHERE sku_code = 'CUSH-0042';
+SELECT 'surrogate', ROW_COUNT(), TIMESTAMPDIFF(MICROSECOND, @t, SYSDATE(6)) / 1000;
+ROLLBACK;
+```
+
+Lab: natural 23–113 ms with `ROW_COUNT()` = 1 and 2,667 lines changed; surrogate 0.4–4.2 ms.
+
+MongoDB:
+
+```js
+const d = db.getSiblingDB('sd');
+d.k_orders_doc.drop();
+// 400,000 orders, 2-3 items each, the SKU code (natural key) copied into each item
+for (let b = 0; b < 40; b++) {
+  const docs = [];
+  for (let o = b * 10000 + 1; o <= (b + 1) * 10000; o++) {
+    const items = [];
+    for (let l = 1; l <= 2 + o % 2; l++) items.push({ line_no: l, qty: 1 + (o + l) % 3, sku_code: 'CUSH-' + String(1 + (o * 31 + l * 17) % 300).padStart(4, '0') });
+    docs.push({ _id: o, items });
+  }
+  d.k_orders_doc.insertMany(docs);
+}
+print('docs', d.k_orders_doc.countDocuments(), 'with CUSH-0042', d.k_orders_doc.countDocuments({ 'items.sku_code': 'CUSH-0042' }));
+function rename(from, to) {
+  const t = Date.now();
+  const r = d.k_orders_doc.updateMany({ 'items.sku_code': from }, { $set: { 'items.$[i].sku_code': to } }, { arrayFilters: [{ 'i.sku_code': from }] });
+  return [r.matchedCount, r.modifiedCount, Date.now() - t];
+}
+for (let i = 0; i < 3; i++) { print('no index', JSON.stringify(rename('CUSH-0042', 'CUSH-0042-2026'))); rename('CUSH-0042-2026', 'CUSH-0042'); }
+const ex = d.k_orders_doc.find({ 'items.sku_code': 'CUSH-0042' }).explain('executionStats').executionStats;
+print('find without index: docsExamined', ex.totalDocsExamined);
+d.k_orders_doc.createIndex({ 'items.sku_code': 1 });
+for (let i = 0; i < 3; i++) { print('multikey index', JSON.stringify(rename('CUSH-0042', 'CUSH-0042-2026'))); rename('CUSH-0042-2026', 'CUSH-0042'); }
+const ex2 = d.k_orders_doc.find({ 'items.sku_code': 'CUSH-0042' }).explain('executionStats').executionStats;
+print('find with index: docsExamined', ex2.totalDocsExamined);
+```
+
+Lab: 2,667 modified; 163–169 ms and 400,000 documents examined without the index; 27–32 ms and 2,667 examined with it.
+
+## Exercise 2: composite keys (Concept 2)
+
+PostgreSQL (needs `k_orders` from Exercise 1):
+
+```sql
+-- Composite natural key vs surrogate: 300,000 orders, 750,000 lines
+DROP TABLE IF EXISTS k_pay, k_line_nofk, k_line_comp, k_ord_comp, k_line_sur, k_ord_sur CASCADE;
+CREATE TABLE k_ord_comp (marketplace text NOT NULL, order_sn text NOT NULL, shop_id int NOT NULL, created_at timestamptz NOT NULL,
+  PRIMARY KEY (marketplace, order_sn));
+CREATE TABLE k_line_comp (marketplace text NOT NULL, order_sn text NOT NULL, line_no smallint NOT NULL, sku_id int NOT NULL, qty int NOT NULL,
+  PRIMARY KEY (marketplace, order_sn, line_no), FOREIGN KEY (marketplace, order_sn) REFERENCES k_ord_comp);
+CREATE TABLE k_ord_sur (id bigint PRIMARY KEY, marketplace text NOT NULL, order_sn text NOT NULL, shop_id int NOT NULL, created_at timestamptz NOT NULL,
+  UNIQUE (marketplace, order_sn));
+CREATE TABLE k_line_sur (order_id bigint NOT NULL REFERENCES k_ord_sur, line_no smallint NOT NULL, sku_id int NOT NULL, qty int NOT NULL,
+  PRIMARY KEY (order_id, line_no));
+INSERT INTO k_ord_comp SELECT marketplace, order_sn, shop_id, created_at FROM k_orders ORDER BY id;
+INSERT INTO k_ord_sur SELECT id, marketplace, order_sn, shop_id, created_at FROM k_orders ORDER BY id;
+\timing on
+INSERT INTO k_line_comp SELECT o.marketplace, o.order_sn, l, 1 + (o.id * 31 + l * 17) % 300, 1 + (o.id + l) % 3
+  FROM k_orders o, generate_series(1, 3) l WHERE l <= 2 + o.id % 2 ORDER BY o.id, l;
+INSERT INTO k_line_sur SELECT o.id, l, 1 + (o.id * 31 + l * 17) % 300, 1 + (o.id + l) % 3
+  FROM k_orders o, generate_series(1, 3) l WHERE l <= 2 + o.id % 2 ORDER BY o.id, l;
+\timing off
+VACUUM ANALYZE k_ord_comp, k_line_comp, k_ord_sur, k_line_sur;
+SELECT c.relname, pg_size_pretty(pg_relation_size(c.oid)) AS size, c.reltuples::bigint AS rows
+FROM pg_class c WHERE c.relname IN ('k_ord_comp','k_ord_comp_pkey','k_line_comp','k_line_comp_pkey',
+  'k_ord_sur','k_ord_sur_pkey','k_ord_sur_marketplace_order_sn_key','k_line_sur','k_line_sur_pkey') ORDER BY 1;
+SELECT 'composite' design, pg_size_pretty(pg_total_relation_size('k_ord_comp') + pg_total_relation_size('k_line_comp')) total
+UNION ALL SELECT 'surrogate', pg_size_pretty(pg_total_relation_size('k_ord_sur') + pg_total_relation_size('k_line_sur'));
+```
+
+Lab: lines heap 47 vs 37 MB, lines PK 47 vs 23 MB, orders PK 19 MB vs 6.6 MB + 19 MB unique; totals 132 vs 107 MB.
+
+MySQL (needs `k_import` from Exercise 1):
+
+```sql
+CREATE TABLE k_orders (id BIGINT AUTO_INCREMENT PRIMARY KEY, marketplace VARCHAR(10) NOT NULL, order_sn VARCHAR(20) NOT NULL,
+  shop_id INT NOT NULL, created_at DATETIME NOT NULL, UNIQUE KEY (marketplace, order_sn));
+INSERT INTO k_orders (marketplace, order_sn, shop_id, created_at) SELECT marketplace, order_sn, shop_id, created_at FROM k_import ORDER BY created_at, marketplace;
+-- Composite natural primary key
+CREATE TABLE k_ord_comp (marketplace VARCHAR(10) NOT NULL, order_sn VARCHAR(20) NOT NULL, shop_id INT NOT NULL, created_at DATETIME NOT NULL,
+  PRIMARY KEY (marketplace, order_sn), KEY ix_created (created_at));
+CREATE TABLE k_line_comp (marketplace VARCHAR(10) NOT NULL, order_sn VARCHAR(20) NOT NULL, line_no SMALLINT NOT NULL, sku_id INT NOT NULL, qty INT NOT NULL,
+  PRIMARY KEY (marketplace, order_sn, line_no), KEY ix_sku (sku_id),
+  FOREIGN KEY (marketplace, order_sn) REFERENCES k_ord_comp (marketplace, order_sn));
+-- Surrogate primary key, natural key kept unique
+CREATE TABLE k_ord_sur (id BIGINT PRIMARY KEY, marketplace VARCHAR(10) NOT NULL, order_sn VARCHAR(20) NOT NULL, shop_id INT NOT NULL, created_at DATETIME NOT NULL,
+  UNIQUE KEY (marketplace, order_sn), KEY ix_created (created_at));
+CREATE TABLE k_line_sur (order_id BIGINT NOT NULL, line_no SMALLINT NOT NULL, sku_id INT NOT NULL, qty INT NOT NULL,
+  PRIMARY KEY (order_id, line_no), KEY ix_sku (sku_id), FOREIGN KEY (order_id) REFERENCES k_ord_sur (id));
+INSERT INTO k_ord_comp SELECT marketplace, order_sn, shop_id, created_at FROM k_orders ORDER BY id;
+INSERT INTO k_ord_sur SELECT id, marketplace, order_sn, shop_id, created_at FROM k_orders ORDER BY id;
+INSERT INTO k_line_comp
+WITH RECURSIVE l(m) AS (SELECT 1 UNION ALL SELECT m + 1 FROM l WHERE m < 3)
+SELECT o.marketplace, o.order_sn, l.m, 1 + (o.id * 31 + l.m * 17) % 300, 1 + (o.id + l.m) % 3 FROM k_orders o JOIN l ON l.m <= 2 + o.id % 2 ORDER BY o.id, l.m;
+INSERT INTO k_line_sur
+WITH RECURSIVE l(m) AS (SELECT 1 UNION ALL SELECT m + 1 FROM l WHERE m < 3)
+SELECT o.id, l.m, 1 + (o.id * 31 + l.m * 17) % 300, 1 + (o.id + l.m) % 3 FROM k_orders o JOIN l ON l.m <= 2 + o.id % 2 ORDER BY o.id, l.m;
+ANALYZE TABLE k_ord_comp, k_line_comp, k_ord_sur, k_line_sur;
+SELECT TABLE_NAME, INDEX_NAME, ROUND(STAT_VALUE * @@innodb_page_size / 1048576, 1) AS mb
+FROM mysql.innodb_index_stats WHERE database_name = 'sd' AND TABLE_NAME IN ('k_ord_comp','k_line_comp','k_ord_sur','k_line_sur') AND stat_name = 'size'
+ORDER BY TABLE_NAME, INDEX_NAME;
+```
+
+Then rebuild and measure again:
+
+```sql
+ALTER TABLE k_line_comp FORCE; ALTER TABLE k_ord_comp FORCE; ALTER TABLE k_line_sur FORCE; ALTER TABLE k_ord_sur FORCE;
+ANALYZE TABLE k_ord_comp, k_line_comp, k_ord_sur, k_line_sur;
+-- the same innodb_index_stats query
+```
+
+Lab, loaded → rebuilt (MB): lines PRIMARY 100.8 → 47.6 (composite) and 28.6 → 32.6 (surrogate); lines `ix_sku` 46.6 → 30.6 and 24.6 → 16.5; orders `ix_created` 10.6 → 12.5 and 5.5 → 6.5.
+
+MongoDB (the script waits 65 s for a checkpoint before reading sizes):
+
+```js
+// The same 300,000 imported orders: compound natural _id vs ObjectId + unique index
+const crypto = require('crypto');
+const d = db.getSiblingDB('sd');
+d.k_mo_comp.drop(); d.k_mo_sur.drop();
+const t0 = Date.UTC(2025, 11, 31, 17, 0), pad = (n, w) => String(n).padStart(w, '0');
+for (let b = 0; b < 10; b++) {
+  const A = [], B = [];
+  for (let g = b * 10000 + 1; g <= (b + 1) * 10000; g++) {
+    const at = new Date(t0 + g * 300000), vn = new Date(at.getTime() + 7 * 3600000);
+    const ids = {
+      shopee: pad(vn.getUTCFullYear() % 100, 2) + pad(vn.getUTCMonth() + 1, 2) + pad(vn.getUTCDate(), 2)
+              + crypto.createHash('md5').update('s' + g).digest('hex').slice(0, 8).toUpperCase(),
+      tiktok: (576000000000000000n + (BigInt(g) * 2654435761n) % 1000000000n).toString(),
+      lazada: (576000000000000000n + (BigInt(g) * 40503n + 12345n) % 1000000000n).toString(),
+    };
+    const shop = { shopee: 1 + g % 2, tiktok: 3, lazada: 4 };
+    for (const mp of ['shopee', 'tiktok', 'lazada']) {
+      A.push({ _id: { mp, sn: ids[mp] }, shop_id: shop[mp], created_at: at });
+      B.push({ mp, sn: ids[mp], shop_id: shop[mp], created_at: at });
+    }
+  }
+  d.k_mo_comp.insertMany(A); d.k_mo_sur.insertMany(B);
+}
+d.k_mo_sur.createIndex({ mp: 1, sn: 1 }, { unique: true });
+d.k_mo_comp.createIndex({ created_at: 1 }); d.k_mo_sur.createIndex({ created_at: 1 });
+print('first shopee sn', d.k_mo_comp.find({ '_id.mp': 'shopee' }).sort({ created_at: 1 }).limit(1).toArray()[0]._id.sn);
+sleep(65000);   // wait for the next WiredTiger checkpoint so sizes are on disk
+for (const c of ['k_mo_comp', 'k_mo_sur']) {
+  const s = d[c].stats({ scale: 1024 * 1024 });
+  print(c, 'count', s.count, 'data MB', s.size.toFixed(1), 'indexes MB', JSON.stringify(Object.fromEntries(Object.entries(s.indexSizes).map(([k, v]) => [k, +v.toFixed(1)]))));
+}
+```
+
+Lab: `_id` 5.4 MB vs 2.9 + 4.9 MB; `created_at` 3.2 MB in both. Then the queries:
+
+```js
+const sn = '576000000077208700';
+db.k_mo_comp.countDocuments({ _id: { mp: 'tiktok', sn } });                      // 1
+db.k_mo_comp.countDocuments({ _id: { sn, mp: 'tiktok' } });                      // 0
+db.k_mo_comp.find({ '_id.mp': 'tiktok', '_id.sn': sn }).explain('executionStats') // COLLSCAN, 300,000 examined
+db.k_mo_sur.find({ mp: 'tiktok', sn }).explain('executionStats')                  // IXSCAN, 1 examined
+```
+
+## Exercise 3: id types and storage (Concept 3)
+
+PostgreSQL:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pgstattuple;
+DROP TABLE IF EXISTS k_id_bigint, k_id_uuid, k_id_text;
+-- 1,000,000 rows, same columns, three ways to store the id
+CREATE TABLE k_id_bigint (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, created_at timestamptz NOT NULL);
+CREATE TABLE k_id_uuid   (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), created_at timestamptz NOT NULL);
+CREATE TABLE k_id_text   (id text PRIMARY KEY DEFAULT gen_random_uuid()::text, created_at timestamptz NOT NULL);
+```
+
+```sql
+\timing on
+TRUNCATE k_id_bigint RESTART IDENTITY; INSERT INTO k_id_bigint (created_at) SELECT timestamptz '2026-01-01' + g * interval '1 second' FROM generate_series(1, 1000000) g;
+TRUNCATE k_id_uuid; INSERT INTO k_id_uuid (created_at) SELECT timestamptz '2026-01-01' + g * interval '1 second' FROM generate_series(1, 1000000) g;
+TRUNCATE k_id_text; INSERT INTO k_id_text (created_at) SELECT timestamptz '2026-01-01' + g * interval '1 second' FROM generate_series(1, 1000000) g;
+```
+
+Then `VACUUM ANALYZE` and `SELECT pg_relation_size(…), (pgstatindex('k_id_uuid_pkey')).avg_leaf_density` for each primary key. Lab: 21 MB / 90.1%, 38 MB / 71.6%, 74 MB / 69.1%; inserts 1.12 / 2.86 / 3.70 s. Identity behaviour:
+
+```sql
+INSERT INTO k_id_bigint (id, created_at) VALUES (1, now());               -- cannot insert a non-DEFAULT value
+BEGIN; INSERT INTO k_id_bigint (created_at) VALUES (now()) RETURNING id; ROLLBACK;
+INSERT INTO k_id_bigint (created_at) VALUES (now()) RETURNING id;          -- the rolled-back id is skipped
+SELECT uuidv7();                                                           -- does not exist in PostgreSQL 17
+```
+
+MySQL:
+
+```sql
+DROP TABLE IF EXISTS k_id_bigint, k_id_bin, k_id_bin_swap, k_id_char;
+-- 1,000,000 rows each, a secondary index on created_at in every table
+CREATE TABLE k_id_bigint   (id BIGINT AUTO_INCREMENT PRIMARY KEY, created_at DATETIME NOT NULL, KEY ix_created (created_at));
+CREATE TABLE k_id_bin      (id BINARY(16) PRIMARY KEY, created_at DATETIME NOT NULL, KEY ix_created (created_at));   -- RANDOM_BYTES(16): random, like UUIDv4
+CREATE TABLE k_id_bin_swap (id BINARY(16) PRIMARY KEY, created_at DATETIME NOT NULL, KEY ix_created (created_at));   -- UUID_TO_BIN(UUID(), 1)
+CREATE TABLE k_id_char     (id CHAR(36) PRIMARY KEY, created_at DATETIME NOT NULL, KEY ix_created (created_at));      -- BIN_TO_UUID(RANDOM_BYTES(16)): random UUID as text
+```
+
+```sql
+SET SESSION cte_max_recursion_depth = 1000000;
+TRUNCATE k_id_bigint; TRUNCATE k_id_bin; TRUNCATE k_id_bin_swap; TRUNCATE k_id_char;
+SET @t = SYSDATE(6);
+INSERT INTO k_id_bigint (created_at) WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM s WHERE g < 1000000) SELECT '2026-01-01' + INTERVAL g SECOND FROM s;
+SELECT 'bigint', TIMESTAMPDIFF(MICROSECOND, @t, SYSDATE(6)) / 1e6;
+SET @t = SYSDATE(6);
+INSERT INTO k_id_bin WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM s WHERE g < 1000000) SELECT RANDOM_BYTES(16), '2026-01-01' + INTERVAL g SECOND FROM s;
+SELECT 'bin', TIMESTAMPDIFF(MICROSECOND, @t, SYSDATE(6)) / 1e6;
+SET @t = SYSDATE(6);
+INSERT INTO k_id_bin_swap WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM s WHERE g < 1000000) SELECT UUID_TO_BIN(UUID(), 1), '2026-01-01' + INTERVAL g SECOND FROM s;
+SELECT 'bin_swap', TIMESTAMPDIFF(MICROSECOND, @t, SYSDATE(6)) / 1e6;
+SET @t = SYSDATE(6);
+INSERT INTO k_id_char WITH RECURSIVE s(g) AS (SELECT 1 UNION ALL SELECT g + 1 FROM s WHERE g < 1000000) SELECT BIN_TO_UUID(RANDOM_BYTES(16)), '2026-01-01' + INTERVAL g SECOND FROM s;
+SELECT 'char36', TIMESTAMPDIFF(MICROSECOND, @t, SYSDATE(6)) / 1e6;
+```
+
+Then `ANALYZE TABLE` and the `innodb_index_stats` query for `k\_id\_%`. Lab: PRIMARY 32.6 / 67.6 / 41.6 / 98.9 MB and `ix_created` 18.6 / 25.6 / 25.6 / 46.7 MB (bigint / random binary / ordered binary / char); inserts 2.10 / 4.58 / 3.07 / 7.94 s; one CHAR(36) run took 46.8 s. After the bulk insert, `INSERT INTO k_id_bigint (created_at) VALUES (NOW()); SELECT LAST_INSERT_ID();` returned 1,048,561.
+
+MongoDB (waits 65 s before reading sizes):
+
+```js
+// 1,000,000 documents per collection: ObjectId, UUID (BinData subtype 4) and the same UUID as a 36-character string
+const d = db.getSiblingDB('sd');
+const t0 = Date.UTC(2026, 0, 1);
+for (const [c, gen] of [['k_id_oid', () => new ObjectId()], ['k_id_uuidbin', () => new UUID()], ['k_id_uuidstr', () => new UUID().toString('hex').replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5')]]) {
+  d[c].drop();
+  const t = Date.now();
+  for (let b = 0; b < 100; b++) {
+    const docs = [];
+    for (let g = b * 10000 + 1; g <= (b + 1) * 10000; g++) docs.push({ _id: gen(), created_at: new Date(t0 + g * 1000) });
+    d[c].insertMany(docs, { ordered: false });
+  }
+  print(c, 'insert s', ((Date.now() - t) / 1000).toFixed(2), 'sample _id', JSON.stringify(d[c].findOne()._id));
+}
+sleep(65000);   // next checkpoint
+for (const c of ['k_id_oid', 'k_id_uuidbin', 'k_id_uuidstr']) {
+  const s = d[c].stats({ scale: 1048576 });
+  print(c, 'avgObjSize', s.avgObjSize, '_id index MB', s.indexSizes._id_.toFixed(1), 'storage MB', s.storageSize.toFixed(1));
+}
+```
+
+Lab: ObjectId 4.41 s, `_id` 10.2 MB; UUID BinData 7.70 s, 27.4 MB; UUID string 9.16 s, 47.4 MB.
+
+## Exercise 4: public ids (Concept 4)
+
+PostgreSQL (needs `k_orders` and `k_ord_sur`):
+
+```sql
+SELECT (SELECT min(id) FROM k_orders WHERE created_at >= '2026-01-11 10:00+07')
+     - (SELECT min(id) FROM k_orders WHERE created_at >= '2026-01-10 10:00+07') AS orders_in_24h;   -- 864
+SELECT to_json(576000000238453506::bigint);
+```
+
+```sql
+-- A public id next to the internal bigint key
+ALTER TABLE k_ord_sur DROP COLUMN IF EXISTS public_id;
+\timing on
+ALTER TABLE k_ord_sur ADD COLUMN public_id uuid NOT NULL DEFAULT gen_random_uuid();
+CREATE UNIQUE INDEX k_ord_sur_public_id_key ON k_ord_sur (public_id);
+\timing off
+VACUUM ANALYZE k_ord_sur;
+SELECT relname, pg_size_pretty(pg_relation_size(oid)) FROM pg_class WHERE relname IN ('k_ord_sur', 'k_ord_sur_pkey', 'k_ord_sur_public_id_key', 'k_ord_sur_marketplace_order_sn_key') ORDER BY 1;
+-- 20,000 lookups each way, ids picked by a fixed formula
+CREATE TEMP TABLE probe AS SELECT id, public_id FROM k_ord_sur WHERE id % 15 = 7 LIMIT 20000;
+DO $$
+DECLARE t0 timestamptz; r record; n int := 0; x bigint;
+BEGIN
+  FOR k IN 1..3 LOOP
+    t0 := clock_timestamp();
+    FOR r IN SELECT id FROM probe LOOP SELECT shop_id INTO x FROM k_ord_sur WHERE id = r.id; END LOOP;
+    RAISE NOTICE 'by bigint id: % ms', round(extract(epoch FROM clock_timestamp() - t0) * 1000);
+    t0 := clock_timestamp();
+    FOR r IN SELECT public_id FROM probe LOOP SELECT shop_id INTO x FROM k_ord_sur WHERE public_id = r.public_id; END LOOP;
+    RAISE NOTICE 'by public uuid: % ms', round(extract(epoch FROM clock_timestamp() - t0) * 1000);
+  END LOOP;
+END $$;
+```
+
+Lab: 9.3 MB unique index; lookups 95–103 ms by id vs 113–162 ms by public id (20,000 each).
+
+MySQL:
+
+```sql
+ALTER TABLE k_ord_sur ADD COLUMN public_id BINARY(16) NULL;
+UPDATE k_ord_sur SET public_id = RANDOM_BYTES(16);
+ALTER TABLE k_ord_sur MODIFY public_id BINARY(16) NOT NULL, ADD UNIQUE KEY ux_public (public_id);
+SELECT JSON_EXTRACT('{"id":576000000238453506}', '$.id'), CAST(576000000238453506 AS DOUBLE);
+```
+
+MongoDB and Node.js:
+
+```js
+// lmg
+db.k_prec.insertMany([{ _id: 1, sn: 576000000238453506 }, { _id: 2, sn: NumberLong('576000000238453506') }, { _id: 3, sn: '576000000238453506' }]);
+db.k_prec.find().forEach(d => print(d._id, d.sn.toString()));
+db.k_prec.aggregate([{ $project: { t: { $type: '$sn' } } }]);
+// node
+JSON.parse('{"order_id":576000000238453506}').order_id;
+```
+
+Lab: ux_public 10.5 MB; MySQL kept the integer exact until the cast; mongosh stored a double reading 576000000238453500; `JSON.parse` returned 576000000238453500.
+
+## Exercise 5: foreign keys (Concept 5)
+
+PostgreSQL (needs `k_line_sur` from Exercise 2):
+
+```sql
+DROP TABLE IF EXISTS k_line_nofk, k_pay;
+CREATE TABLE k_line_nofk (LIKE k_line_sur INCLUDING ALL);   -- same columns and primary key, no foreign key
+```
+
+```sql
+\timing on
+TRUNCATE k_line_sur;  INSERT INTO k_line_sur  SELECT o.id, l, 1 + (o.id * 31 + l * 17) % 300, 1 + (o.id + l) % 3 FROM k_orders o, generate_series(1, 3) l WHERE l <= 2 + o.id % 2 ORDER BY o.id, l;
+TRUNCATE k_line_nofk; INSERT INTO k_line_nofk SELECT o.id, l, 1 + (o.id * 31 + l * 17) % 300, 1 + (o.id + l) % 3 FROM k_orders o, generate_series(1, 3) l WHERE l <= 2 + o.id % 2 ORDER BY o.id, l;
+```
+
+```sql
+DROP TABLE IF EXISTS k_pay;
+-- One payment per order, foreign key without an index on order_id
+CREATE TABLE k_pay (id bigint PRIMARY KEY, order_id bigint NOT NULL REFERENCES k_ord_sur, amount bigint NOT NULL);
+INSERT INTO k_pay SELECT id, id, 100000 + id % 900000 FROM k_ord_sur;
+VACUUM ANALYZE k_pay;
+\timing on
+-- Delete 100 orders (children removed first), unindexed k_pay.order_id
+BEGIN;
+DELETE FROM k_line_sur WHERE order_id BETWEEN 1001 AND 1100;
+DELETE FROM k_pay WHERE order_id BETWEEN 1001 AND 1100;
+DELETE FROM k_ord_sur WHERE id BETWEEN 1001 AND 1100;
+ROLLBACK;
+CREATE INDEX k_pay_order_id_idx ON k_pay (order_id);
+BEGIN;
+DELETE FROM k_line_sur WHERE order_id BETWEEN 1001 AND 1100;
+DELETE FROM k_pay WHERE order_id BETWEEN 1001 AND 1100;
+DELETE FROM k_ord_sur WHERE id BETWEEN 1001 AND 1100;
+ROLLBACK;
+\timing off
+DELETE FROM k_ord_sur WHERE id = 5;
+```
+
+Lab: inserts 5.07–5.76 s with the FK vs 0.72–0.81 s without; deleting 100 orders 803–1,359 ms with `k_pay.order_id` unindexed vs 2.3–4.3 ms indexed (drop and re-create the index to repeat); the last statement fails with the foreign key error.
+
+MySQL (create `k_line_nofk` like `k_line_sur` without the foreign key first):
+
+```sql
+CREATE TABLE k_line_nofk (order_id BIGINT NOT NULL, line_no SMALLINT NOT NULL, sku_id INT NOT NULL, qty INT NOT NULL,
+  PRIMARY KEY (order_id, line_no), KEY ix_sku (sku_id));
+```
+
+```sql
+DELETE FROM k_line_sur; TRUNCATE k_line_nofk;
+SET @t = SYSDATE(6);
+INSERT INTO k_line_sur WITH RECURSIVE l(m) AS (SELECT 1 UNION ALL SELECT m + 1 FROM l WHERE m < 3)
+SELECT o.id, l.m, 1 + (o.id * 31 + l.m * 17) % 300, 1 + (o.id + l.m) % 3 FROM k_orders o JOIN l ON l.m <= 2 + o.id % 2 ORDER BY o.id, l.m;
+SELECT 'with FK', TIMESTAMPDIFF(MICROSECOND, @t, SYSDATE(6)) / 1e6;
+SET @t = SYSDATE(6);
+INSERT INTO k_line_nofk WITH RECURSIVE l(m) AS (SELECT 1 UNION ALL SELECT m + 1 FROM l WHERE m < 3)
+SELECT o.id, l.m, 1 + (o.id * 31 + l.m * 17) % 300, 1 + (o.id + l.m) % 3 FROM k_orders o JOIN l ON l.m <= 2 + o.id % 2 ORDER BY o.id, l.m;
+SELECT 'no FK', TIMESTAMPDIFF(MICROSECOND, @t, SYSDATE(6)) / 1e6;
+```
+
+Lab: 9.2–13.8 s with the FK vs 5.5–6.5 s without; `DELETE FROM k_ord_sur WHERE id = 5` → ERROR 1451.
+
+MongoDB:
+
+```js
+// No foreign keys: lines reference orders by _id, and nothing stops an orphan
+const d = db.getSiblingDB('sd');
+d.k_morders.drop(); d.k_mlines.drop();
+for (let b = 0; b < 30; b++) {
+  const o = [], l = [];
+  for (let id = b * 10000 + 1; id <= (b + 1) * 10000; id++) {
+    o.push({ _id: id, created_at: new Date(Date.UTC(2026, 0, 1) + id * 300000) });
+    for (let n = 1; n <= 2 + id % 2; n++) l.push({ order_id: id, line_no: n, sku_id: 1 + (id * 31 + n * 17) % 300, qty: 1 + (id + n) % 3 });
+  }
+  d.k_morders.insertMany(o); d.k_mlines.insertMany(l);
+}
+d.k_mlines.createIndex({ order_id: 1, line_no: 1 }, { unique: true });
+// Delete 10 orders without their lines: 25 orphan lines
+const r = d.k_morders.deleteMany({ _id: { $gte: 2001, $lte: 2010 } });
+print('orders', d.k_morders.countDocuments(), 'lines', d.k_mlines.countDocuments(), 'deleted orders', r.deletedCount);
+for (let i = 0; i < 3; i++) {
+  const t = Date.now();
+  const orphans = d.k_mlines.aggregate([
+    { $lookup: { from: 'k_morders', localField: 'order_id', foreignField: '_id', as: 'o' } },
+    { $match: { o: { $size: 0 } } }, { $count: 'orphans' }]).toArray();
+  print('orphan scan', JSON.stringify(orphans), Date.now() - t, 'ms');
+}
+// The application-side check before inserting a line
+let t = Date.now();
+for (let i = 0; i < 10000; i++) { const id = 1 + (i * 7919) % 300000; if (d.k_morders.findOne({ _id: id }, { _id: 1 }) === null) {} }
+print('10,000 parent existence checks', Date.now() - t, 'ms');
+```
+
+Lab: 25 orphans; the scan took 6.1–15.2 s; 10,000 existence checks 14.5 s.
+
+## Session quiz
+
+1. Why can `order_sn` not be the primary key of an `orders` table fed by three marketplaces, and what constraint replaces it?
+2. Renaming one SKU code used as a key: what did it cost in each engine, compared with a surrogate key?
+3. List where a composite primary key `(marketplace, order_sn)` is copied in PostgreSQL and in InnoDB, with the measured penalty.
+4. Why did MongoDB's compound `_id` fail to match with reversed fields, and why did a dotted query scan the collection?
+5. What did storing a random UUID as text cost in each engine, and why does InnoDB pay twice?
+6. Why are sequences not gapless, and what does that mean for invoice numbers?
+7. What leaks from a sequential order id in a URL, and what happens to an 18-digit order number in JavaScript?
+8. What does a foreign key cost on insert and on delete, which index must you create yourself, and what happens without foreign keys?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-6-keys-and-identifiers/lab/answers">Answers to the session quiz</DeepDive>
