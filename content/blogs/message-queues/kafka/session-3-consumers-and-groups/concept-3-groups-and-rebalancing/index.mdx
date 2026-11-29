@@ -1,0 +1,257 @@
+---
+title: "Concept 3: Consumer groups and rebalancing"
+description: "A consumer group splits partitions among its members, and every join or leave moves some of them: a rebalance. With 6 partitions at 1,200 orders/s and a second consumer joining, the classic eager protocol (range) stopped all six partitions for 78–185 ms; cooperative-sticky and the new consumer protocol (KIP-848) kept the three unmoved partitions flowing but paused the three moved ones for 3.1 s and 2.8 s (medians of 3 runs). Eager stops everyone briefly; incremental protocols stop only what moves."
+type: "concept"
+tags: ["kafka", "consumer-groups", "rebalance", "cooperative-sticky", "kip-848", "partition-assignment"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#consumerconfigs_partition.assignment.strategy"
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-429%3A+Kafka+Consumer+Incremental+Rebalance+Protocol"
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-848%3A+The+Next+Generation+of+the+Consumer+Rebalance+Protocol"
+  - "https://github.com/confluentinc/librdkafka/blob/master/INTRODUCTION.md#next-generation-consumer-group-protocol-kip-848"
+---
+
+<Tldr>
+Consumers with the same `group.id` share a topic: each partition is owned by **exactly one** member, and one member may own several partitions. When a member joins, leaves or dies, partitions must move: a **rebalance**. The protocol decides how much stops while they move. **Eager** (classic protocol with `range` or `roundrobin`): every member gives up **all** its partitions, then gets a new assignment. **Cooperative** (`cooperative-sticky`, KIP-429): members keep the partitions that do not move and give up only the moved ones, in a second round. **New consumer protocol** (`group.protocol=consumer`, KIP-848, generally available since Kafka 4.0): the broker computes the assignment and tells each member what to release and what to take. Measured with 6 partitions at 1,200 orders/s, consumer B joining consumer A: eager stopped **all six** partitions for **78–185 ms**; cooperative-sticky and KIP-848 never stopped the three partitions A kept, but the three that moved to B were idle for **3.1 s** and **2.8 s** (medians of 3 runs). On this small, fast lab eager's full stop was short; it grows with the number of members and with handlers that are slow to give partitions up.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Group coordinator | The broker that leads the group's `__consumer_offsets` partition; it tracks members and generations |
+| Generation | A version number of the group's membership; it changes with every rebalance |
+| Assignment | Which member owns which partitions. Classic protocol: computed by one member (the leader) with the assignor. KIP-848: computed by the broker |
+| Revoke | A member stops consuming a partition and commits its position before giving it up |
+| Eager | All members revoke everything, then rejoin and receive a new assignment: a full stop |
+| Cooperative / incremental | Only partitions that change owner are revoked; the rest keep flowing |
+| Pause (measured) | The longest gap between two consecutive messages consumed from a partition after the join or leave |
+| **✓ / ✗** | Partition kept consuming / partition stopped |
+
+The test (`s3-rebalance.mjs`): topic `rb-6`, 6 partitions, a producer writing 200 orders/s to each. Consumer A runs alone; consumer B joins at +8 s and disconnects cleanly at +18 s. Each protocol was run 3 times; the numbers are medians, ranges in the table below.
+
+## Eager: range assignor
+
+<Flow
+  title="Kafka rebalance, classic eager protocol (range): B joins A"
+  height={340}
+  nodes={[
+    { id: 'A', label: 'Consumer A', sub: 'owns p0-p5', x: 20, y: 20, w: 180 },
+    { id: 'B', label: 'Consumer B', sub: 'not in group', x: 20, y: 270, w: 180 },
+    { id: 'coord', label: 'Group coordinator', sub: 'generation n', x: 300, y: 145, w: 190 },
+    { id: 'keep', label: 'p0, p1, p2', sub: 'consuming', x: 590, y: 20, w: 180 },
+    { id: 'move', label: 'p3, p4, p5', sub: 'consuming', x: 590, y: 145, w: 180 },
+    { id: 'stop', label: '✗ All stopped', sub: 'revoke everything', x: 590, y: 270, w: 180 },
+  ]}
+  edges={[
+    { id: 'B-c', from: 'B', to: 'coord', label: 'join' },
+    { id: 'c-A', from: 'coord', to: 'A', label: 'rejoin' },
+    { id: 'A-keep', from: 'A', to: 'keep', quiet: true },
+    { id: 'c-stop', from: 'coord', to: 'stop', quiet: true },
+    { id: 'c-move', from: 'coord', to: 'move', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'B joins at +8 s',
+      path: 'B join → A revokes all 6 ✗ → everyone stops (112 ms) → range: A gets p0-p2, B gets p3-p5 ✓ → all resume',
+      summary: 'A short stop for every partition, including those that stay with A.',
+      steps: [
+        {
+          title: 'B asks to join',
+          note: 'B sends JoinGroup. The coordinator starts a new generation and tells A to rejoin.',
+          active: ['B', 'coord', 'A'],
+          edges: ['B-c', 'c-A'],
+          subs: { coord: 'generation n+1' },
+        },
+        {
+          title: 'A gives up everything',
+          note: 'Eager: A revokes all six partitions, including the three it will get straight back, and commits their positions. No member consumes anything until the new assignment is out.',
+          active: ['A', 'coord', 'stop', 'keep', 'move'],
+          edges: ['c-stop'],
+          subs: { stop: '✗ 6 of 6 stopped', keep: '✗ stopped', move: '✗ stopped' },
+        },
+        {
+          title: 'New assignment: 3 + 3',
+          note: 'The range assignor gives A p0-p2 and B p3-p5. Longest stretch with no message consumed by anyone: 112 ms (78-185 ms over 3 runs); every partition paused about as long.',
+          active: ['coord', 'A', 'keep', 'move', 'B'],
+          edges: ['A-keep', 'c-move'],
+          subs: { A: 'owns p0-p2', B: 'owns p3-p5', keep: '✓ A, paused 133 ms', move: '✓ B, paused 146 ms' },
+        },
+      ],
+    },
+    {
+      title: 'B leaves at +18 s',
+      path: 'B leaves (clean) → A rejoins → p0-p2 barely touched ✓ → p3-p5 back to A after 549 ms ✗',
+      summary: 'On a clean leave, the moved partitions waited about half a second.',
+      subs: { A: 'owns p0-p2', B: 'owns p3-p5' },
+      steps: [
+        {
+          title: 'B disconnects',
+          note: 'B commits its positions and sends LeaveGroup. The coordinator starts a new generation; A rejoins and gets all six partitions.',
+          active: ['B', 'coord', 'A'],
+          edges: ['B-c', 'c-A'],
+          subs: { B: 'left', coord: 'generation n+2' },
+        },
+        {
+          title: 'Back to A',
+          note: 'p3-p5 were idle for 549 ms (463-602 ms) until A picked them up; A\'s own partitions had gaps of 30-164 ms.',
+          active: ['A', 'keep', 'move'],
+          edges: ['A-keep', 'c-move'],
+          subs: { A: 'owns p0-p5', move: '✗ idle 549 ms', keep: '✓ small gaps' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Cooperative: cooperative-sticky assignor
+
+<Flow
+  title="Kafka rebalance, classic cooperative protocol (cooperative-sticky): B joins A"
+  height={340}
+  nodes={[
+    { id: 'A', label: 'Consumer A', sub: 'owns p0-p5', x: 20, y: 20, w: 180 },
+    { id: 'B', label: 'Consumer B', sub: 'not in group', x: 20, y: 270, w: 180 },
+    { id: 'coord', label: 'Group coordinator', sub: 'generation n', x: 300, y: 145, w: 190 },
+    { id: 'keep', label: 'p3, p4, p5', sub: 'consuming', x: 590, y: 20, w: 180 },
+    { id: 'move', label: 'p0, p1, p2', sub: 'consuming', x: 590, y: 145, w: 180 },
+    { id: 'gap', label: '✗ Moved: idle', sub: 'between two rounds', x: 590, y: 270, w: 180 },
+  ]}
+  edges={[
+    { id: 'B-c', from: 'B', to: 'coord', label: 'join' },
+    { id: 'c-A', from: 'coord', to: 'A', label: 'round 1' },
+    { id: 'A-keep', from: 'A', to: 'keep', quiet: true },
+    { id: 'c-move', from: 'coord', to: 'move', quiet: true },
+    { id: 'move-gap', from: 'move', to: 'gap', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'B joins at +8 s',
+      path: 'round 1: A keeps p3-p5 ✓, revokes p0-p2 ✗ → round 2: p0-p2 assigned to B ✓ → moved partitions idle 3.1 s, the others never stop',
+      summary: 'Unmoved partitions keep flowing; moved ones wait for a second round.',
+      steps: [
+        {
+          title: 'Round 1: revoke only what moves',
+          note: 'B joins. The assignment is computed so that A keeps as much as possible; A revokes only p0-p2 and keeps consuming p3-p5 throughout.',
+          active: ['B', 'coord', 'A', 'keep'],
+          edges: ['B-c', 'c-A', 'A-keep'],
+          subs: { keep: '✓ never stopped', A: 'keeps p3-p5' },
+        },
+        {
+          title: 'The moved partitions wait',
+          note: 'p0-p2 now belong to nobody until a second rebalance round assigns them to B. Measured idle time: 3,079 ms (3,035-3,346 ms over 3 runs).',
+          active: ['coord', 'move', 'gap'],
+          edges: ['c-move', 'move-gap'],
+          subs: { move: '✗ unowned', gap: '✗ idle 3.1 s' },
+        },
+        {
+          title: 'Round 2: B takes p0-p2',
+          note: 'B starts consuming p0-p2. Longest stretch with no message consumed by the whole group: 154 ms (52-316 ms), because A never stopped. p3-p5 gaps: 52-354 ms. On a clean leave at +18 s, p0-p2 went back to A after 460 ms.',
+          active: ['B', 'move', 'keep'],
+          subs: { B: 'owns p0-p2', move: '✓ B consuming' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## New consumer protocol (KIP-848)
+
+<Flow
+  title="Kafka rebalance, new consumer protocol (group.protocol = consumer): B joins A"
+  height={340}
+  nodes={[
+    { id: 'A', label: 'Consumer A', sub: 'owns p0-p5', x: 20, y: 20, w: 180 },
+    { id: 'B', label: 'Consumer B', sub: 'not in group', x: 20, y: 270, w: 180 },
+    { id: 'coord', label: 'Broker assignor', sub: 'target assignment', x: 300, y: 145, w: 190 },
+    { id: 'keep', label: 'p0, p1, p2', sub: 'consuming', x: 590, y: 20, w: 180 },
+    { id: 'move', label: 'p3, p4, p5', sub: 'consuming', x: 590, y: 145, w: 180 },
+    { id: 'gap', label: '✗ Moved: idle', sub: 'until B confirms', x: 590, y: 270, w: 180 },
+  ]}
+  edges={[
+    { id: 'B-c', from: 'B', to: 'coord', label: 'heartbeat' },
+    { id: 'c-A', from: 'coord', to: 'A', label: 'release' },
+    { id: 'A-keep', from: 'A', to: 'keep', quiet: true },
+    { id: 'c-move', from: 'coord', to: 'move', quiet: true },
+    { id: 'move-gap', from: 'move', to: 'gap', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'B joins at +8 s',
+      path: 'B heartbeat → broker computes target ✓ → A releases p3-p5 only ✗ → B takes them ✓ → moved idle 2.8 s, others never stop',
+      summary: 'No group-wide barrier: the broker reconciles each member separately.',
+      steps: [
+        {
+          title: 'The broker decides',
+          note: 'With KIP-848 there is no JoinGroup/SyncGroup round and no client-side leader. B\'s heartbeat makes the broker compute a target assignment: A keeps p0-p2, B gets p3-p5.',
+          code: "kafka().consumer({ 'group.protocol': 'consumer', kafkaJS: { groupId } })",
+          active: ['B', 'coord'],
+          edges: ['B-c'],
+          subs: { coord: 'A: p0-p2, B: p3-p5' },
+        },
+        {
+          title: 'A releases only p3-p5',
+          note: 'On its next heartbeat, A is told to release p3-p5; it keeps consuming p0-p2 without a pause (gaps 29-167 ms).',
+          active: ['coord', 'A', 'keep'],
+          edges: ['c-A', 'A-keep'],
+          subs: { keep: '✓ never stopped', A: 'keeps p0-p2' },
+        },
+        {
+          title: 'B takes them on its next heartbeat',
+          note: 'p3-p5 are given to B only after A has confirmed releasing them. Idle time: 2,810 ms (2,427-2,840 ms over 3 runs). On B\'s clean leave at +18 s they went back to A after 2,399 ms (2,349-2,771 ms).',
+          active: ['coord', 'move', 'gap', 'B'],
+          edges: ['c-move', 'move-gap'],
+          subs: { move: '✓ B consuming', gap: '✗ idle 2.8 s', B: 'owns p3-p5' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## The numbers
+
+6 partitions, 1,200 orders/s, B joins at +8 s and leaves at +18 s; medians of 3 runs, ranges in brackets:
+
+| Protocol | Partitions that stopped on join | Whole group stopped | Moved partitions idle (join) | Moved partitions idle (leave) |
+|---|---|---|---|---|
+| Eager (`range`) | all 6 | 112 ms (78–185) | 146 ms (116–185) | 549 ms (463–602) |
+| `cooperative-sticky` | the 3 moved | never (longest gap 154 ms) | 3,079 ms (3,035–3,346) | 460 ms (460–604) |
+| KIP-848 (`group.protocol=consumer`) | the 3 moved | never (longest gap 96 ms) | 2,810 ms (2,427–2,840) | 2,399 ms (2,349–2,771) |
+
+Why are the incremental protocols slower for the moved partitions here? Each needs a second exchange: a second rebalance round for cooperative-sticky, the next heartbeats of A and B for KIP-848. The seconds are of the order of the heartbeat intervals (3 s client heartbeat in the classic protocol, a broker-set interval of a few seconds for KIP-848); this lab did not tune them. Eager does everything in one round, so on a 2-member group with instant handlers its full stop is short.
+
+<Pitfall>
+Eager's cost is the **whole group** waiting for the **slowest** member to revoke. With 30 consumers, or with a member in the middle of a 20-second handler, every partition of the group stops until that member rejoins. That is the case incremental protocols were built for. Choose `cooperative-sticky` or, with Kafka 4.x brokers and a client that supports it (this lab's librdkafka 2.16.0 did), `group.protocol=consumer`; with the new protocol, the assignor is configured on the broker side (`group.remote.assignor`), and client-side `partition.assignment.strategy` and `session.timeout.ms` are not used.
+</Pitfall>
+
+## Real-world scenario: autoscaling consumers during a flash sale
+
+An order-processing group of 4 consumers on a 24-partition topic is autoscaled on lag. During a TikTok Shop flash sale, lag rises and the autoscaler adds a consumer every minute. With the eager `range` assignor, each scale-up stops all 24 partitions for as long as the slowest consumer takes to finish its current order and rejoin: with handlers that call a slow ERP API, several seconds per scale-up, and lag grows during the very events meant to reduce it. With `cooperative-sticky` (or KIP-848), each scale-up only pauses the few partitions that move to the new consumer, as measured here: the other partitions never stopped. Pair it with a scale-down delay so the group does not rebalance back and forth.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1, Concept 1](/blogs/message-queues/kafka/session-1-the-log/concept-1-topics-and-partitions) | Partitions are the unit an assignor hands out |
+| Concept 2 | A revoked partition's next owner starts at the committed offset: duplicates if positions were not committed |
+| Concept 4 | More consumers than partitions: idle members; slow handlers: forced leaves |
+| [Session 3 lab](/blogs/message-queues/kafka/session-3-consumers-and-groups/lab) | Exercise 3 runs the three protocols |
+
+## Key takeaways
+
+1. Each partition has one owner per group; joins, leaves and deaths trigger rebalances.
+2. Eager rebalances stop every partition (all 6 for 78–185 ms here), even those that do not move.
+3. Cooperative-sticky and KIP-848 never stopped the unmoved partitions; the moved ones waited 2.8–3.1 s here.
+4. Eager's stop scales with group size and slow handlers; incremental protocols are the safer default.
+5. KIP-848 moves assignment to the broker; clients need a recent version and some classic settings no longer apply.
+
+## Check questions
+
+1. Why did partitions p0–p2, which stayed with A, stop during the eager rebalance?
+2. With cooperative-sticky, which partitions were idle after B joined, for how long, and why not the others?
+3. What does the broker do in KIP-848 that a client did in the classic protocol?
+4. In this lab, eager's pause was shorter than the moved partitions' pause under the incremental protocols. Why would you still choose an incremental protocol in production?
+5. A consumer is in the middle of a 20-second handler when a rebalance starts. What happens under the eager protocol?
+6. Which offset does B start from on a partition it receives, and what decides whether messages are processed twice?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-3-consumers-and-groups/concept-3-groups-and-rebalancing/answers">Worked answers to Q1–Q6</DeepDive>
