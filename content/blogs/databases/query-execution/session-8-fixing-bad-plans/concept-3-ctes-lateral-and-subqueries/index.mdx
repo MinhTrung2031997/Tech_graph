@@ -1,0 +1,462 @@
+---
+title: "Concept 3: CTEs, LATERAL and correlated subqueries"
+description: "Three query shapes that decide how much work the planner may skip. A MATERIALIZED CTE is computed in full before the outer filter applies: 45.7 ms against 0.1 ms inlined in PostgreSQL; a CTE used twice is better materialized (389 vs 654 ms). LATERAL with LIMIT reads 3 rows per customer through an index instead of ranking all their orders: 45.1 vs 116.4 ms for 30,074 customers (MySQL 51.3 vs 90.0 ms). A correlated subquery runs once per outer row: 1M index probes took 849.8 ms, the same logic as a join 84.2 ms; MySQL's subquery_to_derived switch, enabled by a SET_VAR hint, did the rewrite itself (1,508 → 155 ms)."
+type: "concept"
+tags: ["query-execution", "planner", "rewrites", "cte", "lateral", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/queries-with.html#QUERIES-WITH-CTE-MATERIALIZATION"
+  - "https://www.postgresql.org/docs/17/queries-table-expressions.html#QUERIES-LATERAL"
+  - "https://dev.mysql.com/doc/refman/8.4/en/derived-table-optimization.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/derived-condition-pushdown-optimization.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/switchable-optimizations.html#optflag_subquery-to-derived"
+  - "https://www.mongodb.com/docs/manual/reference/operator/aggregation/lookup/"
+---
+
+<Tldr>
+**CTEs.** Since PostgreSQL 12 a CTE referenced once is **inlined**: the outer `WHERE customer_id = 4242` reaches the index and the query took **0.1 ms**. `AS MATERIALIZED` computes the CTE first (504,110 rows, temp files) and filters afterwards: **45.7 ms**. A CTE referenced **twice** is materialized by default, which is right here: **389.3 ms**, against **654.3 ms** with `NOT MATERIALIZED` (the 1M-row aggregate ran twice). MySQL merges the CTE, or pushes the condition into a materialized one, unless told not to with hints (**485.5 ms** with both off). **LATERAL** lets a subquery use the outer row and stop early: latest 3 orders for each of 30,074 customers took **45.1 ms** with `LATERAL … ORDER BY created_at DESC LIMIT 3` on the `(customer_id, created_at)` index, against **116.4 ms** for `row_number()` over all their 300,375 orders (MySQL **51.3 vs 90.0 ms**; MongoDB's `$lookup` with a pipeline **1.4 s**). **Correlated subqueries** run once per outer row: "each customer's latest order" as a correlated `max()` made **1,000,000** index probes in **849.8 ms**; as a join to a grouped subquery, **84.2 ms**. MySQL has an optimizer switch that does this rewrite itself, `subquery_to_derived` (off by default): with `SET_VAR` it went from **1,508.5 to 155.5 ms**.
+</Tldr>
+
+## Three shapes
+
+| Term | Meaning |
+|---|---|
+| Inlined CTE | The planner substitutes the CTE's query into the outer query, so filters and indexes work across the boundary |
+| `AS MATERIALIZED` | The CTE runs once, its full result is stored (memory, then temp files), and the outer query scans that result |
+| `AS NOT MATERIALIZED` | Forces inlining even when the CTE is referenced more than once |
+| Derived condition pushdown | MySQL 8.0.22+: an outer condition is pushed into a materialized derived table or CTE |
+| `LATERAL` | A subquery in FROM that may refer to columns of tables listed before it; evaluated per outer row |
+| Correlated subquery | A subquery that refers to the outer row; PostgreSQL runs it as a `SubPlan` once per outer row (`loops` = outer rows) |
+| `subquery_to_derived` | MySQL optimizer switch (off by default) that turns a correlated scalar subquery into a grouped derived table joined to the outer query |
+| **✓ / ✗** | Work the plan can skip or do once / work done in full or repeated per row; ✓ chosen and ✗ rejected for alternatives |
+
+## PostgreSQL: CTE materialization
+
+```sql
+WITH recent AS (SELECT * FROM orders WHERE created_at >= '2025-07-01')
+SELECT id, amount FROM recent WHERE customer_id = 4242;              -- inlined
+WITH recent AS MATERIALIZED (SELECT * FROM orders WHERE created_at >= '2025-07-01')
+SELECT id, amount FROM recent WHERE customer_id = 4242;              -- computed first
+
+WITH per_cust AS (SELECT customer_id, sum(amount) AS gmv FROM orders GROUP BY customer_id)
+SELECT count(*) FROM per_cust WHERE gmv > (SELECT avg(gmv) * 2 FROM per_cust);   -- used twice
+```
+
+<Flow
+  title="PostgreSQL: inlined vs materialized CTE"
+  height={360}
+  nodes={[
+    { id: 'cte', label: 'CTE recent', sub: 'orders since July 1', x: 20, y: 20, w: 220 },
+    { id: 'pl', label: 'Planner', sub: 'inline or materialize?', x: 290, y: 20, w: 220 },
+    { id: 'outer', label: 'Outer filter', sub: 'customer_id = 4242', x: 560, y: 20, w: 220 },
+    { id: 'ix', label: 'Composite index', sub: '(customer_id, created_at)', x: 20, y: 160, w: 220 },
+    { id: 'mat', label: 'CTE result stored', sub: 'all matching rows', x: 290, y: 160, w: 220 },
+    { id: 'scan', label: 'CTE Scan + Filter', sub: 'filter after the fact', x: 560, y: 160, w: 220 },
+    { id: 'res', label: '6 orders', sub: 'same answer both ways', x: 290, y: 290, w: 220 },
+  ]}
+  edges={[
+    { id: 'cte-pl', from: 'cte', to: 'pl' },
+    { id: 'outer-pl', from: 'outer', to: 'pl' },
+    { id: 'pl-ix', from: 'pl', to: 'ix' },
+    { id: 'pl-mat', from: 'pl', to: 'mat' },
+    { id: 'mat-scan', from: 'mat', to: 'scan' },
+    { id: 'ix-res', from: 'ix', to: 'res' },
+    { id: 'scan-res', from: 'scan', to: 'res' },
+  ]}
+  cases={[
+    {
+      title: 'Referenced once: inlined (default)',
+      path: 'inline ✓ → both conditions on the composite index ✓ → 6 rows, 9 buffers → 0.1 ms',
+      summary: 'The CTE is just a named subquery; the planner optimizes the whole thing.',
+      subs: { mat: '✗ not stored', scan: '✗ not used' },
+      steps: [
+        {
+          title: 'Merge the conditions',
+          note: 'The CTE body is substituted: customer_id = 4242 AND created_at >= 2025-07-01, both index conditions on orders_customer_created_idx. Bitmap Heap Scan, 6 rows, 9 buffers.',
+          active: ['cte', 'outer', 'pl', 'ix', 'mat', 'scan'],
+          edges: ['cte-pl', 'outer-pl', 'pl-ix'],
+          subs: { ix: '✓ 2 index conditions' },
+        },
+        {
+          title: 'Result',
+          note: 'Median 0.1 ms (0.278 ms in the first, cold run).',
+          active: ['ix', 'res'],
+          edges: ['ix-res'],
+          subs: { res: '✓ 0.1 ms' },
+        },
+      ],
+    },
+    {
+      title: 'AS MATERIALIZED',
+      path: 'materialize ✓ 504,110 rows, temp written 3,944 blocks → CTE Scan ✗ removes 504,104 → 45.7 ms',
+      summary: 'An optimization fence: nothing from outside the CTE is used inside it.',
+      subs: { ix: '✗ only created_at used' },
+      steps: [
+        {
+          title: 'Compute the CTE in full',
+          note: 'Index Scan on orders_created_at_idx for created_at >= July 1: 504,110 rows, stored in the CTE\'s tuplestore, which spilled 3,944 temp blocks with work_mem 4 MB.',
+          active: ['cte', 'pl', 'mat'],
+          edges: ['cte-pl', 'pl-mat'],
+          subs: { mat: '✗ 504,110 rows stored' },
+        },
+        {
+          title: 'Filter afterwards',
+          note: 'CTE Scan with Filter: customer_id = 4242. Rows Removed by Filter: 504,104. Median 45.7 ms, 450× the inlined version.',
+          active: ['outer', 'mat', 'scan', 'res'],
+          edges: ['mat-scan', 'scan-res'],
+          subs: { scan: '✗ 504,104 removed', res: '45.7 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Referenced twice: materialize is right',
+      path: 'per_cust used twice → materialized ✓ (aggregate once) 389.3 ms; NOT MATERIALIZED ✗ (aggregate twice) 654.3 ms',
+      summary: 'Materialization is a cache: worth it when the result is reused.',
+      steps: [
+        {
+          title: 'Default for two references',
+          note: 'A CTE referenced twice is materialized by default: GroupAggregate over 1M orders once (99,994 customers), then two CTE Scans, one for the average and one for the filter. Median 389.3 ms, 778 customers above twice the average.',
+          active: ['cte', 'pl', 'mat', 'scan'],
+          edges: ['cte-pl', 'pl-mat', 'mat-scan'],
+          subs: { cte: 'per_cust, used twice', mat: '✓ 99,994 rows, once', scan: '✓ 389.3 ms' },
+        },
+        {
+          title: 'Forced inline',
+          note: 'AS NOT MATERIALIZED: the InitPlan aggregates all 1M orders for the average, and the main query aggregates them again for the filter. Median 654.3 ms.',
+          active: ['pl', 'ix', 'res'],
+          edges: ['pl-ix', 'ix-res'],
+          subs: { ix: '✗ 1M rows aggregated twice', res: '654.3 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Pitfall>
+Before PostgreSQL 12 every CTE was materialized, and many codebases used `WITH` on purpose as an optimization fence (or got slow by accident). After an upgrade, those CTEs are inlined and plans change in both directions. Use `AS MATERIALIZED` only where you measured that computing the CTE once is better, for example when it is referenced several times or calls an expensive function per row.
+</Pitfall>
+
+## PostgreSQL: LATERAL for top-N per group
+
+```sql
+-- latest 3 orders per VN basic customer (30,074 customers)
+SELECT * FROM (
+  SELECT o.customer_id, o.id, o.amount, o.created_at,
+         row_number() OVER (PARTITION BY o.customer_id ORDER BY o.created_at DESC) AS rn
+  FROM orders o JOIN customers c ON c.id = o.customer_id
+  WHERE c.country = 'VN' AND c.tier = 'basic') x
+WHERE rn <= 3;
+
+SELECT c.id, l.id, l.amount, l.created_at
+FROM customers c
+CROSS JOIN LATERAL (SELECT o.id, o.amount, o.created_at FROM orders o
+                    WHERE o.customer_id = c.id ORDER BY o.created_at DESC LIMIT 3) l
+WHERE c.country = 'VN' AND c.tier = 'basic';
+```
+
+<Flow
+  title="PostgreSQL: ranking all orders vs LATERAL with LIMIT"
+  height={360}
+  nodes={[
+    { id: 'cust', label: 'customers', sub: 'VN basic: 30,074', x: 290, y: 20, w: 220 },
+    { id: 'hj', label: 'Hash Join', sub: 'all their orders', x: 20, y: 150, w: 220 },
+    { id: 'lat', label: 'Nested Loop', sub: 'LATERAL per customer', x: 560, y: 150, w: 220 },
+    { id: 'sort', label: 'Sort + WindowAgg', sub: 'rank every order', x: 20, y: 280, w: 220 },
+    { id: 'lim', label: 'Limit 3', sub: 'Index Scan Backward', x: 560, y: 280, w: 220 },
+  ]}
+  edges={[
+    { id: 'cust-hj', from: 'cust', to: 'hj' },
+    { id: 'cust-lat', from: 'cust', to: 'lat' },
+    { id: 'hj-sort', from: 'hj', to: 'sort' },
+    { id: 'lat-lim', from: 'lat', to: 'lim' },
+  ]}
+  cases={[
+    {
+      title: 'row_number() over the join',
+      path: 'Hash Join ✓ 300,375 orders → Sort ✗ external merge 12 MB → WindowAgg keeps 90,122 → 116.4 ms',
+      summary: 'Every order of every customer is joined, sorted and ranked, then most are thrown away.',
+      subs: { lat: '✗ not used', lim: '✗ not used' },
+      steps: [
+        {
+          title: 'Join everything',
+          note: 'Seq Scan of 1M orders hashed against 30,074 customers: 300,375 joined rows.',
+          active: ['cust', 'hj', 'lat', 'lim'],
+          edges: ['cust-hj'],
+          subs: { hj: '✓ 300,375 rows' },
+        },
+        {
+          title: 'Rank and discard',
+          note: 'Sort by customer_id, created_at DESC spilled to disk (external merge, 12,072 kB). WindowAgg with Run Condition rn <= 3 returned 90,122 rows. Median 116.4 ms.',
+          active: ['hj', 'sort'],
+          edges: ['hj-sort'],
+          subs: { sort: '✗ spill, 116.4 ms' },
+        },
+      ],
+    },
+    {
+      title: 'LATERAL … LIMIT 3',
+      path: 'Nested Loop ✓ 30,074 loops → Limit 3 ✓ backward index scan, 3 rows each → 90,122 rows → 45.1 ms',
+      summary: 'Each customer reads exactly the 3 newest index entries, already in order.',
+      subs: { hj: '✗ not used', sort: '✗ no sort' },
+      steps: [
+        {
+          title: 'Per customer, stop after 3',
+          note: 'For each customer, Index Scan Backward on orders_customer_created_idx (customer_id = c.id) returns the newest orders first; Limit stops after 3 (actual rows=3 loops=30074). No sort, no spill. Median 45.1 ms. For 513 SG gold customers: 5.7 ms vs 17.7 ms for the window version.',
+          active: ['cust', 'lat', 'lim'],
+          edges: ['cust-lat', 'lat-lim'],
+          subs: { lat: '✓ 30,074 loops', lim: '✓ 3 rows each, 45.1 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+LATERAL is not always faster: its cost grows with the number of outer rows, and the window version reads each order once. Here 30,074 customers × 3 index entries is far less than 300,375 rows sorted. With most customers selected and few orders each, the window version can win; compare both.
+
+## PostgreSQL: correlated subquery vs join
+
+```sql
+-- each customer's latest order: correlated subquery
+SELECT count(*), sum(o.amount) FROM orders o
+WHERE o.created_at = (SELECT max(o2.created_at) FROM orders o2 WHERE o2.customer_id = o.customer_id);
+-- the same as a join to a grouped subquery
+SELECT count(*), sum(o.amount) FROM orders o
+JOIN (SELECT customer_id, max(created_at) AS last_at FROM orders GROUP BY customer_id) l
+  ON l.customer_id = o.customer_id AND o.created_at = l.last_at;
+```
+
+<Flow
+  title="PostgreSQL: SubPlan per row vs one grouped pass"
+  height={360}
+  nodes={[
+    { id: 'outer', label: 'Seq Scan orders o', sub: '1,000,000 rows', x: 20, y: 20, w: 220 },
+    { id: 'grp', label: 'GroupAggregate', sub: 'max per customer, once', x: 560, y: 20, w: 220 },
+    { id: 'sp', label: 'SubPlan', sub: 'once per outer row', x: 20, y: 150, w: 220 },
+    { id: 'hj', label: 'Parallel Hash Join', sub: 'on customer and time', x: 560, y: 150, w: 220 },
+    { id: 'ios', label: 'Index Only Scan', sub: 'backward, 1 row', x: 20, y: 280, w: 220 },
+    { id: 'res', label: '99,994 latest orders', sub: 'one per customer', x: 290, y: 280, w: 220 },
+  ]}
+  edges={[
+    { id: 'outer-sp', from: 'outer', to: 'sp' },
+    { id: 'sp-ios', from: 'sp', to: 'ios' },
+    { id: 'ios-res', from: 'ios', to: 'res' },
+    { id: 'grp-hj', from: 'grp', to: 'hj' },
+    { id: 'hj-res', from: 'hj', to: 'res' },
+  ]}
+  cases={[
+    {
+      title: 'Correlated max()',
+      path: 'SubPlan ✗ 1,000,000 loops → Index Only Scan Backward ✓ 1 row each → 99,994 rows kept → 849.8 ms',
+      summary: 'Each probe is cheap; a million of them are not.',
+      subs: { grp: '✗ not used', hj: '✗ not used' },
+      steps: [
+        {
+          title: 'One subquery per order',
+          note: 'Filter: (created_at = (SubPlan 2)). The subquery is rewritten to a LIMIT 1 on the (customer_id, created_at) index read backwards, Heap Fetches 0, but it runs loops=1000000: once per order, even though there are only 100,000 customers.',
+          code: 'SubPlan 2\n  ->  Result (actual rows=1 loops=1000000)\n        InitPlan 1\n          ->  Limit\n                ->  Index Only Scan Backward using orders_customer_created_idx',
+          active: ['outer', 'sp', 'ios'],
+          edges: ['outer-sp', 'sp-ios'],
+          subs: { sp: '✗ loops=1,000,000' },
+        },
+        {
+          title: 'Result',
+          note: '900,006 rows removed by the filter, 99,994 kept. Median 849.8 ms.',
+          active: ['ios', 'res'],
+          edges: ['ios-res'],
+          subs: { res: '849.8 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Join to a grouped subquery',
+      path: 'GroupAggregate ✓ once, 99,994 groups from the index alone → Parallel Hash Join ✓ → 84.2 ms',
+      summary: 'Compute each customer\'s latest time once, then match.',
+      subs: { sp: '✗ no SubPlan', ios: '✗ not per row' },
+      steps: [
+        {
+          title: 'One pass for the maxima',
+          note: 'GroupAggregate over an Index Only Scan of orders_customer_created_idx: 99,994 groups, Heap Fetches 0 (each of the 3 processes builds it; it is cheap).',
+          active: ['grp', 'outer'],
+          edges: [],
+          subs: { grp: '✓ 99,994 groups' },
+        },
+        {
+          title: 'Hash join',
+          note: 'Parallel Seq Scan of orders probes the hash on (customer_id, created_at). Same 99,994 rows and the same sum. Median 84.2 ms, 10× faster.',
+          active: ['grp', 'hj', 'res'],
+          edges: ['grp-hj', 'hj-res'],
+          subs: { hj: '✓ 84.2 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+Comparing each order with its customer's **average** amount showed the same pattern at larger scale: correlated subquery **5,629.9 ms** (1M SubPlan executions, each averaging about 10 heap rows), join to a grouped subquery **369.4 ms**, window `avg() OVER (PARTITION BY customer_id)` **431.2 ms**.
+
+## MySQL
+
+```sql
+-- subquery_to_derived is off by default; SET_VAR turns it on for one statement
+SELECT /*+ SET_VAR(optimizer_switch = 'subquery_to_derived=on') */ count(*), sum(o.amount)
+FROM orders o
+WHERE o.created_at = (SELECT max(o2.created_at) FROM orders o2 WHERE o2.customer_id = o.customer_id);
+```
+
+<Flow
+  title="MySQL: the optimizer's own rewrites, switched on and off"
+  height={300}
+  nodes={[
+    { id: 'q', label: 'Statement', sub: 'CTE, LATERAL or subquery', x: 20, y: 20, w: 220 },
+    { id: 'opt', label: 'Optimizer', sub: 'merge, push down, derive', x: 290, y: 20, w: 220 },
+    { id: 'hint', label: 'Hints', sub: 'NO_MERGE, SET_VAR', x: 560, y: 20, w: 220 },
+    { id: 'merged', label: 'Merged or pushed', sub: 'index used inside', x: 20, y: 170, w: 220 },
+    { id: 'dep', label: 'Dependent subquery', sub: 'per outer row', x: 290, y: 170, w: 220 },
+    { id: 'der', label: 'Derived table', sub: 'grouped once, joined', x: 560, y: 170, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-opt', from: 'q', to: 'opt' },
+    { id: 'hint-opt', from: 'hint', to: 'opt' },
+    { id: 'opt-merged', from: 'opt', to: 'merged' },
+    { id: 'opt-dep', from: 'opt', to: 'dep' },
+    { id: 'opt-der', from: 'opt', to: 'der' },
+  ]}
+  cases={[
+    {
+      title: 'CTE: merged, pushed down, or neither',
+      path: 'merge ✓ 0.2 ms → NO_MERGE: pushdown ✓ 0.1 ms → NO_MERGE + NO_DERIVED_CONDITION_PUSHDOWN ✗ 485.5 ms',
+      summary: 'MySQL keeps the outer filter in reach of the index unless both optimizations are disabled.',
+      subs: { dep: '✗ n/a', der: '✗ n/a' },
+      steps: [
+        {
+          title: 'Merged by default',
+          note: 'The recent CTE from the PostgreSQL section: Index range scan on orders_customer_created_idx over (customer_id = 4242 AND created_at >= July 1), 0.2 ms. With /*+ NO_MERGE(recent) */ it is materialized, but the condition is pushed inside it: 5 rows materialized, 0.1 ms.',
+          active: ['q', 'opt', 'merged', 'dep', 'der'],
+          edges: ['q-opt', 'opt-merged'],
+          subs: { merged: '✓ 0.1–0.2 ms' },
+        },
+        {
+          title: 'Fence on purpose',
+          note: '/*+ NO_MERGE(recent) NO_DERIVED_CONDITION_PUSHDOWN(recent) */: Materialize CTE recent (504,110 rows from a table scan of 1M), then an index lookup on the temporary table\'s auto key. Median 485.5 ms.',
+          active: ['hint', 'opt', 'merged'],
+          edges: ['hint-opt', 'opt-merged'],
+          subs: { merged: '✗ 504,110 materialized, 485.5 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Correlated max(): default vs subquery_to_derived',
+      path: 'dependent subquery ✗ 1M executions 1,508.5 ms → SET_VAR subquery_to_derived ✓ derived table 155.5 ms (hand-written join 152.9 ms)',
+      summary: 'MySQL can do the rewrite of the PostgreSQL section itself, if you switch it on.',
+      subs: { merged: '✗ n/a' },
+      steps: [
+        {
+          title: 'Default: dependent subquery',
+          note: 'Select #2 (subquery in condition; dependent): covering index lookup per outer row, 1M times. Median 1,508.5 ms.',
+          active: ['q', 'opt', 'dep'],
+          edges: ['q-opt', 'opt-dep'],
+          subs: { dep: '✗ 1,508.5 ms' },
+        },
+        {
+          title: 'subquery_to_derived=on',
+          note: 'The subquery becomes derived_1_2: "Covering index skip scan for grouping" builds 100,000 (customer, max) rows in 107 ms, then an index lookup on (customer_id, created_at) per customer. Median 155.5 ms; the join written by hand took 152.9 ms.',
+          active: ['hint', 'opt', 'der'],
+          edges: ['hint-opt', 'opt-der'],
+          subs: { der: '✓ 155.5 ms' },
+        },
+      ],
+    },
+    {
+      title: 'LATERAL vs window function',
+      path: 'window ✗ 90.0 ms → LATERAL ✓ 30,074 materializations of 3 rows → 51.3 ms',
+      summary: 'MySQL 8.0.14+ supports LATERAL with the same benefit.',
+      steps: [
+        {
+          title: 'Top 3 per VN basic customer',
+          note: 'LATERAL: Table scan on customers (estimated 954, actual 30,074), then per customer a covering lookup of about 10 index entries, sorted with "limit input to 3 rows per chunk". Median 51.3 ms against 90.0 ms for row_number().',
+          active: ['q', 'opt', 'merged'],
+          edges: ['q-opt', 'opt-merged'],
+          subs: { merged: '✓ LATERAL 51.3 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+A data surprise worth knowing: the "orders above the customer's average amount" query returns **0** in the MySQL copy, because the MySQL seed computes `customer_id` from the order id modulo 100,000 and `amount` from the order id modulo 50,000: a customer's orders are exactly 100,000 ids apart, so they all have the same amount. Its timings (5.5–5.9 s for the correlated, derived and joined versions alike, all driven by 1M index lookups) are therefore not comparable with PostgreSQL's, and the latest-order query above is used instead.
+
+## MongoDB
+
+MongoDB has no correlated subqueries or CTEs in `find()`. The per-group top-N is a `$lookup` with a pipeline, which runs once per input document like LATERAL:
+
+```js
+db.customers.aggregate([
+  { $match: { country: 'VN', tier: 'basic' } },
+  { $lookup: { from: 'orders', localField: '_id', foreignField: 'customer_id',
+               pipeline: [{ $sort: { created_at: -1 } }, { $limit: 3 }, { $project: { amount: 1, created_at: 1 } }],
+               as: 'last3' } }])
+```
+
+<Flow
+  title="MongoDB: $lookup with a pipeline as LATERAL"
+  height={300}
+  nodes={[
+    { id: 'm', label: '$match customers', sub: 'COLLSCAN, 30,074 match', x: 20, y: 20, w: 220 },
+    { id: 'lk', label: '$lookup per customer', sub: 'sort + limit 3', x: 290, y: 20, w: 220 },
+    { id: 'ix', label: 'customer_id index', sub: '(customer_id, created_at)', x: 560, y: 20, w: 220 },
+    { id: 'out', label: '30,074 documents', sub: 'last3 array each', x: 290, y: 170, w: 220 },
+  ]}
+  edges={[
+    { id: 'm-lk', from: 'm', to: 'lk' },
+    { id: 'lk-ix', from: 'lk', to: 'ix' },
+    { id: 'lk-out', from: 'lk', to: 'out' },
+  ]}
+  cases={[
+    {
+      title: 'localField + pipeline',
+      path: '$match ✓ 30,074 customers → $lookup ✓ 30,074 index queries → 1,380 ms',
+      summary: 'Correct shape, but each lookup is a separate query with its own overhead.',
+      steps: [
+        {
+          title: 'One query per customer',
+          note: 'For each of 30,074 customers the pipeline runs against orders with customer_id equality, sorted by created_at and limited to 3. Median 1,380 ms of 3 (1,373–2,113); with let + $expr instead of localField, 1,535 ms.',
+          active: ['m', 'lk', 'ix', 'out'],
+          edges: ['m-lk', 'lk-ix', 'lk-out'],
+          subs: { lk: '✓ 30,074 lookups', out: '1,380 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Real-world scenario: "latest order per buyer" for a CRM sync
+
+A brand's CRM sync job pulls each buyer's latest marketplace order every hour (an illustrative case). The ORM generated a correlated subquery, `WHERE created_at = (SELECT max(created_at) … WHERE buyer_id = o.buyer_id)`, and the job's time grew with the order table, not the buyer count. Rewriting it as a join to `GROUP BY buyer_id` (or `DISTINCT ON (buyer_id) … ORDER BY buyer_id, created_at DESC` in PostgreSQL) turned a per-order probe into one grouped pass over the `(buyer_id, created_at)` index, the 849.8 → 84.2 ms pattern from this page.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 4, join methods](/blogs/databases/query-execution/session-4-join-planning/concept-3-join-methods) | Why LATERAL is a nested loop and the window version a hash join |
+| [Concept 2](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-2-or-and-not-in-rewrites) | OR and NOT IN rewrites |
+| [Concept 4](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-4-hints-and-query-settings) | `SET_VAR` and the other MySQL hints |
+| [Session 7, parallel joins](/blogs/databases/query-execution/session-7-parallel-query/concept-3-parallel-joins-and-sorts) | Why the join version ran with 2 workers; the correlated version ran in one process in this lab |
+
+## Key takeaways
+
+1. A CTE referenced once is inlined in PostgreSQL 12+; `AS MATERIALIZED` makes it a fence (0.1 → 45.7 ms here).
+2. Materialize a CTE when it is reused: 389.3 ms materialized vs 654.3 ms inlined twice.
+3. `LATERAL … ORDER BY … LIMIT n` with a matching index reads n rows per group: 45.1 vs 116.4 ms.
+4. A correlated subquery runs once per outer row; a join to a grouped subquery runs once: 849.8 → 84.2 ms.
+5. MySQL can do that rewrite itself with `subquery_to_derived`, switched on per statement with `SET_VAR` (1,508.5 → 155.5 ms).
+
+## Check questions
+
+1. Why did `AS MATERIALIZED` make the `recent` query 450× slower, while the `per_cust` query was faster materialized?
+2. MySQL's `NO_MERGE(recent)` alone did not slow the query down. Why not, and what did it take to reproduce PostgreSQL's fence?
+3. When would the `row_number()` version beat the `LATERAL` version for top-3 per customer?
+4. The correlated `max()` subquery used an index-only scan reading one entry. Why was it still 10× slower than the join?
+5. What does `subquery_to_derived` do, and why apply it with `SET_VAR` rather than `SET optimizer_switch` for the whole session?
+6. Why did the MySQL version of "orders above the customer's average" return 0 rows?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-3-ctes-lateral-and-subqueries/answers">Worked answers to Q1–Q6</DeepDive>

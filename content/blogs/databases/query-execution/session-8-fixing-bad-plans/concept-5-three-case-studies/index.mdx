@@ -1,0 +1,472 @@
+---
+title: "Concept 5: Three case studies"
+description: "The workflow applied end to end on the course dataset. A: earliest orders sorted by id with LIMIT 10 walked the primary key backwards through 961,644 non-matching rows, because created_at rises with id; sorting by the column the filter uses made it 42.3 → 0.04 ms in PostgreSQL and 94.3 → 0.4 ms in MySQL, while MongoDB's trial picked the right index by itself. B: MySQL guessed 954 VN basic customers for 30,074 and drove a join from them; histograms fixed the estimate and the join order (40.1 → 15.2 ms), matching a JOIN_ORDER hint without freezing it. C: one MongoDB query shape for a week and a year shared a cached plan (8 and 374 ms); hints traded one range for the other, a compound index gave 1 and 52 ms, and MySQL's composite index 0.8 and 38.8 ms."
+type: "concept"
+tags: ["query-execution", "planner", "troubleshooting", "case-study", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/using-explain.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-statistics.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/switchable-optimizations.html#optflag_prefer-ordering-index"
+  - "https://www.mongodb.com/docs/manual/tutorial/equality-sort-range-guideline/"
+  - "https://www.mongodb.com/docs/manual/core/query-plans/"
+---
+
+<Tldr>
+Each case follows [Concept 1](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-1-a-workflow-for-bad-plans): find, read for the first error, choose the smallest fix, verify for more than one value. **Case A, the LIMIT trap** (all three engines): "the 10 highest-id orders before January 15" was estimated correctly (39,209 rows for 38,356) but the planner assumed those rows are spread over all ids, so walking the primary key backwards looked cheap (cost 10.27); in fact they are the lowest ids and the scan discarded **961,644** rows. Statistics cannot fix that; a rewrite that sorts by the filtered column, `ORDER BY created_at DESC, id DESC`, made it **42.3 → 0.04 ms** in PostgreSQL and **94.3 → 0.4 ms** in MySQL. MongoDB's trial run measured both plans and chose the `created_at` index itself (30–57 ms). **Case B, a join order from a guess** (MySQL): two unindexed equalities were estimated at 10% each, **954** customers for **30,074**, so the join started from customers (**40.1 ms**). Histograms on `country` and `tier` fixed the estimate (28,943) and the optimizer chose the orders-first plan on its own (**15.2 ms**), as good as a `JOIN_ORDER` hint (15.8 ms) and still free to change with the data. **Case C, one shape, two ranges** (MongoDB, MySQL): a week and a year of cancelled orders shared MongoDB's cached plan (**8 and 374 ms**); every hint helped one range and hurt the other; a compound `{ status: 1, created_at: 1 }` index gave **1 and 52 ms**, and the same index in MySQL **0.8 and 38.8 ms** (from 45.7 and 47.8).
+</Tldr>
+
+## How the cases are measured
+
+| Term | Meaning |
+|---|---|
+| Before / after | Medians of 5 interleaved runs on the shared lab server unless marked as a single run |
+| First error | The lowest plan node where the planner's belief differs from reality (rows, or the rows a `Limit` must read) |
+| Smallest fix | The fix with the least blast radius that removes the first error, from the decision table in Concept 1 |
+| Extreme values | The smallest and largest realistic parameter values, run after every fix |
+| **✓ / ✗** | Plan or estimate that matches reality / one that does not; for alternatives, chosen / rejected |
+
+## Case A: the LIMIT trap
+
+```sql
+-- "the 10 most recent order ids among orders placed before January 15"
+SELECT id, amount, created_at FROM orders WHERE created_at < '2025-01-15' ORDER BY id DESC LIMIT 10;
+```
+
+**Find.** Second in `pg_stat_statements` by total time (57.5 ms mean, 14,760 buffers per call). **Read.** Every row estimate is right: 39,209 expected, 38,356 real. The error is the `Limit`: its cost (10.27) assumes 10 matches appear after reading about 255 rows from the top of `orders_pkey`, but `created_at` rises with `id`, so all matches are at the bottom. **Decide.** Not statistics (the counts are right) and not a new index (the right one exists): change what the query sorts by, so the index that finds the rows also delivers them in order.
+
+<Flow
+  title="PostgreSQL, case A: why the backward scan looked cheap"
+  height={360}
+  nodes={[
+    { id: 'q', label: 'Query', sub: 'filter created_at, sort id', x: 20, y: 20, w: 220 },
+    { id: 'pl', label: 'Planner', sub: '39,209 rows, spread evenly?', x: 290, y: 20, w: 220 },
+    { id: 'rw', label: 'Rewritten query', sub: 'ORDER BY created_at, id', x: 560, y: 20, w: 220 },
+    { id: 'pk', label: 'orders_pkey backward', sub: 'Filter: created_at', x: 20, y: 150, w: 220 },
+    { id: 'bm', label: 'created_at range', sub: 'then sort by id', x: 290, y: 150, w: 220 },
+    { id: 'ca', label: 'created_at backward', sub: 'Incremental Sort', x: 560, y: 150, w: 220 },
+    { id: 'lim', label: 'Limit 10', sub: 'stops at 10 rows', x: 290, y: 280, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-pl', from: 'q', to: 'pl' },
+    { id: 'rw-pl', from: 'rw', to: 'pl' },
+    { id: 'pl-pk', from: 'pl', to: 'pk' },
+    { id: 'pl-bm', from: 'pl', to: 'bm' },
+    { id: 'pl-ca', from: 'pl', to: 'ca' },
+    { id: 'pk-lim', from: 'pk', to: 'lim' },
+    { id: 'bm-lim', from: 'bm', to: 'lim' },
+    { id: 'ca-lim', from: 'ca', to: 'lim' },
+  ]}
+  cases={[
+    {
+      title: 'Before',
+      path: 'row estimate ✓ 39,209 vs 38,356 → pkey backward ✓ chosen, cost 10.27 → bitmap + sort ✗ rejected, 12,175.72 → 961,644 rows removed → 42.3 ms',
+      summary: 'Right counts, wrong assumption about where the rows are.',
+      subs: { ca: '✗ not possible for ORDER BY id', rw: '✗ not yet' },
+      steps: [
+        {
+          title: 'The planner\'s arithmetic',
+          note: '1,000,000 ÷ 39,209 × 10 ≈ 255 rows to read from the top of orders_pkey before 10 match, so the Limit costs 10.27. The created_at range plus a top-N sort costs 12,175.72 (seen with enable_indexscan = off, Concept 4).',
+          active: ['q', 'pl', 'pk', 'bm', 'ca', 'rw'],
+          edges: ['q-pl', 'pl-pk'],
+          subs: { pl: '✓ 39,209 rows', pk: '✓ chosen, 10.27', bm: '✗ rejected, 12,175.72' },
+        },
+        {
+          title: 'Reality',
+          note: 'The backward scan passes every order from December down to January 15: Rows Removed by Filter 961,644, 14,974 buffers. Median 42.3 ms (247 ms on a first, partly cold run).',
+          active: ['pk', 'lim'],
+          edges: ['pk-lim'],
+          subs: { pk: '✗ 961,644 removed', lim: '42.3 ms' },
+        },
+      ],
+    },
+    {
+      title: 'After: sort by the filtered column',
+      path: 'rewrite ✓ ORDER BY created_at DESC, id DESC → created_at backward ✓ Incremental Sort → 11 rows read → 0.04 ms',
+      summary: 'Valid because created_at order equals id order in this table; check that before you copy it.',
+      subs: { pk: '✗ not used', bm: '✗ not needed' },
+      steps: [
+        {
+          title: 'The index finds and orders',
+          note: 'Index Scan Backward on orders_created_at_idx starts at January 15 and walks down; Incremental Sort (Presorted Key: created_at) only breaks ties by id. 11 rows read, median 0.04 ms. Same 10 rows as before, because ids and timestamps rise together here.',
+          active: ['rw', 'pl', 'ca', 'lim'],
+          edges: ['rw-pl', 'pl-ca', 'ca-lim'],
+          subs: { ca: '✓ 11 rows read', lim: '✓ 0.04 ms' },
+        },
+        {
+          title: 'When that equivalence does not hold',
+          note: 'If ids and timestamps can disagree (backfilled orders, imported history), keep ORDER BY id and stop the planner from using the id order: ORDER BY id + 0 DESC gave 3.9 ms, a MATERIALIZED CTE of the filtered rows 4.9 ms. Both read all 38,356 matches and sort them.',
+          active: ['q', 'pl', 'bm', 'lim'],
+          edges: ['q-pl', 'pl-bm', 'bm-lim'],
+          subs: { bm: '✓ 38,356 rows, sort', lim: '✓ 3.9–4.9 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Flow
+  title="MySQL, case A: the same trap and the same rewrite"
+  height={300}
+  nodes={[
+    { id: 'q', label: 'ORDER BY id LIMIT 10', sub: 'created_at < Jan 15', x: 20, y: 20, w: 220 },
+    { id: 'opt', label: 'Optimizer', sub: 'prefer_ordering_index', x: 290, y: 20, w: 220 },
+    { id: 'rw', label: 'ORDER BY created_at', sub: 'DESC, id DESC', x: 560, y: 20, w: 220 },
+    { id: 'pk', label: 'PRIMARY reverse', sub: 'estimated 126 rows', x: 20, y: 170, w: 220 },
+    { id: 'rng', label: 'created_at reverse', sub: 'range, no sort', x: 560, y: 170, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-opt', from: 'q', to: 'opt' },
+    { id: 'rw-opt', from: 'rw', to: 'opt' },
+    { id: 'opt-pk', from: 'opt', to: 'pk' },
+    { id: 'opt-rng', from: 'opt', to: 'rng' },
+  ]}
+  cases={[
+    {
+      title: 'Before',
+      path: 'ordering index ✓ chosen, estimated 126 rows → actual 961,654 rows read → 94.3 ms',
+      summary: 'MySQL makes the same even-spread assumption.',
+      subs: { rng: '✗ not chosen', rw: '✗ not yet' },
+      steps: [
+        {
+          title: 'Index scan on PRIMARY (reverse)',
+          note: 'Estimated 126 rows to read for 10 matches; actual 961,654. Median 94.3 ms in this run (85.0 ms in the Concept 4 run).',
+          active: ['q', 'opt', 'pk', 'rng', 'rw'],
+          edges: ['q-opt', 'opt-pk'],
+          subs: { pk: '✗ 961,654 read' },
+        },
+      ],
+    },
+    {
+      title: 'After',
+      path: 'rewrite ✓ → created_at range reverse ✓ no sort → 0.4 ms',
+      summary: 'Two fixes measured: the rewrite (0.4 ms) or SET_VAR prefer_ordering_index=off (14.7 ms).',
+      subs: { pk: '✗ not used' },
+      steps: [
+        {
+          title: 'Range scan in reverse',
+          note: 'Index range scan on orders_created_at_idx over (created_at < Jan 15) (reverse), Limit 10: no sort node. Median 0.4 ms. Keeping ORDER BY id with SET_VAR(optimizer_switch = \'prefer_ordering_index=off\') reads all 38,356 matches and sorts: 14.7 ms.',
+          active: ['rw', 'opt', 'rng'],
+          edges: ['rw-opt', 'opt-rng'],
+          subs: { rng: '✓ 0.4 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Flow
+  title="MongoDB, case A: the trial run measures instead of assuming"
+  height={300}
+  nodes={[
+    { id: 'q', label: 'find().sort({_id: -1})', sub: 'limit 10', x: 20, y: 20, w: 220 },
+    { id: 'tr', label: 'Trial run', sub: 'race both candidates', x: 290, y: 20, w: 220 },
+    { id: 'id', label: '_id_ backward', sub: 'filter created_at', x: 20, y: 170, w: 220 },
+    { id: 'ca', label: 'created_at_1', sub: 'then sort 10', x: 560, y: 170, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-tr', from: 'q', to: 'tr' },
+    { id: 'tr-id', from: 'tr', to: 'id' },
+    { id: 'tr-ca', from: 'tr', to: 'ca' },
+  ]}
+  cases={[
+    {
+      title: 'No fix needed',
+      path: '_id_ plan ✗ 0 results in the trial → created_at_1 ✓ 10 results → 38,356 keys → 30–57 ms',
+      summary: 'A cost model guesses where matches are; a race finds out.',
+      steps: [
+        {
+          title: 'The race',
+          note: 'explain("allPlansExecution"): the _id_ plan examined 38,367 keys in the trial and returned 0 documents; the created_at_1 plan returned all 10 (score 1.00036 vs 1.0002).',
+          active: ['q', 'tr', 'id', 'ca'],
+          edges: ['q-tr', 'tr-id', 'tr-ca'],
+          subs: { id: '✗ 0 results', ca: '✓ 10 results' },
+        },
+        {
+          title: 'The winner',
+          note: 'Sort over the created_at_1 index scan: 38,356 keys. Five runs: 696 (cold), 57, 30, 37, 36 ms. Slower than the rewritten SQL because it still sorts all matches by _id, but never the 961,654-row walk.',
+          active: ['ca'],
+          edges: [],
+          subs: { ca: '✓ 30–57 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Case A | Before | After | Fix |
+|---|---|---|---|
+| PostgreSQL | 42.3 ms, 961,644 rows removed | 0.04 ms, 11 rows read | `ORDER BY created_at DESC, id DESC` |
+| PostgreSQL, if the orders could differ | 42.3 ms | 3.9 ms | `ORDER BY id + 0 DESC` |
+| MySQL | 94.3 ms | 0.4 ms (rewrite), 14.7 ms (`SET_VAR`) | same rewrite |
+| MongoDB | 30–57 ms | (no change needed) | trial picked `created_at_1` |
+
+## Case B: a join order from a guess (MySQL)
+
+```sql
+SELECT count(*), sum(o.amount) FROM customers c JOIN orders o ON o.customer_id = c.id
+WHERE c.country = 'VN' AND c.tier = 'basic'
+  AND o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08';
+```
+
+**Find.** A weekly per-segment report. **Read.** `EXPLAIN ANALYZE` from the bottom: `Filter: (c.tier = 'basic') and (c.country = 'VN')` estimated **954** rows, actual **30,074**: 31× too low, the first error. **Decide.** The optimizer has no statistics for unindexed columns and assumes 10% per equality (95,364 × 10% × 10% = 954). Statistics fix the cause; a `JOIN_ORDER` hint would fix only this statement.
+
+<Flow
+  title="MySQL, case B: histograms instead of a join-order hint"
+  height={360}
+  nodes={[
+    { id: 'est', label: 'Customers estimate', sub: 'country AND tier', x: 290, y: 20, w: 220 },
+    { id: 'guess', label: '10% × 10% guess', sub: 'no statistics', x: 20, y: 20, w: 220 },
+    { id: 'hist', label: 'Histograms', sub: 'country, tier', x: 560, y: 20, w: 220 },
+    { id: 'cf', label: 'customers first', sub: 'lookup orders per row', x: 20, y: 160, w: 220 },
+    { id: 'of', label: 'orders first', sub: 'week range, then PK', x: 560, y: 160, w: 220 },
+    { id: 'res', label: '5,827 orders', sub: 'same result', x: 290, y: 290, w: 220 },
+  ]}
+  edges={[
+    { id: 'guess-est', from: 'guess', to: 'est' },
+    { id: 'hist-est', from: 'hist', to: 'est' },
+    { id: 'est-cf', from: 'est', to: 'cf' },
+    { id: 'est-of', from: 'est', to: 'of' },
+    { id: 'cf-res', from: 'cf', to: 'res' },
+    { id: 'of-res', from: 'of', to: 'res' },
+  ]}
+  cases={[
+    {
+      title: 'Before: the 10% guess',
+      path: 'estimate ✗ 954 for 30,074 → customers first ✓ chosen (trace 13,500.6) → orders first ✗ rejected (31,044.6) → 30,074 lookups → 40.1 ms',
+      summary: 'A consistent decision on a wrong input.',
+      subs: { hist: '✗ none' },
+      steps: [
+        {
+          title: 'The guess',
+          note: 'No index and no histogram on country or tier: 10% each, 954 customers expected (EXPLAIN filtered = 1%).',
+          active: ['guess', 'est', 'hist'],
+          edges: ['guess-est'],
+          subs: { est: '✗ 954 (actual 30,074)' },
+        },
+        {
+          title: 'The join order that follows',
+          note: 'Optimizer trace: customers first 13,500.6 against orders first 31,044.6. Run: table scan of customers, then 30,074 index lookups into orders_customer_created_idx with the week as index condition, 5,827 rows. Median 40.1 ms.',
+          active: ['est', 'cf', 'of', 'res'],
+          edges: ['est-cf', 'cf-res'],
+          subs: { cf: '✓ chosen, 40.1 ms', of: '✗ rejected, 31,044.6' },
+        },
+      ],
+    },
+    {
+      title: 'After: histograms',
+      path: 'histograms ✓ → estimate ✓ 28,943 (30.35%) → orders first ✓ chosen → 19,178 range rows + PK lookups → 15.2 ms',
+      summary: 'Same SQL, no hint; the optimizer decides again if the data changes.',
+      steps: [
+        {
+          title: 'Statistics for two columns',
+          note: 'Singleton histograms: VN 40.2% of customers, basic 75.4%. EXPLAIN filtered = 30.35%, about 28,943 rows (actual 30,074).',
+          code: 'ANALYZE TABLE customers UPDATE HISTOGRAM ON country, tier;',
+          active: ['hist', 'est'],
+          edges: ['hist-est'],
+          subs: { hist: '✓ 5 and 3 buckets', est: '✓ 28,943' },
+        },
+        {
+          title: 'The orders-first plan, chosen freely',
+          note: 'Index range scan on orders_created_at_idx (19,178 rows for the week), then a primary-key lookup of each customer and the filter. Median 15.2 ms; the JOIN_ORDER(o, c) hint gave 15.8 ms.',
+          active: ['est', 'of', 'res', 'cf'],
+          edges: ['est-of', 'of-res'],
+          subs: { of: '✓ chosen, 15.2 ms', cf: '✗ rejected' },
+        },
+      ],
+    },
+  ]}
+/>
+
+PostgreSQL keeps per-column statistics on every column, so it estimated 30,468 VN basic customers for the same query and chose a hash join (35.4 ms, single run). Histograms are not updated automatically when data changes; re-run `ANALYZE TABLE … UPDATE HISTOGRAM` after big loads (see [Session 3, stale statistics](/blogs/databases/query-execution/session-3-bad-estimates/concept-3-stale-statistics)).
+
+| Case B (MySQL) | Estimate | Plan | Median |
+|---|---|---|---|
+| Before | 954 | customers first | 40.1 ms |
+| `JOIN_ORDER(o, c)` hint | 954 | orders first (forced) | 15.8 ms |
+| Histograms on `country`, `tier` | 28,943 | orders first (chosen) | 15.2 ms |
+
+## Case C: one shape, two ranges (MongoDB and MySQL)
+
+```js
+const q = (from, to) => ({ status: 'cancelled', created_at: { $gte: ISODate(from), $lt: ISODate(to) } });
+db.orders.find(q('2025-06-01', '2025-06-08'), { amount: 1 })   // the dashboard's default: one week
+db.orders.find(q('2025-01-01', '2026-01-01'), { amount: 1 })   // the same screen, "this year"
+```
+
+**Find.** The profiler grouped by cursor (Concept 1): the year query took 373–394 ms with `fromPlanCache: true` and 999,999 keys for 50,000 documents. **Read.** The cached plan for the shape was chosen during a week query (created_at_1, works 2,003) and does not replan for the year because it keeps producing results. **Decide.** A hint pins one index for both ranges; an index that serves `status` equality and the `created_at` range together is right for both (equality first, then range).
+
+<Flow
+  title="MongoDB, case C: hints vs a compound index"
+  height={360}
+  nodes={[
+    { id: 'shape', label: 'Query shape', sub: 'status + created_at range', x: 290, y: 20, w: 220 },
+    { id: 'cache', label: 'Cached plan', sub: 'created_at_1', x: 20, y: 150, w: 220 },
+    { id: 'hint', label: 'hint status_1', sub: 'forced for both', x: 290, y: 150, w: 220 },
+    { id: 'cmp', label: 'Compound index', sub: 'status, created_at', x: 560, y: 150, w: 220 },
+    { id: 'week', label: 'Week: 959 orders', sub: 'June 1–7', x: 20, y: 290, w: 220 },
+    { id: 'year', label: 'Year: 50,000 orders', sub: 'all of 2025', x: 560, y: 290, w: 220 },
+  ]}
+  edges={[
+    { id: 'shape-cache', from: 'shape', to: 'cache' },
+    { id: 'shape-hint', from: 'shape', to: 'hint' },
+    { id: 'shape-cmp', from: 'shape', to: 'cmp' },
+    { id: 'cache-week', from: 'cache', to: 'week', quiet: true },
+    { id: 'hint-week', from: 'hint', to: 'week', quiet: true },
+    { id: 'hint-year', from: 'hint', to: 'year', quiet: true },
+    { id: 'cmp-year', from: 'cmp', to: 'year', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Before: the cached plan',
+      path: 'cache ✓ created_at_1 → week ✓ 19,178 keys, 8 ms → year ✗ 999,999 keys, 374 ms',
+      summary: 'Right for the week; for the year it reads 20× more keys than it returns.',
+      subs: { hint: '✗ none', cmp: '✗ not created' },
+      steps: [
+        {
+          title: 'Week and year on created_at_1',
+          note: 'Week: 19,178 keys for 959 orders, median 8 ms. Year: the cached plan scans all 999,999 keys of 2025 to keep 50,000, median 374 ms (368–415).',
+          active: ['shape', 'cache', 'week', 'year', 'hint', 'cmp'],
+          edges: ['shape-cache', 'cache-week'],
+          subs: { week: '✓ 8 ms', year: '✗ 374 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Hint status_1',
+      path: 'hint ✓ → year ✓ 50,000 keys, 57 ms → week ✗ 50,000 keys, 22 ms',
+      summary: 'Fixes the year by making the week read every cancelled order.',
+      subs: { cache: '✗ bypassed', cmp: '✗ not created' },
+      steps: [
+        {
+          title: 'Same 50,000 keys for every range',
+          note: 'status_1 has 50,000 cancelled entries; each is fetched and its date checked. Year 57 ms (from 374), week 22 ms (from 8). An index filter on a standalone server or setQuerySettings on a replica set would behave the same (Concept 4).',
+          active: ['shape', 'hint', 'week', 'year'],
+          edges: ['shape-hint', 'hint-week', 'hint-year'],
+          subs: { week: '✗ 22 ms', year: '✓ 57 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Compound index',
+      path: 'index { status: 1, created_at: 1 } ✓ chosen by the trial → week ✓ 959 keys, 1 ms → year ✓ 50,000 keys, 52 ms',
+      summary: 'Keys examined equal documents returned, for both ranges.',
+      subs: { cache: '✗ replaced', hint: '✗ not needed' },
+      steps: [
+        {
+          title: 'Equality, then range',
+          note: 'The index is ordered by status, then created_at, so the bounds are [cancelled, June 1] to [cancelled, June 8): 959 keys for 959 orders, median 1 ms. Year: 50,000 keys for 50,000 orders, median 52 ms. No hint, no pinned plan.',
+          code: 'db.orders.createIndex({ status: 1, created_at: 1 })',
+          active: ['shape', 'cmp', 'year', 'week'],
+          edges: ['shape-cmp', 'cmp-year'],
+          subs: { cmp: '✓ chosen by the trial', week: '✓ 1 ms', year: '✓ 52 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Flow
+  title="MySQL, case C: hint vs composite index"
+  height={300}
+  nodes={[
+    { id: 'opt', label: 'Optimizer', sub: 'costs each literal', x: 290, y: 20, w: 220 },
+    { id: 'st', label: 'orders_status_idx', sub: '50,000 cancelled', x: 20, y: 170, w: 170 },
+    { id: 'ca', label: 'created_at_idx', sub: 'hinted', x: 215, y: 170, w: 170 },
+    { id: 'cmp', label: 'status_created_idx', sub: 'composite', x: 410, y: 170, w: 170 },
+    { id: 'out', label: 'Week / year', sub: '959 / 50,000 rows', x: 605, y: 170, w: 170 },
+  ]}
+  edges={[
+    { id: 'opt-st', from: 'opt', to: 'st' },
+    { id: 'opt-ca', from: 'opt', to: 'ca' },
+    { id: 'opt-cmp', from: 'opt', to: 'cmp' },
+    { id: 'opt-out', from: 'opt', to: 'out' },
+  ]}
+  cases={[
+    {
+      title: 'Before and with the INDEX hint',
+      path: 'status index ✓ chosen for both: 45.7 / 47.8 ms → INDEX(created_at) hint: week ✓ 8.4 ms, year ✗ 465.7 ms',
+      summary: 'MySQL\'s choice is mediocre for both ranges; the hint is good for one.',
+      subs: { cmp: '✗ not created' },
+      steps: [
+        {
+          title: 'Status index for both',
+          note: 'Index lookup on orders_status_idx (estimated 101,628, actual 50,000), then the date filter. Week 45.7 ms, year 47.8 ms.',
+          active: ['opt', 'st', 'out', 'ca', 'cmp'],
+          edges: ['opt-st', 'opt-out'],
+          subs: { st: '✓ chosen, 45.7 / 47.8', out: '45.7 / 47.8 ms' },
+        },
+        {
+          title: 'The hint',
+          note: 'INDEX(orders orders_created_at_idx): week 8.4 ms (19,178 rows read), year 465.7 ms (the whole table through the index).',
+          active: ['opt', 'ca'],
+          edges: ['opt-ca'],
+          subs: { ca: 'week ✓ 8.4, year ✗ 465.7' },
+        },
+      ],
+    },
+    {
+      title: 'Composite index',
+      path: 'status_created_idx ✓ chosen for both → week 0.8 ms, year 38.8 ms',
+      summary: 'The optimizer picks it by cost; no hint needed.',
+      steps: [
+        {
+          title: 'One index right for both',
+          note: 'CREATE INDEX orders_status_created_idx ON orders (status, created_at): Index range scan over (status = cancelled AND June 1 <= created_at < June 8), estimated 959 rows, exactly right. Week 0.8 ms, year 38.8 ms.',
+          active: ['opt', 'cmp', 'out'],
+          edges: ['opt-cmp', 'opt-out'],
+          subs: { cmp: '✓ chosen', out: '✓ 0.8 / 38.8 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+PostgreSQL plans each literal separately and chose differently per range without help: week on `orders_created_at_idx` (1.2 ms), year as a bitmap scan of `orders_status_idx` (13.2 ms). As a prepared statement with a generic plan it could hit the same problem as MongoDB's cache ([Session 5, generic plans](/blogs/databases/query-execution/session-5-plan-caching/concept-2-when-generic-plans-go-wrong)).
+
+| Case C | Week | Year |
+|---|---|---|
+| MongoDB, cached plan | 8 ms | 374 ms |
+| MongoDB, `hint({ status: 1 })` | 22 ms | 57 ms |
+| MongoDB, compound index | 1 ms | 52 ms |
+| MySQL, own choice | 45.7 ms | 47.8 ms |
+| MySQL, `INDEX(created_at)` hint | 8.4 ms | 465.7 ms |
+| MySQL, composite index | 0.8 ms | 38.8 ms |
+| PostgreSQL, own choice per literal | 1.2 ms | 13.2 ms |
+
+<Pitfall>
+Every fix here was checked with two values. Case C shows why: the obvious fix from the incident (the year was slow, so force the index that is good for the year) would have made the dashboard's default view almost 3× slower in MongoDB and the week-hint in MySQL made the year 10× slower. Keep a list of the smallest and largest realistic parameter values next to each important query, and run both after any change.
+</Pitfall>
+
+## Real-world scenario: three tickets, one afternoon
+
+An e-commerce operations team receives three complaints on the same day (an illustrative composite of these cases): the "recent orders before cut-off" export times out, the weekly segment report is slow on MySQL, and the cancelled-orders dashboard is fast by default but crawls when someone selects "this year". With the workflow, each gets a different fix: a rewrite of the sort (A), histograms (B), a compound index (C). None of them needed a hint, and each fix was verified on two parameter values before it shipped.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 2, MySQL histograms](/blogs/databases/query-execution/session-2-statistics/concept-4-mysql-dives-and-histograms) | What case B's histograms store and when MySQL uses them |
+| [Concept 1](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-1-a-workflow-for-bad-plans) | The workflow these cases follow |
+| [Concept 4](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-4-hints-and-query-settings) | The hints each case could have used instead |
+| [Session 1, choosing a plan](/blogs/databases/query-execution/session-1-how-a-query-runs/concept-4-choosing-a-plan) | How costs are compared, and MongoDB's trial |
+| [Session 8 lab](/blogs/databases/query-execution/session-8-fixing-bad-plans/lab) | Run all three cases yourself |
+
+## Key takeaways
+
+1. Correct row estimates can still give a bad plan: a `Limit` assumes matches are spread evenly (961,644 rows discarded to return 10).
+2. Sorting by the column the filter uses let one index find and order the rows: 42.3 → 0.04 ms (PostgreSQL), 94.3 → 0.4 ms (MySQL).
+3. Fix the estimate rather than the decision when you can: MySQL histograms gave the same plan as `JOIN_ORDER` (15.2 vs 15.8 ms) without freezing it.
+4. A plan shared by different parameter values needs an index that suits all of them: MongoDB 1 and 52 ms, MySQL 0.8 and 38.8 ms.
+5. Check every fix with the smallest and the largest realistic values.
+
+## Check questions
+
+1. In case A, which number in the plan was wrong, given that the row estimate was right?
+2. Why is `ORDER BY created_at DESC, id DESC` a valid rewrite in this table, and what would you do if it were not?
+3. Why did MongoDB not fall into case A's trap?
+4. In case B, why are histograms a better fix than the `JOIN_ORDER` hint, although the times are the same?
+5. In case C, why did the compound index help both ranges while each hint helped only one?
+6. PostgreSQL handled case C without changes. Under what condition would it not?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-5-three-case-studies/answers">Worked answers to Q1–Q6</DeepDive>

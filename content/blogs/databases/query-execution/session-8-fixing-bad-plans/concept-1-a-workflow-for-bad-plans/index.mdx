@@ -1,0 +1,319 @@
+---
+title: "Concept 1: A workflow for bad plans"
+description: "Fixing a slow query is four steps: find it by total time (pg_stat_statements, MySQL's statement digests, MongoDB's profiler), read its plan bottom-up for the first node whose estimate is off by 10× or more, pick the smallest fix that removes that error (statistics, index, rewrite, setting, hint), and verify with time and buffers. Worked on a day-of-week report: estimate 5,000 orders for 142,465, nested loop with 142,465 index probes and 579,964 buffers per run; expression statistics fixed the estimate, switched to a hash join and cut buffers to 26,935, while warm-cache time barely moved (73.8 → 70.9 ms)."
+type: "concept"
+tags: ["query-execution", "planner", "troubleshooting", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/pgstatstatements.html"
+  - "https://www.postgresql.org/docs/17/using-explain.html"
+  - "https://www.postgresql.org/docs/17/sql-createstatistics.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/performance-schema-statement-summary-tables.html"
+  - "https://www.mongodb.com/docs/manual/tutorial/manage-the-database-profiler/"
+---
+
+<Tldr>
+A bad plan is almost always a **bad estimate** somewhere below the slow node. The workflow: **find** the statements that cost the most in total (`pg_stat_statements`, `performance_schema.events_statements_summary_by_digest`, MongoDB's profiler); **read** the plan from the leaves up and stop at the first node where estimated and actual rows differ by 10× or more, or where a `Limit` reads far more than it returns; **decide** the smallest fix that removes that error (statistics, index, rewrite, setting, hint, in that order of preference); **verify** with time *and* buffers, for more than one parameter value. Worked example on 1M orders: `extract(dow FROM created_at) = 0` was estimated at **5,000** rows for **142,465**, so the planner chose a nested loop (cost 31,180 against 44,608 for a hash join) that probed the `order_items` index 142,465 times and touched **579,964 buffers** per run. Expression statistics fixed the estimate (≈141,000), the plan became a hash join and buffers fell to **26,935**; on a warm cache the time moved only from **73.8 to 70.9 ms**, which is itself a lesson: fix estimates that cost something.
+</Tldr>
+
+## The four steps
+
+| Term | Meaning |
+|---|---|
+| Total time | calls × mean time: what a statement costs the server per day. A 70 ms query run 10,000 times beats a 5 s query run once |
+| First big estimate error | Reading bottom-up, the first node where `rows` (estimated) and `actual rows` differ by about 10× or more; every node above inherits it |
+| Limit misjudgement | A `Limit` over a scan expects matches to be spread evenly; when they are clustered, it reads far more rows than it returns although the row estimates look right |
+| Buffers | 8 kB pages touched (`shared hit` + `read`). Steadier than time on a shared or warm server, and the cost that grows under memory pressure |
+| Smallest fix | The change with the least blast radius that removes the error: statistics before indexes, indexes before rewrites, rewrites before settings and hints |
+| **✓ / ✗** | Plan or estimate that matches reality / one that does not; ✓ also marks the plan the planner chose and ✗ the one it rejected |
+
+| Symptom in the plan | Usual cause | First fix to try |
+|---|---|---|
+| Estimate far too low on a filter with a function or two related columns | No statistics for that expression or combination | `CREATE STATISTICS` (expression, dependencies, mcv); MySQL histogram |
+| Estimate right, but every row read and most thrown away | Missing or wrong index | An index that matches the filter (equality first, then range) |
+| `Limit` with huge `Rows Removed by Filter` | Matches clustered at the far end of the index order | Rewrite the order or the access path; composite index |
+| `SubPlan` with `loops` = number of outer rows | Correlated subquery run per row | Rewrite as a join, `LATERAL` or `NOT EXISTS` |
+| Plan right for one parameter value, wrong for another | Cached or generic plan, or one index pinned | Index that suits all values; `plan_cache_mode` for that statement |
+| Spills (`Batches` above 1, `Disk:`) | Memory setting too low for this query | `SET work_mem` for that query or role |
+| Nothing else helps, the engine supports it | Planner limitation | Hint (MySQL, MongoDB), as a documented exception |
+
+## PostgreSQL
+
+**Find.** `pg_stat_statements` (preloaded in the lab container) aggregates every statement by its normalized text. After a short workload in database `qe`:
+
+```sql
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;
+SELECT calls, round(total_exec_time::numeric, 1) AS total_ms, round(mean_exec_time::numeric, 1) AS mean_ms,
+       shared_blks_hit + shared_blks_read AS buffers, left(query, 60) AS query
+FROM pg_stat_statements
+WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+ORDER BY total_exec_time DESC LIMIT 5;
+```
+
+```text
+ calls | total_ms | mean_ms | buffers |  query
+     3 |    279.9 |    93.3 | 1739904 | SELECT count(*), sum(oi.price * oi.qty) FROM orders o JOIN order_items oi ON oi.
+     3 |    172.6 |    57.5 |   44281 | SELECT id, amount, created_at FROM orders WHERE created_at < $1 ORDER BY id DESC
+     2 |     76.7 |    38.3 |   25716 | SELECT o.id, o.amount, c.email FROM orders o JOIN customers c ON c.id = o.custom
+     3 |      0.1 |     0.0 |      48 | SELECT id, amount FROM orders WHERE customer_id = $1
+```
+
+The top statement is a revenue-by-weekday report: 93.3 ms per call and 579,968 buffers per call, 13 times more pages than the next one. The second is the subject of [Concept 5, case A](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-5-three-case-studies), the third of [Concept 2](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-2-or-and-not-in-rewrites).
+
+```sql
+SELECT count(*), sum(oi.price * oi.qty)
+FROM orders o JOIN order_items oi ON oi.order_id = o.id
+WHERE extract(dow FROM o.created_at) = 0;          -- Sundays
+```
+
+<Flow
+  title="PostgreSQL: find, read, fix and verify the weekday report"
+  height={480}
+  nodes={[
+    { id: 'pgss', label: 'pg_stat_statements', sub: 'rank by total time', x: 20, y: 20, w: 220 },
+    { id: 'plan', label: 'Planner', sub: 'estimate for dow = 0', x: 290, y: 20, w: 220 },
+    { id: 'stats', label: 'CREATE STATISTICS', sub: 'on the expression', x: 560, y: 20, w: 220 },
+    { id: 'scan', label: 'Seq Scan on orders', sub: 'Filter: dow = 0', x: 290, y: 150, w: 220 },
+    { id: 'nl', label: 'Nested Loop', sub: 'probe per order', x: 20, y: 280, w: 220 },
+    { id: 'hj', label: 'Hash Join', sub: 'hash the orders', x: 560, y: 280, w: 220 },
+    { id: 'idx', label: 'order_items index', sub: 'one probe per order', x: 20, y: 410, w: 220 },
+    { id: 'items', label: 'order_items scan', sub: '2M rows, once', x: 560, y: 410, w: 220 },
+  ]}
+  edges={[
+    { id: 'pgss-plan', from: 'pgss', to: 'plan' },
+    { id: 'stats-plan', from: 'stats', to: 'plan' },
+    { id: 'plan-scan', from: 'plan', to: 'scan' },
+    { id: 'scan-nl', from: 'scan', to: 'nl' },
+    { id: 'scan-hj', from: 'scan', to: 'hj' },
+    { id: 'nl-idx', from: 'nl', to: 'idx' },
+    { id: 'hj-items', from: 'hj', to: 'items' },
+  ]}
+  cases={[
+    {
+      title: 'Find and read: no statistics for the expression',
+      path: 'pg_stat_statements ✓ top by total time → scan estimate ✗ 5,000 for 142,465 → Nested Loop ✓ chosen 31,180 → Hash Join ✗ rejected 44,608 → 142,465 probes',
+      summary: 'The first big estimate error is on the leaf; everything above inherits it.',
+      subs: { stats: '✗ not created' },
+      steps: [
+        {
+          title: 'Find',
+          note: 'Ranked by total time, the weekday report is first: 3 calls, 93.3 ms each, 579,968 buffers per call. Total time, not the single slowest call, is what to fix first.',
+          active: ['pgss', 'plan', 'stats'],
+          edges: ['pgss-plan'],
+          subs: { pgss: '✓ 93.3 ms × 3, 1.7M buffers' },
+        },
+        {
+          title: 'The leaf is wrong by 28×',
+          note: 'extract(dow FROM created_at) has no statistics, so the planner uses the default 0.5% for an equality: 1,000,000 × 0.005 = 5,000 (shown as rows=2083 per process, × 2.4). EXPLAIN ANALYZE: actual rows=47,488 loops=3, that is 142,465. Reading bottom-up, this is the first node with a big error.',
+          code: 'Parallel Seq Scan on orders o  (rows=2083) (actual rows=47488 loops=3)\n  Filter: (EXTRACT(dow FROM created_at) = 0)',
+          active: ['plan', 'scan'],
+          edges: ['plan-scan'],
+          subs: { plan: '✗ default 0.5%', scan: '✗ est 5,000, actual 142,465' },
+        },
+        {
+          title: 'The join method follows the estimate',
+          note: 'For 5,000 orders a nested loop with index probes is cheaper (cost 31,180) than hashing them and scanning all 2M order items (44,608, measured with enable_nestloop = off). With 142,465 real orders the loop ran 142,465 probes: 579,964 buffers. Median 73.8 ms.',
+          active: ['scan', 'nl', 'hj', 'idx', 'items'],
+          edges: ['scan-nl', 'nl-idx'],
+          subs: { nl: '✓ chosen, cost 31,180', hj: '✗ rejected, cost 44,608', idx: '142,465 probes', items: '✗ not read' },
+        },
+      ],
+    },
+    {
+      title: 'Fix and verify: expression statistics',
+      path: 'CREATE STATISTICS ✓ → scan estimate ✓ about 141,000 → Hash Join ✓ chosen 46,455 → Nested Loop ✗ rejected 82,982 → 26,935 buffers',
+      summary: 'The estimate is fixed, the plan changes, the work drops 21×; the time barely moves on a warm cache.',
+      steps: [
+        {
+          title: 'Give the planner the distribution',
+          note: 'ANALYZE now samples the expression: 7 values, each about 14% (most_common_freqs 0.139 to 0.146). The estimate becomes 58,917 per process, about 141,400 in all, against 142,465 real.',
+          code: 'CREATE STATISTICS orders_dow_stats ON (extract(dow FROM created_at)) FROM orders;\nANALYZE orders;',
+          active: ['stats', 'plan', 'scan'],
+          edges: ['stats-plan', 'plan-scan'],
+          subs: { stats: '✓ 7 MCVs, ~14% each', scan: '✓ est 141,400' },
+        },
+        {
+          title: 'The cheaper plan is now the hash join',
+          note: 'Hash Join 46,455 against 82,982 for the nested loop (enable_hashjoin and enable_mergejoin off). order_items is scanned once in parallel; the orders hash fits in one batch (7,680 kB).',
+          active: ['scan', 'hj', 'nl', 'items', 'idx'],
+          edges: ['scan-hj', 'hj-items'],
+          subs: { hj: '✓ chosen, cost 46,455', nl: '✗ rejected, cost 82,982', items: '✓ 2M rows, once', idx: '✗ not probed' },
+        },
+        {
+          title: 'Verify with time and buffers',
+          note: 'Buffers 579,964 → 26,935 (21× less). Median time 73.8 → 70.9 ms (5 interleaved runs each): on a warm cache, 142,465 cached index probes cost about as much as one scan. The fix still matters on a server where order_items is not in memory, but measure before you call it a win.',
+          active: ['hj', 'items'],
+          edges: ['hj-items'],
+          subs: { hj: '✓ 70.9 ms, 26,935 buffers' },
+        },
+      ],
+    },
+  ]}
+/>
+
+The same mechanism, on a month filter, is measured in [Session 3, functions and expressions](/blogs/databases/query-execution/session-3-bad-estimates/concept-2-expressions-and-patterns).
+
+<Pitfall>
+Do not judge a fix by one run of one parameter value. On the shared lab server the MySQL query of Concept 2's OR case ranged from 88 to 654 ms in one set of five rounds and from 83 to 99 ms in the next, while the weekday report's buffers were 579,964 in `EXPLAIN` and 579,968 per call in `pg_stat_statements`. And a fix that helps Sundays must not hurt a narrow filter: after the fix, re-run the query for the values your application actually sends (the case studies in [Concept 5](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-5-three-case-studies) show a MySQL index hint that made a one-week range 5× faster and a one-year range 10× slower).
+</Pitfall>
+
+## MySQL
+
+MySQL has no `pg_stat_statements`, but `performance_schema` keeps a summary per statement digest (normalized text), with rows examined and a counter of statements that used no index:
+
+```sql
+SELECT COUNT_STAR AS calls, ROUND(SUM_TIMER_WAIT / 1e9) AS total_ms, ROUND(AVG_TIMER_WAIT / 1e9, 1) AS avg_ms,
+       SUM_ROWS_EXAMINED AS rows_examined, SUM_ROWS_SENT AS rows_sent, SUM_NO_INDEX_USED AS no_index,
+       LEFT(DIGEST_TEXT, 60) AS digest
+FROM performance_schema.events_statements_summary_by_digest
+WHERE SCHEMA_NAME = 'qe' ORDER BY SUM_TIMER_WAIT DESC LIMIT 5;
+```
+
+<Flow
+  title="MySQL: from the digest table to the plan"
+  height={300}
+  nodes={[
+    { id: 'dig', label: 'Digest summary', sub: 'performance_schema', x: 20, y: 20, w: 220 },
+    { id: 'ratio', label: 'Examined ÷ sent', sub: 'work per result row', x: 290, y: 20, w: 220 },
+    { id: 'ea', label: 'EXPLAIN ANALYZE', sub: 'iterator tree', x: 560, y: 20, w: 220 },
+    { id: 'dep', label: 'Dependent subquery', sub: 'run per outer row', x: 290, y: 170, w: 220 },
+    { id: 'ok', label: 'Index lookups only', sub: 'nothing to fix', x: 560, y: 170, w: 220 },
+  ]}
+  edges={[
+    { id: 'dig-ratio', from: 'dig', to: 'ratio' },
+    { id: 'ratio-ea', from: 'ratio', to: 'ea' },
+    { id: 'ea-dep', from: 'ea', to: 'dep' },
+    { id: 'ea-ok', from: 'ea', to: 'ok' },
+  ]}
+  cases={[
+    {
+      title: 'The top digest',
+      path: 'digest ✓ 6,134 ms average → examined ÷ sent ✗ 11M rows per result → EXPLAIN ✗ dependent subquery',
+      summary: 'Rows examined per row sent points at the statement that does the most useless work.',
+      subs: { ok: '✗ not this one' },
+      steps: [
+        {
+          title: 'Rank and compare',
+          note: 'In the lab the top qe digest was the "orders above the customer average" query: 4 calls, 6,134 ms average, 44,000,000 rows examined for 4 rows sent, and no_index = 4.',
+          active: ['dig', 'ratio', 'ok'],
+          edges: ['dig-ratio'],
+          subs: { dig: '✓ 4 calls, 6,134 ms avg', ratio: '✗ 11M examined per row' },
+        },
+        {
+          title: 'Read the plan',
+          note: 'EXPLAIN FORMAT=TREE shows "Select #2 (subquery in condition; dependent)": the subquery runs once per outer row, 1M times. Rewrites for this are in Concept 3.',
+          active: ['ratio', 'ea', 'dep'],
+          edges: ['ratio-ea', 'ea-dep'],
+          subs: { dep: '✗ 1M executions' },
+        },
+      ],
+    },
+    {
+      title: 'A fast digest',
+      path: 'digest ✓ 1.96 ms average → examined ÷ sent ✓ 30 for 30 → EXPLAIN ✓ index lookups',
+      summary: 'Many calls at a few rows each: leave it alone.',
+      subs: { dep: '✗ none' },
+      steps: [
+        {
+          title: 'Nothing to do',
+          note: 'SELECT … WHERE customer_id = ?: 3 calls, 1.96 ms average (the first one cold), 30 rows examined for 30 sent, no_index = 0 (index lookup on orders_customer_created_idx). Optimizing it would save nothing.',
+          active: ['dig', 'ratio', 'ea', 'ok', 'dep'],
+          edges: ['dig-ratio', 'ratio-ea', 'ea-ok'],
+          subs: { ok: '✓ examined ≈ sent' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB
+
+The profiler is per database (`db.setProfilingLevel(2)` records every operation in `qe` into `system.profile`). Leave `slowms` alone on a shared server: it is a server-wide setting. A `find()` that returns more than 101 documents appears as one `query` entry plus `getmore` entries, so group by cursor:
+
+```js
+db.system.profile.aggregate([
+  { $match: { ns: 'qe.orders', op: { $in: ['query', 'getmore'] } } },
+  { $group: { _id: { $ifNull: ['$cursorid', '$ts'] }, ms: { $sum: '$millis' }, keys: { $sum: '$keysExamined' },
+              n: { $sum: '$nreturned' }, plan: { $first: '$planSummary' }, fromCache: { $first: '$fromPlanCache' } } }])
+```
+
+<Flow
+  title="MongoDB: one query shape, two ranges, one cached plan"
+  height={300}
+  nodes={[
+    { id: 'prof', label: 'system.profile', sub: 'query + getmore', x: 20, y: 20, w: 220 },
+    { id: 'shape', label: 'Same queryShapeHash', sub: 'status + created_at range', x: 290, y: 20, w: 220 },
+    { id: 'cache', label: 'Plan cache entry', sub: 'IXSCAN created_at', x: 560, y: 20, w: 220 },
+    { id: 'week', label: 'One week', sub: '959 orders', x: 290, y: 170, w: 220 },
+    { id: 'year', label: 'Whole year', sub: '50,000 orders', x: 560, y: 170, w: 220 },
+  ]}
+  edges={[
+    { id: 'prof-shape', from: 'prof', to: 'shape' },
+    { id: 'shape-cache', from: 'shape', to: 'cache' },
+    { id: 'cache-week', from: 'cache', to: 'week', quiet: true },
+    { id: 'cache-year', from: 'cache', to: 'year', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Week then year, same shape',
+      path: 'profiler ✓ → shape ✓ one hash → cache ✓ created_at plan → week ✓ 6 ms → year ✗ 373–394 ms, 999,999 keys',
+      summary: 'The profiler shows the symptom: same shape, same cached plan, very different work.',
+      steps: [
+        {
+          title: 'Cached for the week',
+          note: 'status = cancelled and one week of created_at: the trial picked the created_at index; 19,178 keys for 959 orders, 6–10 ms. The second run made the cache entry active.',
+          active: ['prof', 'shape', 'cache', 'week'],
+          edges: ['prof-shape', 'shape-cache', 'cache-week'],
+          subs: { week: '✓ 19,178 keys, 6 ms' },
+        },
+        {
+          title: 'Reused for the year',
+          note: 'The year query has the same shape, so it ran the cached plan (fromPlanCache: true): 999,999 keys for 50,000 orders, 373–394 ms. No replan, because the plan kept producing results within its budget. The fix is in Concept 5, case C.',
+          active: ['cache', 'year'],
+          edges: ['cache-year'],
+          subs: { year: '✗ 999,999 keys, 373–394 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Real-world scenario: the dashboard nobody owns
+
+A brand's commercial dashboard on Shopee and TikTok orders "got slow" (an illustrative case). The team's first instinct is to add indexes on every column in the WHERE clauses. Following the workflow instead:
+
+| Step | What they found |
+|---|---|
+| Find | The slowest single query ran once a day; the biggest total was a 60 ms query run 40,000 times a day by the dashboard's auto-refresh |
+| Read | Its plan estimated 300 rows on `date_trunc('day', created_at) = $1` and got 30,000 for big campaign days |
+| Decide | Expression statistics (no new index, no code change) for the estimate, then reconsider the refresh rate |
+| Verify | Buffers per call and time on a campaign day and a normal day, before and after |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 2, estimates by hand](/blogs/databases/query-execution/session-2-statistics/concept-3-estimates-by-hand) | Where an estimate comes from, so you can tell why it is wrong |
+| [Session 1, the plan tree](/blogs/databases/query-execution/session-1-how-a-query-runs/concept-2-the-plan-tree) | Reading rows, loops and actual time per node |
+| [Session 3, correlated columns](/blogs/databases/query-execution/session-3-bad-estimates/concept-1-correlated-columns) | The other common source of the first big estimate error |
+| [Concept 2](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-2-or-and-not-in-rewrites) and [Concept 3](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-3-ctes-lateral-and-subqueries) | Rewrites, when the query shape is the problem |
+| [Concept 4](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-4-hints-and-query-settings) | Hints, the last step of the decision table |
+
+## Key takeaways
+
+1. Rank by total time, then look at buffers or rows examined per row returned.
+2. Read the plan bottom-up and stop at the first node with a 10× estimate error, or a `Limit` that reads far more than it returns.
+3. Prefer the smallest fix: statistics, then index, then rewrite, then setting, then hint.
+4. Verify with buffers as well as time, and for several parameter values.
+5. A fixed estimate does not always mean a faster query: 579,964 → 26,935 buffers, but 73.8 → 70.9 ms on a warm cache.
+
+## Check questions
+
+1. Why rank statements by total time rather than by their slowest single execution?
+2. In the weekday report, which node had the first big estimate error, and where did 5,000 come from?
+3. Why did the planner choose a nested loop, and what did that choice cost at run time?
+4. After `CREATE STATISTICS` the buffers fell 21× but the time barely changed. Was the fix worth it? What would you measure next?
+5. A MySQL digest shows 44,000,000 rows examined for 4 rows sent. What do you look for in its plan?
+6. Why does the MongoDB profiler show the year query as cheap if you only look at `op: 'query'` entries?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-1-a-workflow-for-bad-plans/answers">Worked answers to Q1–Q6</DeepDive>

@@ -1,0 +1,419 @@
+---
+title: "Concept 2: Rewrites for OR and NOT IN"
+description: "Two rewrites that change plans in every engine. An OR that spans two joined tables cannot use either table's index: PostgreSQL hashed 1M orders against 100k customers (50.9 ms), MySQL probed orders once per customer (83.7 ms), MongoDB looked up a customer for each of 1M orders (4.6 s); UNION ALL of the two branches ran in 0.1–1 ms everywhere. NOT IN is not NOT EXISTS: with one NULL in the subquery it returns no rows at all (0 instead of 2,737), and in PostgreSQL a NOT IN subquery too big for work_mem becomes a per-row scan that did not finish in 60 s, while NOT EXISTS took 30.8 ms as a hash anti join."
+type: "concept"
+tags: ["query-execution", "planner", "rewrites", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/functions-subquery.html#FUNCTIONS-SUBQUERY-NOTIN"
+  - "https://www.postgresql.org/docs/17/queries-union.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/semijoins-antijoins.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/index-merge-optimization.html"
+  - "https://www.mongodb.com/docs/manual/reference/operator/aggregation/unionWith/"
+---
+
+<Tldr>
+Some query shapes hide a fast plan from the planner, and rewriting them gives it back. **OR across two tables** (`WHERE c.email = … OR o.id = …` over a join) cannot use an index on either side, because no single index finds the rows of both conditions: PostgreSQL hashed all of `customers` and scanned all 1M `orders` (**50.9 ms**), MySQL walked the email index and probed `orders` for each of 100,000 customers (**83.7 ms**), MongoDB ran `$lookup` for each of 1M orders before `$match` (**4.6 s**). Splitting it into **UNION ALL** of the two branches (with the second branch excluding rows the first already returned) gave **0.2 ms, 0.1 ms and 1 ms**. Within one table the engines handle OR themselves (BitmapOr, index merge, OR stage). **NOT IN with a subquery** differs from NOT EXISTS in meaning and in plan: one NULL in the subquery makes `NOT IN` return nothing (**0** orders instead of **2,737**, in both SQL engines), and PostgreSQL can only run `NOT IN` as a hashed lookup when the whole list fits in `work_mem`; otherwise it rescans the list per row (cost 656 million; cancelled after **60 s**), where `NOT EXISTS` is a **hash anti join** in **30.8 ms**.
+</Tldr>
+
+## The two traps
+
+| Term | Meaning |
+|---|---|
+| OR across tables | An OR whose conditions are on different tables of a join; it can only be checked after the join |
+| UNION ALL rewrite | One SELECT per OR branch, each able to use its own index; the later branch excludes rows an earlier one returns (`AND NOT cond1`, careful with NULLs) |
+| BitmapOr / index merge / OR stage | How PostgreSQL / MySQL / MongoDB combine two indexes for an OR on the same table |
+| `NOT IN (subquery)` | True only if the value differs from every row of the list; if the list contains NULL, the result is NULL (not true) for every value not found |
+| `NOT EXISTS` | True if the correlated subquery returns no row; NULLs never match, so they cannot hide rows |
+| Anti join | A join that returns outer rows with no match; how planners run `NOT EXISTS` |
+| hashed SubPlan | PostgreSQL's fast `NOT IN`: the list is loaded into a hash table, if it fits in `work_mem` |
+| **✓ / ✗** | Plan uses an index or a single pass / plan reads everything or repeats work; for estimates, chosen / rejected |
+
+## PostgreSQL: OR across a join
+
+```sql
+-- the orders of one customer (by email) plus one order looked up by number
+SELECT o.id, o.amount, c.email FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE c.email = 'c4242@example.com' OR o.id = 777777;
+
+SELECT o.id, o.amount, c.email FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE c.email = 'c4242@example.com'
+UNION ALL
+SELECT o.id, o.amount, c.email FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE o.id = 777777 AND c.email <> 'c4242@example.com';    -- not already in branch 1
+```
+
+<Flow
+  title="PostgreSQL: OR across a join vs UNION ALL"
+  height={360}
+  nodes={[
+    { id: 'q', label: 'OR query', sub: 'email OR order id', x: 20, y: 20, w: 220 },
+    { id: 'pl', label: 'Planner', sub: 'estimates 11 rows', x: 290, y: 20, w: 220 },
+    { id: 'rw', label: 'UNION ALL query', sub: 'one branch per condition', x: 560, y: 20, w: 220 },
+    { id: 'hj', label: 'Hash Join + filter', sub: 'Join Filter: OR', x: 20, y: 150, w: 220 },
+    { id: 'b1', label: 'Branch 1', sub: 'email index → orders', x: 290, y: 150, w: 220 },
+    { id: 'b2', label: 'Branch 2', sub: 'orders_pkey → customer', x: 560, y: 150, w: 220 },
+    { id: 'seq', label: 'Seq Scans', sub: '1M orders + 100k customers', x: 20, y: 280, w: 220 },
+    { id: 'app', label: 'Append', sub: '15 + 1 rows', x: 420, y: 280, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-pl', from: 'q', to: 'pl' },
+    { id: 'rw-pl', from: 'rw', to: 'pl' },
+    { id: 'pl-hj', from: 'pl', to: 'hj' },
+    { id: 'pl-b1', from: 'pl', to: 'b1' },
+    { id: 'pl-b2', from: 'pl', to: 'b2' },
+    { id: 'hj-seq', from: 'hj', to: 'seq' },
+    { id: 'b1-app', from: 'b1', to: 'app' },
+    { id: 'b2-app', from: 'b2', to: 'app' },
+  ]}
+  cases={[
+    {
+      title: 'OR across the join',
+      path: 'index on email ✗ cannot find order 777777 → orders_pkey ✗ cannot find the customer → Hash Join over two Seq Scans ✓ chosen → 50.9 ms',
+      summary: 'The estimate is right (11 vs 16 rows); the plan is the only one that can evaluate the OR.',
+      subs: { b1: '✗ not possible', b2: '✗ not possible', app: '✗ not used', rw: '✗ not written' },
+      steps: [
+        {
+          title: 'No index answers the whole condition',
+          note: 'A row qualifies if its customer has that email OR the order has that id. The email index finds customers, not orders; orders_pkey finds one order, not the customer\'s other orders. So the condition can only be checked on joined rows.',
+          active: ['q', 'pl', 'rw', 'b1', 'b2', 'app'],
+          edges: ['q-pl'],
+          subs: { pl: '✓ 11 rows estimated' },
+        },
+        {
+          title: 'Join everything, then filter',
+          note: 'Gather → Hash Join (cost 19,467) with Join Filter: (email = … OR id = 777777). Each of 3 processes scanned a third of orders and hashed all 100,000 customers; Rows Removed by Join Filter: 333,328 per process. 12,858 buffers, 16 rows, median 50.9 ms.',
+          active: ['pl', 'hj', 'seq'],
+          edges: ['pl-hj', 'hj-seq'],
+          subs: { hj: '✓ chosen, cost 19,467', seq: '✗ all rows read' },
+        },
+      ],
+    },
+    {
+      title: 'UNION ALL',
+      path: 'Branch 1 ✓ email index → 15 orders → Branch 2 ✓ pkey → 1 order → Append 16 rows → 0.2 ms',
+      summary: 'Each branch is a simple query with its own index; the planner sees two cheap plans.',
+      subs: { hj: '✗ not needed', seq: '✗ not read', q: '✗ rewritten' },
+      steps: [
+        {
+          title: 'Two simple plans',
+          note: 'Branch 1: Index Scan on customers_email_idx (1 row), then Bitmap Heap Scan on orders by customer_id (15 rows). Branch 2: Index Scan on orders_pkey (1 row), then customers_pkey with Filter: email <> … (so order 777777 is not returned twice if it belongs to that customer).',
+          active: ['rw', 'pl', 'b1', 'b2'],
+          edges: ['rw-pl', 'pl-b1', 'pl-b2'],
+          subs: { b1: '✓ 15 rows, 22 buffers', b2: '✓ 1 row, 10 buffers' },
+        },
+        {
+          title: 'Append',
+          note: 'Append concatenates the branches: 16 rows, 32 buffers, cost 72.91. Median 0.2 ms against 50.9 ms. The second branch\'s extra condition replaces the duplicate removal that UNION (without ALL) would do with a sort or hash.',
+          active: ['b1', 'b2', 'app'],
+          edges: ['b1-app', 'b2-app'],
+          subs: { app: '✓ 16 rows, 0.2 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+On one table PostgreSQL needs no help: `WHERE customer_id = 4242 OR id = 777777` ran as a **BitmapOr** of the two indexes in 0.036 ms.
+
+## PostgreSQL: NOT IN vs NOT EXISTS
+
+```sql
+-- refund_requests: 1,000 requests with an order id, 1 with order_id NULL ("order number missing")
+SELECT count(*) FROM orders o
+WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-02'
+  AND o.id NOT IN (SELECT order_id FROM refund_requests);                          -- 0
+SELECT count(*) FROM orders o
+WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-02'
+  AND NOT EXISTS (SELECT 1 FROM refund_requests r WHERE r.order_id = o.id);        -- 2,737
+```
+
+June 1 has 2,740 orders, 3 of them with a refund request. `NOT IN` returned **0**: for every order not in the list, `id NOT IN (…, NULL)` is `id <> … AND … AND id <> NULL`, which is NULL, and WHERE keeps only true. Adding `WHERE order_id IS NOT NULL` to the subquery gave 2,737, the same as `NOT EXISTS`.
+
+<Flow
+  title="PostgreSQL: customers who never ordered, and the NULL trap"
+  height={360}
+  nodes={[
+    { id: 'ni', label: 'NOT IN (subquery)', sub: 'list of 1M customer_ids', x: 20, y: 20, w: 220 },
+    { id: 'pl', label: 'Planner', sub: 'does the list fit?', x: 290, y: 20, w: 220 },
+    { id: 'ne', label: 'NOT EXISTS', sub: 'correlated subquery', x: 560, y: 20, w: 220 },
+    { id: 'sub', label: 'SubPlan per row', sub: 'rescan materialized list', x: 20, y: 150, w: 220 },
+    { id: 'hs', label: 'hashed SubPlan', sub: 'list in a hash table', x: 290, y: 150, w: 220 },
+    { id: 'anti', label: 'Hash Anti Join', sub: 'one pass, NULLs ignored', x: 560, y: 150, w: 220 },
+    { id: 'nul', label: 'NULL in the list', sub: 'id NOT IN → NULL', x: 20, y: 280, w: 220 },
+    { id: 'res', label: 'Correct result', sub: 'rows with no match', x: 560, y: 280, w: 220 },
+  ]}
+  edges={[
+    { id: 'ni-pl', from: 'ni', to: 'pl' },
+    { id: 'ne-pl', from: 'ne', to: 'pl' },
+    { id: 'pl-sub', from: 'pl', to: 'sub' },
+    { id: 'pl-hs', from: 'pl', to: 'hs' },
+    { id: 'pl-anti', from: 'pl', to: 'anti' },
+    { id: 'sub-nul', from: 'sub', to: 'nul' },
+    { id: 'anti-res', from: 'anti', to: 'res' },
+  ]}
+  cases={[
+    {
+      title: 'NOT IN, work_mem 4 MB',
+      path: 'hash fits ✗ 1M ids over 4 MB → SubPlan per row ✓ chosen, cost 656,440,677 → cancelled after 60 s',
+      summary: 'NOT IN cannot become an anti join (because of NULL semantics), so its only fast form is the hashed list.',
+      subs: { anti: '✗ not allowed for NOT IN', ne: '✗ not used' },
+      steps: [
+        {
+          title: 'The list does not fit',
+          note: 'The planner hashes the subquery result only if it fits in work_mem. 1,000,000 customer_ids do not fit in 4 MB (nor in 8 MB; from 16 MB they do), so the plan is a Materialize of all orders, rescanned for each customer until a match is found.',
+          code: 'Filter: (NOT (ANY (id = (SubPlan 1).col1)))\n  SubPlan 1\n    ->  Materialize  (rows=1000000)',
+          active: ['ni', 'pl', 'sub', 'hs', 'ne', 'anti'],
+          edges: ['ni-pl', 'pl-sub'],
+          subs: { hs: '✗ over work_mem', sub: '✓ chosen, cost 656M' },
+        },
+        {
+          title: 'It does not finish',
+          note: 'With statement_timeout = 60s: ERROR: canceling statement due to statement timeout. For each of 100,000 customers, a scan of up to 1M materialized ids.',
+          active: ['sub'],
+          edges: [],
+          subs: { sub: '✗ cancelled at 60 s' },
+        },
+      ],
+    },
+    {
+      title: 'NOT IN, work_mem 16 MB',
+      path: 'hash fits ✓ → hashed SubPlan → 152.3 ms, 6 customers',
+      summary: 'Same SQL, different memory setting: at least 390× faster.',
+      subs: { sub: '✗ not needed', anti: '✗ not allowed for NOT IN' },
+      steps: [
+        {
+          title: 'One hash, one probe per customer',
+          note: 'SET work_mem = 16MB: Filter: (NOT (ANY (id = (hashed SubPlan 1).col1))). Seq Scan of 1M orders into a hash, then one lookup per customer: 6 customers never ordered. Median 152.3 ms.',
+          active: ['ni', 'pl', 'hs'],
+          edges: ['ni-pl', 'pl-hs'],
+          subs: { hs: '✓ 152.3 ms' },
+        },
+      ],
+    },
+    {
+      title: 'NOT EXISTS',
+      path: 'anti join ✓ → Parallel Hash Right Anti Join → 30.8 ms, 6 customers',
+      summary: 'The planner can turn NOT EXISTS into a join and pick any join method.',
+      subs: { sub: '✗ not used', hs: '✗ not used' },
+      steps: [
+        {
+          title: 'Anti join',
+          note: 'Parallel Hash Right Anti Join: customers (100,000 ids from the primary key, Index Only Scan) are hashed, orders are scanned in parallel and matched customers are removed. Same answer, 6. Median 30.8 ms at 4 MB, 36.0 ms at 16 MB.',
+          active: ['ne', 'pl', 'anti', 'res'],
+          edges: ['ne-pl', 'pl-anti', 'anti-res'],
+          subs: { anti: '✓ 30.8 ms', res: '✓ 6 customers' },
+        },
+      ],
+    },
+    {
+      title: 'A NULL in the list',
+      path: 'NOT IN ✗ 1 NULL among 1,001 refund requests → 0 orders; NOT EXISTS ✓ → 2,737 orders',
+      summary: 'Not a performance problem: a wrong answer.',
+      steps: [
+        {
+          title: 'NOT IN returns nothing',
+          note: 'refund_requests has one row with order_id NULL. For June 1, NOT IN returned 0 of 2,740 orders: every comparison with NULL is unknown, so no row passes.',
+          active: ['ni', 'sub', 'nul'],
+          edges: ['sub-nul'],
+          subs: { nul: '✗ 0 orders' },
+        },
+        {
+          title: 'NOT EXISTS ignores the NULL',
+          note: 'r.order_id = o.id is never true for the NULL row, so it simply does not match. 2,737 orders (2,740 minus 3 refunded). Plan: Hash Right Anti Join.',
+          active: ['ne', 'anti', 'res'],
+          edges: ['anti-res'],
+          subs: { res: '✓ 2,737 orders' },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Pitfall>
+"The column is never NULL" is not enough for `NOT IN` to be safe: the subquery's *result* must have no NULLs. A `LEFT JOIN` inside the subquery, a nullable column added later, or a `UNION` with a literal NULL brings one in, and the query silently returns zero rows. Write `NOT EXISTS` for anti joins by default: it cannot be fooled by a NULL, and in this lab it was the fastest form in PostgreSQL every time.
+</Pitfall>
+
+## MySQL
+
+MySQL 8.4 converts `NOT IN` into an anti join when it can prove the subquery returns no NULL (`orders.customer_id` is `NOT NULL`): `NOT IN` and `NOT EXISTS` got the same plan (Nested loop antijoin over `orders_customer_created_idx`) and took **57.4 and 65.3 ms**; in the MySQL copy of the data every customer has orders (0 rows). On the nullable `refund_requests.order_id`, `NOT IN` became `<in_optimizer>(o.id, o.id in (select #2) is false)` over a materialized subquery and returned **0**, against **2,737** for `NOT EXISTS`.
+
+<Flow
+  title="MySQL: OR across a join, and NOT IN"
+  height={300}
+  nodes={[
+    { id: 'q', label: 'Query', sub: 'as written', x: 20, y: 20, w: 220 },
+    { id: 'opt', label: 'Optimizer', sub: 'transformations, cost', x: 290, y: 20, w: 220 },
+    { id: 'rw', label: 'Rewritten query', sub: 'UNION ALL / NOT EXISTS', x: 560, y: 20, w: 220 },
+    { id: 'nl', label: 'Nested loop', sub: '100,000 customers', x: 20, y: 170, w: 170 },
+    { id: 'br', label: 'Two branches', sub: 'index lookups', x: 215, y: 170, w: 170 },
+    { id: 'anti', label: 'Antijoin', sub: 'NOT NULL column', x: 410, y: 170, w: 170 },
+    { id: 'inopt', label: 'IN … is false', sub: 'nullable column', x: 605, y: 170, w: 170 },
+  ]}
+  edges={[
+    { id: 'q-opt', from: 'q', to: 'opt' },
+    { id: 'rw-opt', from: 'rw', to: 'opt' },
+    { id: 'opt-nl', from: 'opt', to: 'nl' },
+    { id: 'opt-br', from: 'opt', to: 'br' },
+    { id: 'opt-anti', from: 'opt', to: 'anti' },
+    { id: 'opt-in', from: 'opt', to: 'inopt' },
+  ]}
+  cases={[
+    {
+      title: 'OR across the join',
+      path: 'index for the OR ✗ → Nested loop ✓ chosen: email index scan of 100,000 customers → 100,000 orders lookups → 83.7 ms',
+      summary: 'MySQL drives from customers and checks the OR on each joined row.',
+      subs: { br: '✗ not possible', anti: '✗ n/a', inopt: '✗ n/a' },
+      steps: [
+        {
+          title: 'One probe per customer',
+          note: 'Covering index scan on customers_email_idx (100,000 rows, estimated 95,364), then Index lookup on orders by customer_id with the OR as index condition: 100,000 lookups for 11 rows. Median 83.7 ms (7 rounds; an earlier set of rounds on a busier server ranged 88–654 ms).',
+          active: ['q', 'opt', 'nl', 'br', 'anti', 'inopt'],
+          edges: ['q-opt', 'opt-nl'],
+          subs: { nl: '✓ chosen, 83.7 ms' },
+        },
+      ],
+    },
+    {
+      title: 'UNION ALL',
+      path: 'Branch 1 ✓ email index lookup → Branch 2 ✓ "Rows fetched before execution" (primary key constant) → 0.1 ms',
+      summary: 'Each branch becomes a lookup; branch 2 is even resolved during optimization.',
+      subs: { nl: '✗ not needed' },
+      steps: [
+        {
+          title: 'Two lookups',
+          note: 'Branch 1: Covering index lookup on customers_email_idx, then orders by customer_id (10 rows). Branch 2: a primary-key constant, read while optimizing. 11 rows, median 0.1 ms. Same-table OR (customer_id OR id) used an index merge, "Sort-deduplicate by row ID", 1.25 ms.',
+          active: ['rw', 'opt', 'br'],
+          edges: ['rw-opt', 'opt-br'],
+          subs: { br: '✓ 11 rows, 0.1 ms' },
+        },
+      ],
+    },
+    {
+      title: 'NOT IN on a NOT NULL vs a nullable column',
+      path: 'NOT NULL ✓ → antijoin 57.4 ms; nullable ✗ → IN … is false → 0 rows (NOT EXISTS: 2,737)',
+      summary: 'The NULL rule decides the transformation and the answer.',
+      steps: [
+        {
+          title: 'Provably no NULLs',
+          note: 'customers NOT IN (SELECT customer_id FROM orders): Nested loop antijoin, covering lookup per customer. 57.4 ms; NOT EXISTS 65.3 ms with the same plan.',
+          active: ['q', 'opt', 'anti'],
+          edges: ['q-opt', 'opt-anti'],
+          subs: { anti: '✓ 57.4 ms' },
+        },
+        {
+          title: 'A nullable subquery column',
+          note: 'orders NOT IN (SELECT order_id FROM refund_requests): <in_optimizer>(… in (select #2) is false) over "Materialize with deduplication". The NULL row makes every test unknown: 0 rows. NOT EXISTS returned 2,737.',
+          active: ['opt', 'inopt'],
+          edges: ['opt-in'],
+          subs: { inopt: '✗ 0 rows' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB
+
+MongoDB has no joins in `find()`, so the cross-collection OR appears in aggregation: `$lookup` the customer for every order, then `$match` on `$or`. The rewrite is `$unionWith`, MongoDB's UNION ALL:
+
+```js
+// before: 1M lookups, then the filter
+db.orders.aggregate([
+  { $lookup: { from: 'customers', localField: 'customer_id', foreignField: '_id', as: 'c' } },
+  { $match: { $or: [{ 'c.email': 'c4242@example.com' }, { _id: 777777 }] } }])
+// after: start each branch from the collection whose index answers it
+db.customers.aggregate([
+  { $match: { email: 'c4242@example.com' } },
+  { $lookup: { from: 'orders', localField: '_id', foreignField: 'customer_id', as: 'o' } }, { $unwind: '$o' },
+  { $project: { _id: '$o._id', amount: '$o.amount', email: 1 } },
+  { $unionWith: { coll: 'orders', pipeline: [
+      { $match: { _id: 777777 } },
+      { $lookup: { from: 'customers', localField: 'customer_id', foreignField: '_id', as: 'c' } }, { $unwind: '$c' },
+      { $match: { 'c.email': { $ne: 'c4242@example.com' } } },
+      { $project: { amount: 1, email: '$c.email' } }] } }])
+```
+
+<Flow
+  title="MongoDB: $or after $lookup vs $unionWith"
+  height={300}
+  nodes={[
+    { id: 'p1', label: '$lookup then $or', sub: 'from orders', x: 20, y: 20, w: 220 },
+    { id: 'p2', label: '$match + $unionWith', sub: 'from customers', x: 560, y: 20, w: 220 },
+    { id: 'coll', label: 'COLLSCAN orders', sub: '1,000,000 documents', x: 20, y: 170, w: 220 },
+    { id: 'lk', label: '$lookup per order', sub: '_id index on customers', x: 290, y: 170, w: 220 },
+    { id: 'ix', label: 'Two indexed branches', sub: 'email_1, then _id_', x: 560, y: 170, w: 220 },
+  ]}
+  edges={[
+    { id: 'p1-coll', from: 'p1', to: 'coll' },
+    { id: 'coll-lk', from: 'coll', to: 'lk' },
+    { id: 'p2-ix', from: 'p2', to: 'ix' },
+  ]}
+  cases={[
+    {
+      title: '$lookup then $match $or',
+      path: 'index for $or ✗ (c.email exists only after $lookup) → COLLSCAN 1M → 1M lookups → 4,619 ms',
+      summary: 'The filter refers to a field the lookup creates, so it cannot move before it.',
+      subs: { ix: '✗ not used' },
+      steps: [
+        {
+          title: 'Join every order',
+          note: 'Every order is read and every one gets a customer lookup through the _id index; only then $match keeps 11 documents. 4,619 ms median of 3 (4,294–4,678).',
+          active: ['p1', 'coll', 'lk', 'ix'],
+          edges: ['p1-coll', 'coll-lk'],
+          subs: { coll: '✗ 1M read', lk: '✗ 1M lookups' },
+        },
+      ],
+    },
+    {
+      title: '$unionWith',
+      path: 'branch 1 ✓ email_1 → orders by customer_id_1_created_at_1 → branch 2 ✓ _id_ → 1 ms',
+      summary: 'Two small pipelines, each starting from an index.',
+      subs: { coll: '✗ not read', lk: '✗ 2 lookups only' },
+      steps: [
+        {
+          title: 'Indexed branches',
+          note: '11 documents, median 1 ms of 5 runs (the first 9 ms). Within one collection, find({$or: [{customer_id: 4242}, {_id: 777777}]}) already uses an OR stage over two IXSCANs: 11 keys, 11 documents.',
+          active: ['p2', 'ix'],
+          edges: ['p2-ix'],
+          subs: { ix: '✓ 11 docs, 1 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+An anti join in MongoDB is `$lookup` with a one-document pipeline followed by `$match: { o: { $size: 0 } }`: over 100,000 customers with the `customer_id` index it took 2.2 s (no customer without orders in the MongoDB copy).
+
+## Real-world scenario: the customer-service search box
+
+A support tool lets agents type either an email or an order number into one box, and the backend sends `WHERE c.email = $1 OR o.order_no = $1` (an illustrative case). With 50M orders every search scans the tables and the box takes seconds. Splitting it into `UNION ALL` of an email lookup and an order-number lookup makes each search two index lookups. A frequent second fix: the application can tell an order number from an email by its format and send only one of the two queries.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 6, hash joins and aggregates](/blogs/databases/query-execution/session-6-memory-sort-hash/concept-2-hash-joins-and-aggregates) | `work_mem` decides whether a hash (and a hashed SubPlan) fits |
+| [Session 4, MongoDB $lookup](/blogs/databases/query-execution/session-4-join-planning/concept-5-mongodb-lookup) | How `$lookup` runs and where it sits in a pipeline |
+| [Concept 1](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-1-a-workflow-for-bad-plans) | The OR query was third in `pg_stat_statements` by buffers per call |
+| [Concept 3](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-3-ctes-lateral-and-subqueries) | More rewrites: CTEs, LATERAL, correlated subqueries |
+| [Indexing Session 9, join algorithms](/blogs/databases/indexing/session-9-indexes-for-joins/concept-1-join-algorithms) | Nested loop, hash and anti joins |
+
+## Key takeaways
+
+1. An OR across joined tables cannot use either table's index; `UNION ALL` of the branches can (50.9 → 0.2 ms PostgreSQL, 83.7 → 0.1 ms MySQL, 4,619 → 1 ms MongoDB).
+2. Make the later branch exclude rows of the earlier one, with NULL-safe conditions, instead of paying for `UNION`'s duplicate removal.
+3. One NULL in a `NOT IN` subquery makes it return nothing (0 instead of 2,737).
+4. PostgreSQL runs `NOT IN` fast only when the list fits in `work_mem`; `NOT EXISTS` becomes an anti join (30.8 ms vs a 60 s timeout).
+5. MySQL turns `NOT IN` into an anti join only when the subquery column cannot be NULL.
+
+## Check questions
+
+1. Why can PostgreSQL use two indexes for `customer_id = 4242 OR id = 777777` but none for `c.email = … OR o.id = …` across a join?
+2. In the UNION ALL rewrite, what does `AND c.email <> 'c4242@example.com'` do, and what would you write if `email` were nullable?
+3. Explain, with three-valued logic, why `NOT IN` returned 0 rows when `refund_requests` had one NULL.
+4. Why could PostgreSQL not run the `NOT IN` version as an anti join, and what changed at `work_mem = 16MB`?
+5. MySQL gave `NOT IN` and `NOT EXISTS` the same plan on `orders.customer_id`. Why not on `refund_requests.order_id`?
+6. In the MongoDB pipeline, why can't the optimizer move the `$match` before the `$lookup`?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-2-or-and-not-in-rewrites/answers">Worked answers to Q1–Q6</DeepDive>
