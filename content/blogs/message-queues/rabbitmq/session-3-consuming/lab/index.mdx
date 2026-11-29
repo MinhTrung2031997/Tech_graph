@@ -1,0 +1,221 @@
+---
+title: "Lab and session quiz: Consuming and acknowledgements"
+description: "Compare basic.get with basic.consume, measure prefetch against throughput and fairness (with optional network delay), kill consumers mid-run in manual-ack and auto-ack mode and count lost and duplicated messages, see where nack puts a requeued message, and try the consumer delivery timeout, single active consumer, competing consumers and exclusive queues."
+type: "how-to"
+tags: ["rabbitmq", "consumers", "prefetch", "acknowledgements", "lab"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/consumers"
+  - "https://www.rabbitmq.com/docs/confirms#consumer-acknowledgements"
+  - "https://www.rabbitmq.com/docs/consumer-prefetch"
+---
+
+<Tldr>
+This lab uses the broker `mq-rabbit` and the Node.js project `mq-lab` with its `lib.mjs` from the [Session 1 lab](/blogs/message-queues/rabbitmq/session-1-exchanges-and-queues/lab). Every exercise creates its own queues and deletes them at the end. Exercise 3 kills Node processes on purpose; Exercise 4's classic-queue timeout test changes a broker setting with `rabbitmqctl eval`, so run it only on the lab broker and restore the value afterwards.
+</Tldr>
+
+## Exercise 1: pull vs push (Concept 1)
+
+**Predict:** how many times faster is a consumer with prefetch 100 than a `basic.get` loop?
+
+```js
+// ex1-pushpull.mjs
+import { connect, now, ms } from './lib.mjs';
+const conn = await connect(); const admin = await conn.createChannel(); const pub = await conn.createConfirmChannel();
+const Q = 'pp.orders', body = Buffer.alloc(1024);
+await admin.assertQueue(Q, { durable: true });
+const fill = async n => { await admin.purgeQueue(Q); for (let i = 0; i < n; i++) pub.publish('', Q, body, { persistent: true }); await pub.waitForConfirms(); };
+await fill(5000); const g = await conn.createChannel(); let t = now();
+for (let i = 0; i < 5000; i++) { const m = await g.get(Q); g.ack(m); }
+console.log('basic.get + ack:', (5000 / ms(t) * 1000).toFixed(0), 'msg/s');
+await fill(20000); const ch = await conn.createChannel(); await ch.prefetch(100); let c = 0; t = now();
+await new Promise(res => ch.consume(Q, m => { ch.ack(m); if (++c === 20000) res(); }));
+console.log('basic.consume prefetch 100:', (20000 / ms(t) * 1000).toFixed(0), 'msg/s'); await ch.close();
+t = now(); let empty = 0; for (let i = 0; i < 1000; i++) if (!(await g.get(Q))) empty++;
+console.log('1000 polls on an empty queue:', ms(t).toFixed(0), 'ms,', empty, 'get-empty');
+await admin.deleteQueue(Q); await conn.close();
+```
+
+**Compare:** lab medians: 5,182 and 90,395 msg/s; 1,000 empty polls in 153 ms.
+
+## Exercise 2: prefetch, throughput and fairness (Concept 2)
+
+Throughput for several prefetch values:
+
+```js
+// ex2-prefetch.mjs
+import { connect, now, ms } from './lib.mjs';
+const conn = await connect(); const admin = await conn.createChannel(); const pub = await conn.createConfirmChannel();
+const Q = 'pf.orders'; await admin.assertQueue(Q, { durable: true });
+for (const [pf, n] of [[1, 2000], [10, 10000], [100, 20000], [1000, 20000], [0, 20000]]) {
+  await admin.purgeQueue(Q); for (let i = 0; i < n; i++) pub.publish('', Q, Buffer.alloc(1024), { persistent: true }); await pub.waitForConfirms();
+  const ch = await conn.createChannel(); await ch.prefetch(pf); let c = 0; const t = now();
+  await new Promise(res => ch.consume(Q, m => { ch.ack(m); if (++c === n) res(); }));
+  console.log(`prefetch ${pf || 'unlimited'}: ${(n / ms(t) * 1000).toFixed(0)} msg/s`); await ch.close();
+}
+await admin.deleteQueue(Q); await conn.close();
+```
+
+**Compare:** lab on localhost: 4,079 / 23,094 / 90,395 / 87,255 / 127,383 msg/s. Now add 1 ms of delay to everything the broker sends and run it again:
+
+```bash
+docker run --rm --net container:mq-rabbit --cap-add NET_ADMIN alpine:3.20 sh -c "apk add -q iproute2 && tc qdisc replace dev eth0 root netem delay 1ms"
+node ex2-prefetch.mjs
+docker run --rm --net container:mq-rabbit --cap-add NET_ADMIN alpine:3.20 sh -c "apk add -q iproute2 && tc qdisc del dev eth0 root"
+```
+
+Lab with the delay: prefetch 1 367, 10 3,727, 100 31,558, 1,000 94,959 msg/s.
+
+**Predict** before running the fairness test: with one consumer taking 5 ms per job and another 100 ms, how do 200 jobs split with prefetch 1 and unlimited, and how long does each run take?
+
+```js
+// ex2-fair.mjs: node ex2-fair.mjs <prefetch|0>
+import { connect, sleep, now, ms } from './lib.mjs';
+const pf = Number(process.argv[2]); const Q = 'fair.jobs';
+const a = await connect(); const ach = await a.createConfirmChannel(); await ach.assertQueue(Q, { durable: true });
+const counts = { fast: 0, slow: 0 }; let done = 0, finish; const fin = new Promise(r => finish = r); const t = now(); const conns = [];
+for (const [name, d] of [['fast', 5], ['slow', 100]]) {
+  const c = await connect(); conns.push(c); const ch = await c.createChannel(); if (pf) await ch.prefetch(pf);
+  let chain = Promise.resolve();   // one job at a time per consumer
+  await ch.consume(Q, m => { chain = chain.then(async () => { await sleep(d); ch.ack(m); counts[name]++; if (++done === 200) finish(); }); });
+}
+await sleep(200);
+for (let i = 0; i < 200; i++) ach.publish('', Q, Buffer.from(String(i)), { persistent: true }); await ach.waitForConfirms();
+await fin; console.log(`prefetch ${pf || 'unlimited'}: fast ${counts.fast}, slow ${counts.slow}, done in ${(ms(t) / 1000).toFixed(2)} s`);
+for (const c of conns) await c.close(); await ach.deleteQueue(Q); await a.close();
+```
+
+**Compare:** `node ex2-fair.mjs 1` → fast 188, slow 12, 1.43 s; `10` → 181 / 19, 2.13 s; `50` → 145 / 55, 5.75 s; `0` → 100 / 100, 10.31 s.
+
+## Exercise 3: kill a consumer (Concept 3)
+
+The worker processes one message at a time: 10 ms of work, append the id to a file (the side effect), then ack. Mode `late` waits 10 ms more before acking; mode `auto` uses auto-ack.
+
+```js
+// ex3-worker.mjs: node ex3-worker.mjs <manual|late|auto> <out-file>
+import { connect, sleep } from './lib.mjs';
+import fs from 'node:fs';
+const [mode, out] = process.argv.slice(2);
+const conn = await connect(); const ch = await conn.createChannel(); if (mode !== 'auto') await ch.prefetch(50);
+const fd = fs.openSync(out, 'w'); let chain = Promise.resolve();
+await ch.consume('crash.orders', m => { chain = chain.then(async () => {
+  await sleep(10); fs.writeSync(fd, m.content + (m.fields.redelivered ? ' R' : '') + '\n');   // side effect
+  if (mode === 'late') await sleep(10);
+  if (mode !== 'auto') ch.ack(m);
+}); }, { noAck: mode === 'auto' });
+```
+
+```js
+// ex3-crash.mjs: node ex3-crash.mjs <manual|late|auto>
+import { connect, sleep } from './lib.mjs';
+import { spawn, execSync } from 'node:child_process';
+import fs from 'node:fs';
+const mode = process.argv[2], N = 1000;
+const conn = await connect(); const admin = await conn.createChannel(); const pub = await conn.createConfirmChannel();
+const lq = () => execSync("docker exec mq-rabbit rabbitmqctl -q list_queues name messages_ready messages_unacknowledged | grep crash.orders").toString().trim();
+await admin.deleteQueue('crash.orders').catch(() => {}); await admin.assertQueue('crash.orders', { durable: true });
+for (let i = 0; i < N; i++) pub.publish('', 'crash.orders', Buffer.from(String(i)), { persistent: true }); await pub.waitForConfirms();
+const w1 = spawn('node', ['ex3-worker.mjs', mode, `out-${mode}-1.txt`], { stdio: 'inherit' });
+await sleep(1000); console.log('before kill:', lq()); w1.kill('SIGKILL'); await sleep(300); console.log('after kill: ', lq());
+const w2 = spawn('node', ['ex3-worker.mjs', mode, `out-${mode}-2.txt`], { stdio: 'inherit' });
+for (let i = 0; i < 100 && !lq().endsWith('\t0\t0'); i++) await sleep(200);
+await sleep(500); w2.kill('SIGKILL');
+const lines = [1, 2].flatMap(k => fs.readFileSync(`out-${mode}-${k}.txt`, 'utf8').split('\n').filter(Boolean));
+const ids = new Map(); lines.forEach(l => { const id = l.split(' ')[0]; ids.set(id, (ids.get(id) ?? 0) + 1); });
+console.log(`processed ${lines.length} lines, ${lines.filter(l => l.endsWith(' R')).length} redelivered,`,
+  `duplicates ${[...ids.values()].filter(v => v > 1).length}, lost ${N - ids.size}`);
+await admin.deleteQueue('crash.orders'); await conn.close();
+```
+
+**Compare:** `node ex3-crash.mjs manual`: lab `before kill: crash.orders 842 50`, `after kill: crash.orders 890 0`, 50 redelivered, duplicates 0, lost 0. `node ex3-crash.mjs late` (run it 3 times): 0 lost, and a duplicate in some runs (1 in 3 in the lab). `node ex3-crash.mjs auto`: `0 0` at the kill and 788–829 lost.
+
+Requeue position, poison loop and a double ack:
+
+```js
+// ex3-nack.mjs
+import { connect, sleep } from './lib.mjs';
+const conn = await connect(); const admin = await conn.createChannel(); const pub = await conn.createConfirmChannel();
+const Q = 'ack.orders'; const reset = async n => { await admin.deleteQueue(Q).catch(() => {}); await admin.assertQueue(Q, { durable: true });
+  for (let i = 1; i <= n; i++) pub.publish('', Q, Buffer.from('m' + i), { persistent: true }); await pub.waitForConfirms(); };
+await reset(5); const ch = await conn.createChannel();
+const m1 = await ch.get(Q), m2 = await ch.get(Q); ch.nack(m1, false, true); await sleep(100);
+const order = []; for (let m; (m = await ch.get(Q));) { order.push(m.content + (m.fields.redelivered ? '(R)' : '')); ch.ack(m); }
+console.log('after nack(m1):', order.join(' '));
+await reset(1); const loop = await conn.createChannel(); await loop.prefetch(1); let n = 0;
+await loop.consume(Q, m => { n++; loop.nack(m, false, true); }); await sleep(2000); await loop.close();
+console.log('poison message delivered', n, 'times in 2 s');
+const da = await conn.createChannel(); da.on('error', e => console.log('double ack:', e.message));
+await reset(1); const d = await da.get(Q); da.ack(d); da.ack(d); await sleep(300);
+await admin.deleteQueue(Q); await conn.close();
+```
+
+**Compare:** `after nack(m1): m1(R) m3 m4 m5` (m2 stays unacked until the channel closes), about 11,589 deliveries in 2 s, `double ack: … 406 (PRECONDITION-FAILED) … unknown delivery tag 1`.
+
+## Exercise 4: timeouts, single active consumer, exclusive queues (Concept 4)
+
+Quorum queue with a 5-second delivery timeout:
+
+```js
+// ex4-timeout.mjs
+import { connect, sleep, now, ms } from './lib.mjs';
+import { execSync } from 'node:child_process';
+const conn = await connect(); const admin = await conn.createChannel(); const pub = await conn.createConfirmChannel();
+const Q = 'tq.orders'; const t0 = now(); const T = () => (ms(t0) / 1000).toFixed(1) + ' s';
+await admin.assertQueue(Q, { durable: true, arguments: { 'x-queue-type': 'quorum', 'x-consumer-timeout': 5000 } });
+for (let i = 1; i <= 3; i++) pub.publish('', Q, Buffer.from('m' + i), { persistent: true }); await pub.waitForConfirms();
+const c = await connect(); const ch = await c.createChannel(); await ch.prefetch(1);
+ch.on('cancel', f => console.log(T(), 'basic.cancel', f.consumerTag)); ch.on('close', () => console.log(T(), 'channel closed'));
+await ch.consume(Q, m => console.log(T(), m ? `delivered ${m.content}, never acked` : 'callback got null (cancelled)'));
+for (let i = 1; i <= 4; i++) { await sleep(3000); console.log(T(), execSync(`docker exec mq-rabbit rabbitmqctl -q list_queues name messages_ready messages_unacknowledged consumers | grep ${Q}`).toString().trim()); }
+await c.close(); await admin.deleteQueue(Q); await conn.close();   // close the consumer's connection first, see below
+```
+
+**Compare:** `delivered m1` at 0.0 s, `callback got null` and `basic.cancel` at 5.0 s, no `channel closed`, then `tq.orders 3 0 0`. In the lab, deleting the queue while the cancelled consumer's connection was still open made the broker send a second `basic.cancel` for the same consumer tag, and amqplib 2.4.2 failed the connection with `Unknown consumer: amq.ctag-…`; that is why the script closes that connection first. Try the same argument on a classic queue (remove `'x-queue-type': 'quorum'`): 406 `invalid arg 'x-consumer-timeout' … rabbit_classic_queue`. To see the broker-wide check on classic queues, run `docker exec mq-rabbit rabbitmqctl eval 'application:set_env(rabbit, consumer_timeout, 5000).'`, repeat with a classic queue and wait up to 3 minutes (lab: cancel at 50.7 s and 86.3 s, none within 144 s in a third run), then restore `1800000`.
+
+Single active consumer, competing consumers and an exclusive queue:
+
+```js
+// ex4-sac.mjs
+import { connect, sleep, now, ms } from './lib.mjs';
+const conn = await connect(); const admin = await conn.createChannel(); const pub = await conn.createConfirmChannel();
+const send = async (q, n) => { for (let i = 1; i <= n; i++) pub.publish('', q, Buffer.from('m' + i), { persistent: true }); await pub.waitForConfirms(); };
+await admin.assertQueue('sac.orders', { durable: true, arguments: { 'x-single-active-consumer': true } });
+const got = { A: 0, B: 0 }, cons = {};
+for (const name of ['A', 'B']) { const c = await connect(); const k = await c.createChannel(); await k.prefetch(10);
+  await k.consume('sac.orders', m => { got[name]++; k.ack(m); }); cons[name] = c; }
+await send('sac.orders', 100); await sleep(500); console.log('SAC:', got);
+await cons.A.close(); const t = now(); await send('sac.orders', 100); while (got.B < 100) await sleep(5);
+console.log('after A left:', got, 'in', ms(t).toFixed(0), 'ms'); await cons.B.close(); await admin.deleteQueue('sac.orders');
+await admin.assertQueue('rr.orders', { durable: true }); const seq = [], ws = [];
+for (const name of ['W1', 'W2', 'W3']) { const c = await connect(); ws.push(c); const k = await c.createChannel(); await k.prefetch(1);
+  await k.consume('rr.orders', m => { seq.push(name + ':' + m.content); k.ack(m); }); }
+await sleep(300); await send('rr.orders', 9); await sleep(500); console.log('competing:', seq.join(' '));
+for (const c of ws) await c.close(); await admin.deleteQueue('rr.orders');
+const owner = await connect(); const { queue } = await (await owner.createChannel()).assertQueue('', { exclusive: true });
+const other = await connect(); const oc = await other.createChannel(); oc.on('error', e => console.log('other connection:', e.message.slice(0, 90)));
+await oc.consume(queue, () => {}).catch(() => {}); await owner.close(); await sleep(300);
+const probe = await conn.createChannel(); probe.on('error', () => {});   // a 404 closes the probe channel
+console.log('after owner closed:', await probe.checkQueue(queue).then(() => 'exists', () => 'gone (404)'));
+await other.close().catch(() => {}); await conn.close().catch(() => {});
+```
+
+**Compare:** `SAC: { A: 100, B: 0 }`, then `{ A: 100, B: 100 }` within a few tens of ms (lab 14 ms); a competing split such as `4 / 2 / 3` (one lab run) or `3 / 3 / 3` (another); `405 (RESOURCE-LOCKED)`; `gone (404)`.
+
+## Reset
+
+```bash
+docker rm -f mq-rabbit && bash mq-rabbit.sh
+```
+
+## Session quiz
+
+1. Why does a `basic.get` loop top out far below a consumer, and what does polling cost when the queue is empty?
+2. What exactly does prefetch limit, and what is the broker waiting for when a consumer has reached it?
+3. With 1 ms of delay, prefetch 1 delivered 367 msg/s and prefetch 1,000 94,959 msg/s. Explain, and say why you would still choose prefetch 1 for some workloads.
+4. In the manual-ack crash test, where did the 50 redelivered messages come from, and why were none lost?
+5. Why did auto-ack lose 788–829 messages, and what does "0 unacked" mean in auto-ack mode?
+6. How can a duplicate appear even with manual acks, and what makes it harmless?
+7. Where does `nack(requeue = true)` put a message, and why is unlimited requeueing dangerous?
+8. Compare the delivery timeout on quorum and classic queues as measured, and say when you would use single active consumer.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-3-consuming/lab/answers">Answers to the session quiz</DeepDive>
