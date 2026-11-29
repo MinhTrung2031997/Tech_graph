@@ -1,0 +1,308 @@
+---
+title: "Concept 2: Publisher confirms"
+description: "On a confirm channel the broker acknowledges every published message by delivery tag. Waiting for each confirm before the next publish managed 2,499–3,493 persistent 1 KB msg/s; confirming in batches of 100 reached 55,574–72,341 msg/s; keeping all messages in flight reached about 91,500 msg/s, and the broker answered 60,000 messages with only 47–64 ack frames, all with multiple=true. A queue full with overflow reject-publish answered with basic.nack."
+type: "concept"
+tags: ["rabbitmq", "publisher-confirms", "basic-ack", "basic-nack", "throughput", "reliability"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/confirms#publisher-confirms"
+  - "https://www.rabbitmq.com/tutorials/tutorial-seven-javascript"
+  - "https://www.rabbitmq.com/docs/maxlength#overflow-behaviour"
+---
+
+<Tldr>
+`basic.publish` has no reply, so without confirms a publisher cannot tell whether the broker has a message: the measured "fire and forget" loop finished while only **19,052–19,918 of 20,000** messages were in the queue. A **confirm channel** (`confirm.select`) numbers every publish with a **delivery tag** (1, 2, 3 …) and the broker answers each with **`basic.ack`** (it has the message; for a persistent message in a durable queue, on disk) or **`basic.nack`** (it could not take it). One ack frame can cover many tags with **`multiple = true`**. How you wait decides throughput, measured with 20,000 persistent 1 KB messages: **one by one** 2,499–3,493 msg/s, **batches of 100** 55,574–72,341 msg/s, **all in flight** 91,357–91,557 msg/s. In the async case the broker answered 60,000 messages with **47–64** ack frames, every one `multiple = true`. A length-limited queue with `x-overflow: reject-publish` nacked the 4th and 5th message (tags 4 and 5) and acked 1–3; the default `drop-head` acked all five and silently dropped the oldest two.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Confirm mode | `confirm.select` on a channel (`createConfirmChannel()` in amqplib). Cannot be combined with transactions on the same channel |
+| Delivery tag (publisher side) | Sequence number of a publish on that channel: 1, 2, 3 …, independent of other channels |
+| `basic.ack` | Broker → publisher: messages up to this tag (if `multiple`) or this tag alone are handled |
+| `basic.nack` | Broker → publisher: the broker could not handle the message (e.g. a full queue with reject-publish, an internal error); resend or record it |
+| `multiple = true` | The ack or nack covers every outstanding tag up to and including this one |
+| In flight | Published but not yet confirmed; the publisher must keep these until the confirm arrives |
+| **✓ / ✗** | Confirmed with ack / answered with nack or not confirmed |
+
+20,000 persistent 1 KB messages to one durable classic queue, median of 3 runs, two runs of the whole script on a shared laptop:
+
+| Strategy | Run 1 | Run 2 | Ack frames for 60,000 messages |
+|---|---|---|---|
+| No confirms, until the loop returns | 240,917 msg/s, 19,918 queued | 199,178 msg/s, 19,052 queued | none |
+| No confirms, until all 20,000 are queued | | 114,401 msg/s | none |
+| Confirm one by one | 3,493 msg/s | 2,499 msg/s | (2,000 messages per run) |
+| Confirm in batches of 100 | 72,341 msg/s | 55,574 msg/s | 1,306 / 1,284 (1,141 / 1,116 with `multiple`) |
+| All in flight, async callbacks | 91,357 msg/s | 91,557 msg/s | 64 / 47 (all with `multiple`) |
+
+## Strategy 1: wait for each confirm
+
+<Flow
+  title="Confirm one by one: one round trip per message"
+  height={340}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: 'waits per msg', x: 10, y: 120, w: 140 },
+    { id: 'chan', label: 'Confirm channel', sub: 'next tag 1', x: 210, y: 120, w: 150 },
+    { id: 'q', label: 'c.orders', sub: 'durable, classic', x: 420, y: 120, w: 150 },
+    { id: 'disk', label: 'Segment files', sub: 'write + fsync', x: 630, y: 120, w: 160 },
+    { id: 'ack', label: 'basic.ack', sub: 'tag, multiple', x: 210, y: 260, w: 150 },
+  ]}
+  edges={[
+    { id: 'pub-chan', from: 'pub', to: 'chan', label: 'publish' },
+    { id: 'chan-q', from: 'chan', to: 'q', label: 'tag' },
+    { id: 'q-disk', from: 'q', to: 'disk', label: 'persist' },
+    { id: 'q-ack', from: 'q', to: 'ack' },
+    { id: 'ack-pub', from: 'ack', to: 'pub' },
+  ]}
+  cases={[
+    {
+      title: 'Publish, wait, publish',
+      path: 'publish tag 1 → enqueue ✓ → on disk ✓ → ack tag 1 ✓ → only then tag 2',
+      summary: 'Safe and simple, but every message pays a full round trip and a disk write.',
+      steps: [
+        {
+          title: 'Publish tag 1',
+          note: 'The channel is in confirm mode, so this publish gets delivery tag 1. The publisher now waits (waitForConfirms) before sending anything else.',
+          code: "const cc = await conn.createConfirmChannel();\ncc.publish('', 'c.orders', body, { persistent: true });\nawait cc.waitForConfirms();",
+          active: ['pub', 'chan', 'q'],
+          edges: ['pub-chan', 'chan-q'],
+          subs: { chan: 'tag 1 in flight' },
+        },
+        {
+          title: 'Persist, then confirm',
+          note: 'The message is persistent and the queue durable, so the broker confirms after the message is written to the queue\'s segment files.',
+          active: ['q', 'disk', 'ack'],
+          edges: ['q-disk', 'q-ack'],
+          subs: { disk: '✓ tag 1 written', ack: '✓ ack tag 1, single' },
+        },
+        {
+          title: 'Next message only after the ack',
+          note: 'The publisher receives the ack and sends tag 2. Measured: 2,000 messages in 572–800 ms, 2,499–3,493 msg/s, about 0.3–0.4 ms per message on localhost. Over a network with 1 ms round trip the ceiling would be below 1,000 msg/s.',
+          active: ['ack', 'pub', 'chan'],
+          edges: ['ack-pub', 'pub-chan'],
+          subs: { chan: 'tag 2 in flight', pub: '2,499–3,493 msg/s' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Strategy 2: confirm in batches
+
+<Flow
+  title="Confirm in batches of 100: one wait per batch"
+  height={340}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: 'batch of 100', x: 10, y: 120, w: 140 },
+    { id: 'chan', label: 'Confirm channel', sub: 'tags 1–100', x: 210, y: 120, w: 150 },
+    { id: 'q', label: 'c.orders', sub: 'durable, classic', x: 420, y: 120, w: 150 },
+    { id: 'disk', label: 'Segment files', sub: 'batched fsync', x: 630, y: 120, w: 160 },
+    { id: 'ack', label: 'basic.ack', sub: 'multiple = true', x: 210, y: 260, w: 150 },
+  ]}
+  edges={[
+    { id: 'pub-chan', from: 'pub', to: 'chan', label: '100 ×' },
+    { id: 'chan-q', from: 'chan', to: 'q', label: 'tags' },
+    { id: 'q-disk', from: 'q', to: 'disk', label: 'persist' },
+    { id: 'q-ack', from: 'q', to: 'ack' },
+    { id: 'ack-pub', from: 'ack', to: 'pub' },
+  ]}
+  cases={[
+    {
+      title: '100 publishes, then one wait',
+      path: 'publish tags 1–100 ✓ → enqueue + batched write ✓ → about 2 ack frames (multiple) ✓ → next batch',
+      summary: 'The round trip is paid once per 100 messages.',
+      steps: [
+        {
+          title: 'Send 100 without waiting',
+          note: 'Tags 1 to 100 are in flight together. The publisher must keep all 100 until they are confirmed, so it can resend if one is nacked or the connection drops.',
+          code: "for (let i = 0; i < n; i++) {\n  cc.publish('', 'c.orders', body, { persistent: true });\n  if (i % 100 === 99) await cc.waitForConfirms();\n}",
+          active: ['pub', 'chan', 'q'],
+          edges: ['pub-chan', 'chan-q'],
+          subs: { chan: '100 in flight' },
+        },
+        {
+          title: 'Few ack frames per batch',
+          note: 'The queue writes the batch and the broker confirms with multiple = true where it can: over 60,000 messages (600 batches) the publisher received 1,284–1,306 ack frames, 1,116–1,141 of them with multiple, about 2 frames per batch.',
+          active: ['q', 'disk', 'ack'],
+          edges: ['q-disk', 'q-ack'],
+          subs: { disk: '✓ batch written', ack: '✓ ~2 frames/batch' },
+        },
+        {
+          title: 'Next batch',
+          note: 'Measured 55,574–72,341 msg/s, about 20 times one by one. A nack in a batch tells you which tag failed, but simple code that only calls waitForConfirms just learns "something in this batch failed" and resends the whole batch.',
+          active: ['ack', 'pub'],
+          edges: ['ack-pub'],
+          subs: { pub: '55,574–72,341 msg/s' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Strategy 3: everything in flight, confirms handled as they come
+
+<Flow
+  title="Async confirms: a callback per message, few multiple acks"
+  height={340}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: 'callback per tag', x: 10, y: 120, w: 140 },
+    { id: 'chan', label: 'Confirm channel', sub: 'tags 1–20,000', x: 210, y: 120, w: 150 },
+    { id: 'q', label: 'c.orders', sub: 'durable, classic', x: 420, y: 120, w: 150 },
+    { id: 'disk', label: 'Segment files', sub: 'large batches', x: 630, y: 120, w: 160 },
+    { id: 'ack', label: 'basic.ack', sub: 'multiple = true', x: 210, y: 260, w: 150 },
+  ]}
+  edges={[
+    { id: 'pub-chan', from: 'pub', to: 'chan', label: 'all' },
+    { id: 'chan-q', from: 'chan', to: 'q', label: 'tags' },
+    { id: 'q-disk', from: 'q', to: 'disk', label: 'persist' },
+    { id: 'q-ack', from: 'q', to: 'ack' },
+    { id: 'ack-pub', from: 'ack', to: 'pub' },
+  ]}
+  cases={[
+    {
+      title: '20,000 in flight',
+      path: 'publish tags 1–20,000 ✓ → queue writes in large batches ✓ → 16–21 ack frames per run ✓ → every callback fired',
+      summary: 'The fastest strategy; the publisher tracks outstanding tags instead of waiting.',
+      steps: [
+        {
+          title: 'Publish everything with a callback',
+          note: 'Each publish registers a callback for its tag. Nothing waits; amqplib applies back-pressure only when its socket buffer is full (publish returns false, wait for drain).',
+          code: "await Promise.all(Array.from({ length: n }, () =>\n  new Promise((res, rej) => cc.publish('', 'c.orders', body, { persistent: true }, e => e ? rej(e) : res()))));",
+          active: ['pub', 'chan', 'q'],
+          edges: ['pub-chan', 'chan-q'],
+          subs: { chan: '20,000 in flight' },
+        },
+        {
+          title: 'One ack frame covers about a thousand tags',
+          note: 'The queue persists messages in large batches and the broker sends one basic.ack with multiple = true for everything up to the last written tag. 60,000 messages over three runs: 47–64 ack frames, all multiple; amqplib resolves every covered callback.',
+          active: ['q', 'disk', 'ack'],
+          edges: ['q-disk', 'q-ack'],
+          subs: { disk: '✓ large batches', ack: '✓ 47–64 frames' },
+        },
+        {
+          title: 'Result',
+          note: '91,357–91,557 msg/s, the fastest measured. Cost: memory for the unconfirmed messages, and code that maps each nack to its message. Without confirms the loop "finished" faster (199,178–240,917 msg/s) but with up to 948 of 20,000 messages not yet in the queue.',
+          active: ['ack', 'pub'],
+          edges: ['ack-pub'],
+          subs: { pub: '≈ 91,500 msg/s' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Ack or nack: a full queue
+
+The broker nacks when it cannot take a message. A simple way to see it: a queue limited to 3 messages.
+
+<Flow
+  title="RabbitMQ: a length-limited queue acks or nacks depending on x-overflow"
+  height={300}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: 'm1 … m5', x: 10, y: 110, w: 140 },
+    { id: 'q', label: 'Queue, max 3', sub: 'x-max-length 3', x: 220, y: 110, w: 160 },
+    { id: 'ok', label: '✓ ack', sub: 'accepted', x: 450, y: 20, w: 150 },
+    { id: 'nack', label: '✗ nack', sub: 'rejected', x: 450, y: 120, w: 150 },
+    { id: 'head', label: '✗ Head dropped', sub: 'oldest removed', x: 450, y: 220, w: 150 },
+    { id: 'final', label: 'Queue contents', sub: 'after 5 publishes', x: 660, y: 120, w: 130 },
+  ]}
+  edges={[
+    { id: 'pub-q', from: 'pub', to: 'q', label: '5 msgs' },
+    { id: 'q-ok', from: 'q', to: 'ok' },
+    { id: 'q-nack', from: 'q', to: 'nack' },
+    { id: 'q-head', from: 'q', to: 'head' },
+    { id: 'ok-final', from: 'ok', to: 'final', quiet: true },
+    { id: 'head-final', from: 'head', to: 'final', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'x-overflow: reject-publish',
+      path: 'm1–m3 ✓ ack · m4, m5 ✗ nack (queue full) → queue holds m1–m3',
+      summary: 'The publisher learns which messages were refused and can retry them later.',
+      subs: { q: 'reject-publish, 0/3' },
+      steps: [
+        {
+          title: 'The first three fit',
+          note: 'm1, m2, m3 are enqueued (persistent). The queue is now at its limit of 3.',
+          code: "await ch.assertQueue('n.limited', { durable: true, arguments: { 'x-max-length': 3, 'x-overflow': 'reject-publish' } });",
+          active: ['pub', 'q', 'ok'],
+          edges: ['pub-q', 'q-ok'],
+          subs: { q: 'reject-publish, 3/3', ok: '✓ tags 1–3' },
+        },
+        {
+          title: 'm4 and m5 are refused',
+          note: 'Logged at 4 ms: basic.nack delivery-tag=4 multiple=false, basic.nack delivery-tag=5 multiple=false, then basic.ack delivery-tag=3 multiple=true for 1–3. The nacks arrived before the ack of the earlier tags: confirms are not guaranteed in publish order. Callback results: ack, ack, ack, nack, nack; depth 3.',
+          active: ['q', 'nack', 'ok', 'final'],
+          edges: ['q-nack', 'ok-final'],
+          subs: { nack: '✗ tags 4, 5', final: 'm1, m2, m3' },
+        },
+      ],
+    },
+    {
+      title: 'x-overflow: drop-head (the default)',
+      path: 'm1–m5 ✓ all acked · m1, m2 ✗ dropped from the head → queue holds m3–m5',
+      summary: 'Every publish is acked; the oldest messages disappear without a signal to anyone.',
+      subs: { q: 'drop-head, 0/3' },
+      steps: [
+        {
+          title: 'Five publishes, five acks',
+          note: 'With the default overflow behaviour the queue accepts every new message and acks it. Callback results: ack × 5.',
+          code: "await ch.assertQueue('n.drophead', { durable: true, arguments: { 'x-max-length': 3 } });",
+          active: ['pub', 'q', 'ok'],
+          edges: ['pub-q', 'q-ok'],
+          subs: { ok: '✓ tags 6–10, all', q: 'drop-head, 3/3' },
+        },
+        {
+          title: 'The oldest two are gone',
+          note: 'To stay at 3, the queue dropped m1 and m2 from its head. Depth 3, and the first message left was m3. Nobody is told; with a dead-letter exchange the dropped messages could be kept (Session 5).',
+          active: ['q', 'head', 'final'],
+          edges: ['q-head', 'head-final'],
+          subs: { head: '✗ m1, m2 dropped', final: 'm3, m4, m5' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Writing a publisher that uses confirms
+
+| Rule | Why |
+|---|---|
+| Keep each unconfirmed message until its ack | On nack, channel close or connection loss, everything unconfirmed must be resent or recorded |
+| Handle `multiple = true` | One frame confirms many tags; amqplib does this for you, raw clients must not assume one frame per message |
+| Expect confirms out of order across ack and nack | Measured: nack 4, nack 5 arrived before ack (multiple) 3 |
+| Resending means duplicates are possible | If the connection drops after the broker stored a message but before the ack arrived, the resend is a second copy; consumers must be idempotent (Session 3) |
+| An ack does not mean "routed to a queue" | Unroutable messages are acked too (Session 1, Concept 4); use `mandatory` or an alternate exchange |
+
+## Real-world scenario: an order importer that lost 4% at peak
+
+A brand's order importer pulls orders from the Lazada API every minute and publishes them to RabbitMQ in a tight loop, then marks them "imported" in its database. During an 11.11 peak the broker restarted for a memory alarm, and 4% of that minute's orders never arrived, although the importer had marked them imported: the loop had returned while part of the batch was still in the client's socket buffer and the broker's memory (in the lab, up to 948 of 20,000). With async confirms the importer marks an order imported only in its confirm callback; on a nack or a closed channel the order stays "pending" and is re-published on the next run. Measured cost of that safety on this hardware: about 91,500 msg/s instead of an illusory 200,000.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | For persistent messages, the ack follows the write to the segment files |
+| Concept 3 | `mandatory` returns arrive before the ack for the same message |
+| Concept 4 | Transactions are the older, synchronous alternative to confirms |
+| [Session 3 lab](/blogs/message-queues/rabbitmq/session-3-consuming/lab) | Consumer acks are a different mechanism on the other side of the queue |
+
+## Key takeaways
+
+1. Without confirms the publisher cannot know what the broker has: the measured loop returned with up to 948 of 20,000 messages not yet queued.
+2. On a confirm channel every publish gets a delivery tag and an ack or nack; one frame can confirm many tags (`multiple`).
+3. Waiting per message: 2,499–3,493 msg/s; per batch of 100: 55,574–72,341 msg/s; fully async: about 91,500 msg/s.
+4. A full queue with `reject-publish` nacks; the default `drop-head` acks and drops the oldest messages.
+5. Keep unconfirmed messages until confirmed, and expect duplicates when you resend.
+
+## Check questions
+
+1. Why did the fire-and-forget loop report 199,178 msg/s while only 19,052 of 20,000 messages were in the queue?
+2. Explain why one-by-one confirms are so slow, and estimate the ceiling with a 1 ms network round trip.
+3. 60,000 async publishes produced only 47–64 ack frames. How can the publisher still know that each message was confirmed?
+4. A batch of 100 got one nack. What must the publisher do, and what is the risk of resending the whole batch?
+5. Compare what the publisher learns from `reject-publish` and from `drop-head` when the queue is full.
+6. Can a message be acked and still lost? Give two cases from Sessions 1 and 2.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-2-publishing/concept-2-publisher-confirms/answers">Worked answers to Q1–Q6</DeepDive>
