@@ -1,0 +1,333 @@
+---
+title: "Concept 1: Soft delete"
+description: "Marking rows deleted instead of deleting them breaks every unique constraint and every query that forgets the filter. Re-listing a soft-deleted SKU failed with a duplicate key in all three engines until the uniqueness rule covered only live rows: a partial unique index in PostgreSQL and MongoDB, a generated 1-or-NULL column in MySQL. A lookup that forgot deleted_at IS NULL could not use the partial index: 7.59 ms and 2,596 buffers instead of 0.009 ms and 4."
+type: "concept"
+tags: ["schema-design", "soft-delete", "unique-constraints", "partial-index", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/indexes-partial.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/create-table-generated-columns.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/create-index.html#create-index-unique"
+  - "https://www.mongodb.com/docs/manual/core/index-partial/"
+---
+
+<Tldr>
+A soft delete sets `deleted_at` instead of removing the row, so the row still takes part in every **unique constraint** and every **query**. In the lab (300,000 listings, 30% soft-deleted), a seller who deleted `SKU-000010` on Shopee and listed it again got a **duplicate key** error in PostgreSQL, MySQL and MongoDB. The fix is to make uniqueness apply to live rows only: a **partial unique index** (`WHERE deleted_at IS NULL`) in PostgreSQL, a partial index with `partialFilterExpression: { deleted_at: null }` in MongoDB, and in MySQL, which has no partial indexes, a generated column that is 1 for live rows and NULL for deleted ones. Adding `deleted_at` to the key is **not** a fix: MySQL accepted two live copies, because NULLs never collide. The partial index is also smaller (8.3 MB instead of 12 MB in PostgreSQL), but only queries that repeat its filter can use it: forgetting `deleted_at IS NULL` turned a 0.009 ms lookup into a 7.59 ms sequential scan, and also returned deleted listings.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Hard delete | `DELETE`: the row is gone; foreign keys and history can no longer see it |
+| Soft delete | `UPDATE … SET deleted_at = now()`: the row stays, readers must skip it |
+| Live row | A row with `deleted_at IS NULL` |
+| Partial index | An index over the rows that match a predicate only (PostgreSQL `WHERE`, MongoDB `partialFilterExpression`) |
+| **✓ Accepted** / **✗ Duplicate** | The unique index lets the new row in / rejects it |
+
+The lab table is `listings(id, marketplace, shop_sku, product_id, price_vnd, deleted_at)`: 100,000 seller SKUs on each of Shopee, TikTok Shop and Lazada, about 30% soft-deleted (seed in the [lab](/blogs/databases/schema-design/session-7-history-and-audit/lab)). The business rule is "one **live** listing per marketplace and SKU". A deleted listing may be listed again.
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: re-listing a soft-deleted SKU"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Seller app', sub: 'shopee, SKU-000010', x: 20, y: 20, w: 190 },
+    { id: 'heap', label: 'listings heap', sub: '300,000 rows', x: 290, y: 20, w: 200 },
+    { id: 'idx', label: 'Unique index', sub: '(marketplace, shop_sku)', x: 570, y: 20, w: 210 },
+    { id: 'scan', label: '✗ Seq scan', sub: 'index not usable', x: 240, y: 200, w: 180 },
+    { id: 'ok', label: '✓ Accepted', sub: 'new live row', x: 460, y: 200, w: 150 },
+    { id: 'dup', label: '✗ Duplicate', sub: 'key exists', x: 630, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'app-heap', from: 'app', to: 'heap', label: 'write' },
+    { id: 'heap-idx', from: 'heap', to: 'idx', label: 'key' },
+    { id: 'idx-ok', from: 'idx', to: 'ok' },
+    { id: 'idx-dup', from: 'idx', to: 'dup' },
+    { id: 'heap-scan', from: 'heap', to: 'scan' },
+  ]}
+  cases={[
+    {
+      title: 'Unique index over all rows',
+      path: 'UPDATE deleted_at ✓ → INSERT same SKU → unique index (all rows) ✗ duplicate key',
+      summary: 'The deleted row still owns the key.',
+      subs: { idx: 'all rows, incl. deleted' },
+      steps: [
+        {
+          title: 'Soft-delete the listing',
+          note: 'Row 31 (shopee, SKU-000010) gets deleted_at = now(). The heap row stays, and so does its entry in the unique index.',
+          code: "UPDATE listings SET deleted_at = now()\nWHERE marketplace = 'shopee' AND shop_sku = 'SKU-000010';",
+          active: ['app', 'heap', 'idx'],
+          edges: ['app-heap', 'heap-idx'],
+          subs: { heap: 'row 31 deleted_at set' },
+        },
+        {
+          title: 'List it again',
+          note: 'The INSERT checks the unique index, finds row 31\'s key, and fails: ERROR: duplicate key value violates unique constraint "listings_mkt_sku_all". DETAIL: Key (marketplace, shop_sku)=(shopee, SKU-000010) already exists.',
+          code: "INSERT INTO listings (marketplace, shop_sku, product_id, price_vnd)\nVALUES ('shopee', 'SKU-000010', 11, 199000);",
+          active: ['app', 'heap', 'idx', 'dup'],
+          edges: ['app-heap', 'heap-idx', 'idx-dup'],
+          subs: { dup: 'row 31 owns the key' },
+        },
+      ],
+    },
+    {
+      title: 'Partial unique index on live rows',
+      path: 'INSERT → partial index (live rows only) ✓ accepted → second live INSERT ✗ duplicate',
+      summary: 'Deleted rows leave the index, so the rule becomes "one live listing".',
+      subs: { idx: 'WHERE deleted_at IS NULL' },
+      steps: [
+        {
+          title: 'Index only the live rows',
+          note: 'The partial index holds about 210,000 entries instead of 300,000: 8,344 kB against 12 MB for the same columns over all rows.',
+          code: "CREATE UNIQUE INDEX listings_mkt_sku_live ON listings (marketplace, shop_sku)\nWHERE deleted_at IS NULL;",
+          active: ['heap', 'idx'],
+          edges: ['heap-idx'],
+          subs: { idx: '8,344 kB, live only' },
+        },
+        {
+          title: 'Re-list: accepted',
+          note: 'Row 31 is not in the index, so the new row (id 300002) goes in. Id 300001 was used up by the failed INSERT: a failed insert still consumes an identity value.',
+          active: ['app', 'heap', 'idx', 'ok'],
+          edges: ['app-heap', 'heap-idx', 'idx-ok'],
+          subs: { ok: 'id 300002' },
+        },
+        {
+          title: 'A second live copy: rejected',
+          note: 'Another INSERT of the same SKU while 300002 is live fails with duplicate key value violates unique constraint "listings_mkt_sku_live". The rule holds for live rows.',
+          active: ['app', 'heap', 'idx', 'dup'],
+          edges: ['app-heap', 'heap-idx', 'idx-dup'],
+          subs: { dup: '300002 is live' },
+        },
+      ],
+    },
+    {
+      title: 'A query that forgets the filter',
+      path: 'WHERE marketplace AND shop_sku (no deleted_at filter) → partial index ✗ not usable → seq scan of 300,000 rows',
+      summary: 'The planner can use a partial index only when the query implies its predicate.',
+      steps: [
+        {
+          title: 'With the filter',
+          note: 'Index Scan using listings_mkt_sku_live: 4 buffers, 0.009 ms (best of 3).',
+          code: "SELECT * FROM listings\nWHERE marketplace = 'shopee' AND shop_sku = 'SKU-000011' AND deleted_at IS NULL;",
+          active: ['app', 'idx', 'ok'],
+          edges: ['idx-ok'],
+          subs: { ok: '1 row, 4 buffers' },
+        },
+        {
+          title: 'Without the filter',
+          note: 'The index does not contain deleted rows, so it cannot answer a query that may want them. Parallel Seq Scan: 2,596 buffers, 7.59 ms (best of 3), about 800 times slower, and it would also return deleted rows.',
+          code: "SELECT * FROM listings\nWHERE marketplace = 'shopee' AND shop_sku = 'SKU-000011';",
+          active: ['app', 'heap', 'scan'],
+          edges: ['heap-scan'],
+          subs: { scan: '2,596 buffers, 7.59 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MySQL InnoDB
+
+MySQL has no partial indexes. Two common attempts behave very differently.
+
+<Flow
+  title="MySQL: making uniqueness ignore deleted rows"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Seller app', sub: 'shopee, SKU-000010', x: 20, y: 20, w: 190 },
+    { id: 'tbl', label: 'listings (InnoDB)', sub: 'clustered on id', x: 290, y: 20, w: 200 },
+    { id: 'uk', label: 'Unique key', sub: 'secondary index', x: 570, y: 20, w: 210 },
+    { id: 'ok', label: '✓ Accepted', sub: 'new row', x: 460, y: 200, w: 150 },
+    { id: 'dup', label: '✗ Duplicate', sub: 'error 1062', x: 630, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'app-tbl', from: 'app', to: 'tbl', label: 'write' },
+    { id: 'tbl-uk', from: 'tbl', to: 'uk', label: 'key' },
+    { id: 'uk-ok', from: 'uk', to: 'ok' },
+    { id: 'uk-dup', from: 'uk', to: 'dup' },
+  ]}
+  cases={[
+    {
+      title: 'deleted_at inside the key',
+      path: 'UNIQUE (marketplace, shop_sku, deleted_at) → two live INSERTs ✓ ✓ → two live copies',
+      summary: 'NULL is never equal to NULL, so live rows never collide.',
+      subs: { uk: '(mkt, sku, deleted_at)' },
+      steps: [
+        {
+          title: 'Soft-delete, then insert twice',
+          note: 'Row 31 gets deleted_at. Both INSERTs of the same SKU succeed: their keys are (shopee, SKU-000010, NULL), and a unique index allows any number of NULLs. Result: rows 327676 and 327677, both live.',
+          code: "ALTER TABLE listings ADD UNIQUE KEY uq_mkt_sku_del (marketplace, shop_sku, deleted_at);\n-- soft delete row 31, then the same INSERT twice: both succeed",
+          active: ['app', 'tbl', 'uk', 'ok'],
+          edges: ['app-tbl', 'tbl-uk', 'uk-ok'],
+          subs: { ok: '2 live copies' },
+        },
+      ],
+    },
+    {
+      title: 'Generated 1-or-NULL column',
+      path: 'live = IF(deleted_at IS NULL, 1, NULL) → UNIQUE (marketplace, shop_sku, live) → second live ✗ → after soft delete ✓',
+      summary: 'Live rows share the value 1 and collide; deleted rows get NULL and drop out of the rule.',
+      subs: { uk: '(mkt, sku, live)' },
+      steps: [
+        {
+          title: 'Add the column and key',
+          note: 'A VIRTUAL generated column costs no row storage; the unique key materialises it. The key still contains every row, deleted or not: 11,824 kB.',
+          code: "ALTER TABLE listings\n  ADD COLUMN live TINYINT AS (IF(deleted_at IS NULL, 1, NULL)) VIRTUAL,\n  ADD UNIQUE KEY uq_mkt_sku_live (marketplace, shop_sku, live);",
+          active: ['tbl', 'uk'],
+          edges: ['tbl-uk'],
+          subs: { uk: '11,824 kB, all rows' },
+        },
+        {
+          title: 'A second live copy: rejected',
+          note: "ERROR 1062 (23000): Duplicate entry 'shopee-SKU-000010-1' for key 'listings.uq_mkt_sku_live'.",
+          active: ['app', 'tbl', 'uk', 'dup'],
+          edges: ['app-tbl', 'tbl-uk', 'uk-dup'],
+          subs: { dup: "'shopee-SKU-000010-1'" },
+        },
+        {
+          title: 'Soft-delete, then re-list: accepted',
+          note: 'After the live row gets deleted_at, its live value becomes NULL and the INSERT succeeds (row 327679).',
+          active: ['app', 'tbl', 'uk', 'ok'],
+          edges: ['app-tbl', 'tbl-uk', 'uk-ok'],
+          subs: { ok: 'row 327679' },
+        },
+      ],
+    },
+  ]}
+/>
+
+The gaps in the ids (327676 after 300,000 rows) come from InnoDB reserving auto-increment values in blocks during the bulk `INSERT … SELECT`, not from soft deletes.
+
+## MongoDB
+
+<Flow
+  title="MongoDB: partial unique index on live documents"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Seller app', sub: 'shopee, SKU-000010', x: 20, y: 20, w: 190 },
+    { id: 'coll', label: 'listings', sub: '300,000 documents', x: 290, y: 20, w: 200 },
+    { id: 'idx', label: 'Partial unique index', sub: '{ deleted_at: null }', x: 570, y: 20, w: 210 },
+    { id: 'scan', label: '✗ COLLSCAN', sub: 'index not usable', x: 240, y: 200, w: 180 },
+    { id: 'ok', label: '✓ Accepted', sub: 'new document', x: 460, y: 200, w: 150 },
+    { id: 'dup', label: '✗ E11000', sub: 'duplicate key', x: 630, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'app-coll', from: 'app', to: 'coll', label: 'write' },
+    { id: 'coll-idx', from: 'coll', to: 'idx', label: 'key' },
+    { id: 'idx-ok', from: 'idx', to: 'ok' },
+    { id: 'idx-dup', from: 'idx', to: 'dup' },
+    { id: 'coll-scan', from: 'coll', to: 'scan' },
+  ]}
+  cases={[
+    {
+      title: 'Re-list after soft delete',
+      path: 'updateOne $set deleted_at ✓ → insertOne → partial index ✓ accepted → second live insert ✗ E11000',
+      summary: 'Documents with a deleted_at date leave the index.',
+      steps: [
+        {
+          title: 'Create the index',
+          note: '{ deleted_at: null } matches documents where the field is missing or null, and MongoDB 8.0 accepted it as a partial filter. { deleted_at: { $exists: false } } was rejected: "Expression not supported in partial index: $not".',
+          code: "db.listings.createIndex({ marketplace: 1, shop_sku: 1 },\n  { unique: true, partialFilterExpression: { deleted_at: null } })",
+          active: ['coll', 'idx'],
+          edges: ['coll-idx'],
+          subs: { idx: '2.51 MB (full: 3.62 MB)' },
+        },
+        {
+          title: 'Soft-delete and re-list: accepted',
+          note: 'updateOne set deleted_at on document 31 (matchedCount 1). insertOne of _id 300001 with the same marketplace and SKU succeeded.',
+          active: ['app', 'coll', 'idx', 'ok'],
+          edges: ['app-coll', 'coll-idx', 'idx-ok'],
+          subs: { ok: '_id 300001' },
+        },
+        {
+          title: 'A second live copy: rejected',
+          note: 'E11000 duplicate key error collection: sd78.listings index: marketplace_1_shop_sku_1 dup key: { marketplace: "shopee", shop_sku: "SKU-000010" }. The same error came back for a document with deleted_at: null written explicitly.',
+          active: ['app', 'coll', 'idx', 'dup'],
+          edges: ['app-coll', 'coll-idx', 'idx-dup'],
+          subs: { dup: 'E11000' },
+        },
+      ],
+    },
+    {
+      title: 'A query that forgets the filter',
+      path: 'find({ marketplace, shop_sku }) without deleted_at → partial index ✗ → COLLSCAN of 300,001 documents',
+      summary: 'Same rule as PostgreSQL: the query must imply the partial filter.',
+      steps: [
+        {
+          title: 'With and without deleted_at: null',
+          note: 'With the filter: IXSCAN, 1 key, 1 document, 0 ms. Without it: COLLSCAN, 300,001 documents examined, 59 ms (best of 3).',
+          code: "db.listings.find({ marketplace: 'shopee', shop_sku: 'SKU-000011', deleted_at: null })   // IXSCAN\ndb.listings.find({ marketplace: 'shopee', shop_sku: 'SKU-000011' })                     // COLLSCAN",
+          active: ['app', 'coll', 'scan', 'idx', 'ok'],
+          edges: ['coll-scan', 'idx-ok'],
+          subs: { scan: '300,001 docs, 59 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Unique over all rows, re-list after soft delete | ✗ duplicate key | ✗ duplicate entry | ✗ E11000 |
+| `deleted_at` added to the key | ✗ **two live copies accepted** (fixed by `NULLS NOT DISTINCT`) | ✗ **two live copies accepted** | — |
+| Live-only uniqueness | partial unique index | generated `live` column (1 or NULL) | partial index `{ deleted_at: null }` |
+| Index size, live-only vs all rows | 8,344 kB vs 12 MB | 11,824 kB (always all rows) | 2.51 MB vs 3.62 MB |
+| Lookup with the filter / without | 0.009 ms / 7.59 ms (seq scan) | uses the key either way | 0 ms / 59 ms (COLLSCAN) |
+
+## Every query pays
+
+A soft-deleted row is still a row. Every reader must exclude it: the product page, search, the stock sync job, the marketplace feed, reports, and every join. In the PostgreSQL lab data, product 42 has 15 listings of which 8 are live; a query that forgets the filter shows 7 deleted listings to the buyer. The usual defences:
+
+| Defence | What it does | Limit |
+|---|---|---|
+| View `live_listings AS SELECT … WHERE deleted_at IS NULL` | Readers query the view | Writers and ad-hoc queries still see the table |
+| ORM default scope | Adds the filter to generated SQL | Raw SQL, reports and other services bypass it |
+| Row-level security (PostgreSQL) | The database adds the filter for a role | Owner and superuser bypass it unless forced |
+| Move deleted rows to `listings_deleted` | The live table holds live rows only | A delete becomes a move; foreign keys must point elsewhere |
+
+Soft delete also changes what foreign keys mean: `ON DELETE CASCADE` never fires, so order lines keep pointing at a deleted listing. For orders that is usually what you want (the sale happened); for child rows that should disappear with the parent, the application must cascade itself.
+
+<Pitfall>
+Do not reach for `UNIQUE (marketplace, shop_sku, deleted_at)`. It looks right, passes a quick test (re-listing after a delete works), and silently allows any number of live duplicates, because every live row has `deleted_at = NULL` and NULLs never collide in a unique index. The lab reproduced it in PostgreSQL (two live rows accepted) as well as MySQL. PostgreSQL 15+ can declare the constraint `UNIQUE NULLS NOT DISTINCT (marketplace, shop_sku, deleted_at)`: the second live copy then failed with `Key (marketplace, shop_sku, deleted_at)=(shopee, SKU-000010, null) already exists`, while re-listing after a delete worked. It still indexes every deleted row; the partial index states the rule directly: one **live** row.
+</Pitfall>
+
+## Real-world scenario: the SKU that cannot come back
+
+A seller deletes 2,000 Lazada listings before a supplier change and re-imports the same SKU codes a month later. The import fails on every row with a duplicate key. Support "fixes" it by changing the unique key to include `deleted_at`. The import passes, and so does next week's double-click on "Publish": 40 SKUs now have two live listings each, and the stock sync pushes the same quantity to both, overselling.
+
+| Fix | Effect |
+|---|---|
+| PostgreSQL: unique index `WHERE deleted_at IS NULL` | Re-import works, duplicates still rejected |
+| MySQL: generated `live` column in the unique key | Same rule, index still holds deleted rows |
+| Queries through a `live_listings` view | Deleted listings stop leaking into the feed |
+| Archive table for listings deleted more than 90 days ago | The live table and its indexes stop growing with dead listings |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Indexing Session 5, Concept 3](/blogs/databases/indexing/session-5-covering-partial-expression/concept-3-partial-indexes) | How the planner decides a partial index applies |
+| [Indexing Session 5, Concept 5](/blogs/databases/indexing/session-5-covering-partial-expression/concept-5-unique-indexes) | NULL handling in unique indexes per engine |
+| Concept 2 | Audit tables: keep the history without keeping dead rows in the live table |
+
+## Key takeaways
+
+1. A soft-deleted row still takes part in unique constraints and in every query.
+2. Make uniqueness apply to live rows: a partial unique index (PostgreSQL, MongoDB) or a generated 1-or-NULL column (MySQL).
+3. `deleted_at` in the unique key allows unlimited live duplicates, because NULLs never collide.
+4. A partial index helps only queries that repeat its filter; without it the lookup fell back to a full scan (7.59 ms vs 0.009 ms, 59 ms vs 0 ms).
+5. Decide where the filter lives (view, scope, RLS, archive table) so readers cannot forget it.
+
+## Check questions
+
+1. Why does re-listing a soft-deleted SKU fail with a plain unique index, and what exactly does the partial index change?
+2. Why did MySQL accept two live copies with `UNIQUE (marketplace, shop_sku, deleted_at)`?
+3. Explain why the query without `deleted_at IS NULL` could not use `listings_mkt_sku_live`.
+4. The `live` column in MySQL is VIRTUAL. Where is its value stored, and why does the unique key still contain deleted rows?
+5. Give one case where moving deleted rows to an archive table is better than a `deleted_at` column, and one where it is worse.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-7-history-and-audit/concept-1-soft-delete/answers">Worked answers to Q1–Q5</DeepDive>

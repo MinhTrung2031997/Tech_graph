@@ -1,0 +1,556 @@
+---
+title: "Lab and session quiz: History and audit"
+description: "Seed 300,000 listings with soft deletes, a 1,000,000-row stock ledger, 200,000 price periods and a sales fact table in PostgreSQL, MySQL and MongoDB. Break unique constraints with soft deletes and fix them per engine, time audit triggers, enforce non-overlapping price periods (exclusion constraint, trigger, guarded $push) under two concurrent writers, make a ledger append-only, and watch a type 1 dimension rewrite last month's report."
+type: "how-to"
+tags: ["schema-design", "soft-delete", "audit", "temporal", "ledger", "scd", "postgresql", "mysql", "mongodb", "lab"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/indexes-partial.html"
+  - "https://www.postgresql.org/docs/17/ddl-constraints.html#DDL-CONSTRAINTS-EXCLUSION"
+  - "https://www.postgresql.org/docs/17/btree-gist.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/trigger-syntax.html"
+  - "https://www.mongodb.com/docs/manual/core/index-partial/"
+---
+
+<Tldr>
+Uses the shared lab containers: PostgreSQL 17 `idx-pg`, MySQL 8.4 `idx-mysql`, MongoDB 8.0 `idx-mongo` (standalone), database `sd`. This session creates its own tables; it does not need the Session 1 seed. Every seed below is deterministic, so your counts should match the quoted ones exactly; timings were taken on a shared laptop (best of 3, or medians of 5–9 interleaved runs, as stated) and will differ. Several exercises need **two terminals**. The quoted results come from the same steps run in another database on the same servers.
+</Tldr>
+
+## Setup
+
+```bash
+alias pg='docker exec -it idx-pg psql -U postgres -d sd'
+alias my='docker exec -it idx-mysql mysql -uroot -plab sd'
+# MongoDB: save a script as file.js, then
+#   docker cp file.js idx-mongo:/tmp/ && docker exec idx-mongo mongosh --quiet sd /tmp/file.js
+alias mg='docker exec -it idx-mongo mongosh --quiet sd'
+```
+
+## Exercise 1: Soft delete and unique constraints (Concept 1)
+
+**PostgreSQL seed.** 100,000 SKUs on three marketplaces; about 30% soft-deleted, chosen by a hash of the row number.
+
+```sql
+-- pg
+CREATE TABLE listings (
+  id          bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  marketplace text   NOT NULL,              -- 'shopee' | 'tiktok' | 'lazada'
+  shop_sku    text   NOT NULL,              -- the seller's SKU code on that marketplace
+  product_id  int    NOT NULL,
+  price_vnd   bigint NOT NULL,
+  deleted_at  timestamptz                   -- NULL = live listing
+);
+INSERT INTO listings (marketplace, shop_sku, product_id, price_vnd, deleted_at)
+SELECT (ARRAY['shopee','tiktok','lazada'])[1 + g % 3],
+       'SKU-' || lpad((g / 3)::text, 6, '0'),
+       1 + (g / 3) % 20000,
+       10000 * (10 + g % 500),
+       CASE WHEN abs(hashint4(g)) % 10 < 3
+            THEN timestamptz '2026-01-01' + (g % 300) * interval '1 day' END
+FROM generate_series(0, 299999) AS g;
+VACUUM ANALYZE listings;
+SELECT marketplace, count(*), count(deleted_at) AS deleted FROM listings GROUP BY 1;
+```
+
+Lab: 100,000 per marketplace; deleted 29,900 (lazada), 30,158 (shopee), 30,070 (tiktok). Row 31 is (shopee, SKU-000010), live.
+
+**a. Plain unique index, then the partial one.**
+
+```sql
+-- pg
+CREATE UNIQUE INDEX listings_mkt_sku_all ON listings (marketplace, shop_sku);
+UPDATE listings SET deleted_at = now() WHERE marketplace = 'shopee' AND shop_sku = 'SKU-000010';
+INSERT INTO listings (marketplace, shop_sku, product_id, price_vnd) VALUES ('shopee', 'SKU-000010', 11, 199000);
+DROP INDEX listings_mkt_sku_all;
+CREATE UNIQUE INDEX listings_mkt_sku_live ON listings (marketplace, shop_sku) WHERE deleted_at IS NULL;
+INSERT INTO listings (marketplace, shop_sku, product_id, price_vnd) VALUES ('shopee', 'SKU-000010', 11, 199000);
+INSERT INTO listings (marketplace, shop_sku, product_id, price_vnd) VALUES ('shopee', 'SKU-000010', 11, 205000);
+SELECT id, deleted_at IS NOT NULL AS deleted FROM listings
+WHERE marketplace = 'shopee' AND shop_sku = 'SKU-000010' ORDER BY id;
+-- size against the same columns over all rows
+CREATE INDEX tmp_full ON listings (marketplace, shop_sku);
+SELECT relname, pg_size_pretty(pg_relation_size(oid)) FROM pg_class
+WHERE relname IN ('tmp_full', 'listings_mkt_sku_live');
+DROP INDEX tmp_full;
+```
+
+Lab: the first INSERT fails with `duplicate key value violates unique constraint "listings_mkt_sku_all"`; with the partial index the re-list succeeds (id 300002, because the failed insert consumed 300001) and the second live copy fails on `listings_mkt_sku_live`. Sizes: 8,344 kB partial, 12 MB full.
+
+**b. The filter decides the plan.** Run each three times:
+
+```sql
+-- pg
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT * FROM listings WHERE marketplace = 'shopee' AND shop_sku = 'SKU-000011' AND deleted_at IS NULL;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT * FROM listings WHERE marketplace = 'shopee' AND shop_sku = 'SKU-000011';
+SELECT count(*) AS all_rows, count(*) FILTER (WHERE deleted_at IS NULL) AS live FROM listings WHERE product_id = 42;
+```
+
+Lab: Index Scan, 4 buffers, best 0.009 ms; Parallel Seq Scan, 2,596 buffers, best 7.59 ms. Product 42: 15 listings, 8 live.
+
+**c. NULLs in the key.** In a scratch table, add `deleted_at` to a unique constraint and insert the same live key twice; then repeat with `UNIQUE NULLS NOT DISTINCT (marketplace, shop_sku, deleted_at)`. Lab: plain constraint accepted both live rows; `NULLS NOT DISTINCT` rejected the second with `Key (marketplace, shop_sku, deleted_at)=(shopee, SKU-000010, null) already exists` and still allowed a re-list after a soft delete.
+
+**MySQL seed and fixes.**
+
+```sql
+-- my
+CREATE TABLE listings (
+  id          BIGINT AUTO_INCREMENT PRIMARY KEY,
+  marketplace VARCHAR(10) NOT NULL,
+  shop_sku    VARCHAR(20) NOT NULL,
+  product_id  INT         NOT NULL,
+  price_vnd   BIGINT      NOT NULL,
+  deleted_at  DATETIME(6) NULL
+);
+SET SESSION cte_max_recursion_depth = 1000000;
+INSERT INTO listings (marketplace, shop_sku, product_id, price_vnd, deleted_at)
+WITH RECURSIVE seq(g) AS (SELECT 0 UNION ALL SELECT g + 1 FROM seq WHERE g < 299999)
+SELECT ELT(1 + g % 3, 'shopee', 'tiktok', 'lazada'),
+       CONCAT('SKU-', LPAD(g DIV 3, 6, '0')),
+       1 + (g DIV 3) % 20000,
+       10000 * (10 + g % 500),
+       IF(CRC32(g) % 10 < 3, TIMESTAMP '2026-01-01 00:00:00' + INTERVAL (g % 300) DAY, NULL)
+FROM seq;
+ANALYZE TABLE listings;
+-- Attempt: deleted_at inside the unique key
+ALTER TABLE listings ADD UNIQUE KEY uq_mkt_sku_del (marketplace, shop_sku, deleted_at);
+UPDATE listings SET deleted_at = NOW(6) WHERE marketplace = 'shopee' AND shop_sku = 'SKU-000010';
+INSERT INTO listings (marketplace, shop_sku, product_id, price_vnd) VALUES ('shopee', 'SKU-000010', 11, 199000);
+INSERT INTO listings (marketplace, shop_sku, product_id, price_vnd) VALUES ('shopee', 'SKU-000010', 11, 205000);
+SELECT id, deleted_at FROM listings WHERE marketplace = 'shopee' AND shop_sku = 'SKU-000010' ORDER BY id;
+-- Fix: a generated column that is 1 for live rows and NULL for deleted rows
+DELETE FROM listings WHERE marketplace = 'shopee' AND shop_sku = 'SKU-000010' AND deleted_at IS NULL ORDER BY id DESC LIMIT 1;
+ALTER TABLE listings DROP INDEX uq_mkt_sku_del,
+  ADD COLUMN live TINYINT AS (IF(deleted_at IS NULL, 1, NULL)) VIRTUAL,
+  ADD UNIQUE KEY uq_mkt_sku_live (marketplace, shop_sku, live);
+INSERT INTO listings (marketplace, shop_sku, product_id, price_vnd) VALUES ('shopee', 'SKU-000010', 11, 205000);
+UPDATE listings SET deleted_at = NOW(6) WHERE marketplace = 'shopee' AND shop_sku = 'SKU-000010' AND deleted_at IS NULL;
+INSERT INTO listings (marketplace, shop_sku, product_id, price_vnd) VALUES ('shopee', 'SKU-000010', 11, 205000);
+```
+
+Lab: deleted 29,978 / 29,892 / 29,875. With `deleted_at` in the key, both INSERTs succeed (two live rows, 327676 and 327677). After the fix, the INSERT while a live copy exists fails with `ERROR 1062 (23000): Duplicate entry 'shopee-SKU-000010-1' for key 'listings.uq_mkt_sku_live'`; after the soft delete it succeeds. `mysql.innodb_index_stats` size of `uq_mkt_sku_live`: 739 pages × 16 kB = 11,824 kB.
+
+**MongoDB seed and partial index** (`s7_listings.js`):
+
+```js
+// About 30% soft-deleted ((g * 7919) % 97 % 10 < 3).
+db.listings.drop();
+const mk = ['shopee', 'tiktok', 'lazada'];
+let batch = [];
+for (let g = 0; g < 300000; g++) {
+  const doc = { _id: g + 1, marketplace: mk[g % 3], shop_sku: 'SKU-' + String(Math.floor(g / 3)).padStart(6, '0'),
+                product_id: 1 + Math.floor(g / 3) % 20000, price_vnd: 10000 * (10 + g % 500) };
+  if (((g * 7919) % 97) % 10 < 3) doc.deleted_at = new Date(Date.UTC(2026, 0, 1 + g % 300));
+  batch.push(doc);
+  if (batch.length === 10000) { db.listings.insertMany(batch); batch = []; }
+}
+print(db.listings.countDocuments(), db.listings.countDocuments({ deleted_at: { $exists: true } }));
+db.listings.createIndex({ marketplace: 1, shop_sku: 1 }, { unique: true, partialFilterExpression: { deleted_at: null } });
+const t = (f) => { try { return JSON.stringify(f()); } catch (e) { return e.message; } };
+print(t(() => db.listings.updateOne({ marketplace: 'shopee', shop_sku: 'SKU-000010', deleted_at: null }, { $set: { deleted_at: new Date() } })));
+print(t(() => db.listings.insertOne({ _id: 300001, marketplace: 'shopee', shop_sku: 'SKU-000010', product_id: 11, price_vnd: 199000 })));
+print(t(() => db.listings.insertOne({ _id: 300002, marketplace: 'shopee', shop_sku: 'SKU-000010', product_id: 11, price_vnd: 205000 })));
+const ms = (q) => db.listings.find(q).explain('executionStats').executionStats;
+printjson([ms({ marketplace: 'shopee', shop_sku: 'SKU-000011', deleted_at: null }), ms({ marketplace: 'shopee', shop_sku: 'SKU-000011' })]
+  .map(s => [s.totalDocsExamined, s.executionTimeMillis]));
+```
+
+Lab: 300,000 documents, 92,785 deleted. Soft delete matched 1, the re-list succeeded, the second live insert failed with `E11000 duplicate key error … dup key: { marketplace: "shopee", shop_sku: "SKU-000010" }`. With the filter 1 document examined, 0 ms; without it 300,001 documents, 59 ms (best of 3). `{ deleted_at: { $exists: false } }` as the partial filter fails with `Expression not supported in partial index: $not`. Index sizes (`db.listings.stats().indexSizes`): 2.51 MB partial, 3.62 MB for the same keys on all documents.
+
+## Exercise 2: Audit triggers (Concept 2)
+
+**PostgreSQL.** History and audit tables, three trigger functions, four identical copies of 100,000 listings:
+
+```sql
+-- pg
+CREATE TABLE listing_price_history (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, listing_id bigint NOT NULL,
+  old_price bigint NOT NULL, new_price bigint NOT NULL,
+  changed_at timestamptz NOT NULL DEFAULT now(), changed_by text NOT NULL DEFAULT current_user);
+CREATE TABLE audit_log (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY, table_name text NOT NULL, op text NOT NULL,
+  row_id bigint NOT NULL, old_row jsonb, new_row jsonb, changed_at timestamptz NOT NULL DEFAULT now());
+CREATE FUNCTION trg_price_history() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF NEW.price_vnd IS DISTINCT FROM OLD.price_vnd THEN
+    INSERT INTO listing_price_history (listing_id, old_price, new_price) VALUES (OLD.id, OLD.price_vnd, NEW.price_vnd);
+  END IF;
+  RETURN NULL;
+END $$;
+CREATE FUNCTION trg_audit_row() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO audit_log (table_name, op, row_id, old_row, new_row)
+  VALUES (TG_TABLE_NAME, TG_OP, COALESCE(NEW.id, OLD.id),
+          CASE WHEN TG_OP <> 'INSERT' THEN to_jsonb(OLD) END,
+          CASE WHEN TG_OP <> 'DELETE' THEN to_jsonb(NEW) END);
+  RETURN NULL;
+END $$;
+CREATE FUNCTION trg_price_history_stmt() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  INSERT INTO listing_price_history (listing_id, old_price, new_price)
+  SELECT o.id, o.price_vnd, n.price_vnd FROM old_rows o JOIN new_rows n USING (id)
+  WHERE o.price_vnd IS DISTINCT FROM n.price_vnd;
+  RETURN NULL;
+END $$;
+CREATE TABLE l_none      (LIKE listings INCLUDING ALL);
+CREATE TABLE l_row_hist  (LIKE listings INCLUDING ALL);
+CREATE TABLE l_row_audit (LIKE listings INCLUDING ALL);
+CREATE TABLE l_stmt_hist (LIKE listings INCLUDING ALL);
+INSERT INTO l_none      OVERRIDING SYSTEM VALUE SELECT * FROM listings WHERE id <= 100000;
+INSERT INTO l_row_hist  OVERRIDING SYSTEM VALUE SELECT * FROM listings WHERE id <= 100000;
+INSERT INTO l_row_audit OVERRIDING SYSTEM VALUE SELECT * FROM listings WHERE id <= 100000;
+INSERT INTO l_stmt_hist OVERRIDING SYSTEM VALUE SELECT * FROM listings WHERE id <= 100000;
+VACUUM ANALYZE l_none, l_row_hist, l_row_audit, l_stmt_hist;
+CREATE TRIGGER t_hist  AFTER UPDATE ON l_row_hist  FOR EACH ROW EXECUTE FUNCTION trg_price_history();
+CREATE TRIGGER t_audit AFTER INSERT OR UPDATE OR DELETE ON l_row_audit FOR EACH ROW EXECUTE FUNCTION trg_audit_row();
+CREATE TRIGGER t_stmt  AFTER UPDATE ON l_stmt_hist REFERENCING OLD TABLE AS old_rows NEW TABLE AS new_rows
+  FOR EACH STATEMENT EXECUTE FUNCTION trg_price_history_stmt();
+```
+
+Time the four updates in rotating order, nine rounds, with a `VACUUM` of the table before each:
+
+```bash
+T=(l_none l_row_hist l_row_audit l_stmt_hist)
+for i in $(seq 1 9); do for k in 0 1 2 3; do
+  v=${T[$(( (k + i) % 4 ))]}
+  docker exec idx-pg psql -U postgres -d sd -Atqc "VACUUM $v;"
+  echo "$v $(docker exec idx-pg psql -U postgres -d sd -Atqc "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) UPDATE $v SET price_vnd = price_vnd + 1;" | grep Execution)"
+done; done
+```
+
+Lab medians (best): none 290 ms (252), row history 630 (518), jsonb audit 1,031 (924), statement history 571 (489). Bytes per row from `pg_total_relation_size` divided by row count: history 107, audit 434.
+
+Then the bypasses:
+
+```sql
+-- pg
+TRUNCATE listing_price_history;
+UPDATE l_row_hist SET price_vnd = price_vnd + 1 WHERE id = 31;
+SET session_replication_role = replica;
+UPDATE l_row_hist SET price_vnd = price_vnd + 1 WHERE id = 31;
+RESET session_replication_role;
+SELECT count(*) FROM listing_price_history;     -- 1
+CREATE TABLE price_sv (id int PRIMARY KEY, price_vnd bigint) WITH SYSTEM VERSIONING;   -- syntax error
+```
+
+**MySQL.** Same copies and triggers (`l_none`, `l_row_hist`, `l_row_audit` built from the first 100,000 listings); the triggers are in Concept 2. Time `UPDATE <copy> SET price_vnd = price_vnd + 1` with `SET @t0 = SYSDATE(6)` before and `TIMESTAMPDIFF(MICROSECOND, @t0, SYSDATE(6))` after, seven interleaved rounds. Lab medians (best): none 408 ms (278), history 1,405 (1,005), JSON audit 2,294 (1,693). `CREATE TABLE … WITH SYSTEM VERSIONING` fails with ERROR 1064.
+
+**MongoDB** (`s7_audit.js`):
+
+```js
+try { db.listings.watch().tryNext(); } catch (e) { print('watch:', e.code, e.message); }
+db.listing_price_history.drop();
+const N = 5000;
+const plain = (base) => { for (let i = 0; i < N; i++) db.listings.updateOne({ _id: base + i }, { $inc: { price_vnd: 1 } }); };
+const withHistory = (base) => {
+  for (let i = 0; i < N; i++) {
+    const before = db.listings.findOneAndUpdate({ _id: base + i }, { $inc: { price_vnd: 1 } },
+      { projection: { price_vnd: 1 }, returnDocument: 'before' });
+    db.listing_price_history.insertOne({ listing_id: base + i, old_price: before.price_vnd,
+      new_price: before.price_vnd + 1, changed_at: new Date() });
+  }
+};
+const res = { plain: [], history: [] };
+for (let r = 0; r < 7; r++) for (const v of (r % 2 ? ['plain', 'history'] : ['history', 'plain'])) {
+  const t0 = Date.now(); v === 'plain' ? plain(1) : withHistory(100001); res[v].push(Date.now() - t0);
+}
+for (const k in res) print(k, JSON.stringify(res[k].sort((a, b) => a - b)));
+print('bytes per history doc', db.listing_price_history.stats().avgObjSize);
+```
+
+Lab: `watch: 40573 The $changeStream stage is only supported on replica sets`; plain median 1,305 ms (best 940), with history 2,621 ms (best 2,487); 88 bytes per history document.
+
+## Exercise 3: Non-overlapping price periods (Concept 3)
+
+**PostgreSQL.**
+
+```sql
+-- pg
+CREATE EXTENSION IF NOT EXISTS btree_gist;
+CREATE TABLE listing_prices (
+  listing_id bigint    NOT NULL,
+  price_vnd  bigint    NOT NULL,
+  valid      tstzrange NOT NULL,                        -- half-open [from, to)
+  EXCLUDE USING gist (listing_id WITH =, valid WITH &&)
+);
+CREATE TABLE listing_prices_plain (LIKE listing_prices);
+CREATE UNIQUE INDEX listing_prices_plain_from ON listing_prices_plain (listing_id, lower(valid));
+\timing on
+INSERT INTO listing_prices (listing_id, price_vnd, valid)
+SELECT l, 100000 + (l * 37 + d * 11) % 900 * 1000,
+       tstzrange(timestamptz '2026-01-01' + d * interval '1 day', timestamptz '2026-01-01' + (d + 1) * interval '1 day')
+FROM generate_series(1, 2000) AS l, generate_series(0, 99) AS d;
+-- repeat the same INSERT into listing_prices_plain; TRUNCATE both and repeat 3 times
+VACUUM ANALYZE listing_prices;
+INSERT INTO listing_prices VALUES (31, 99000, tstzrange('2026-03-01 20:00+00', '2026-03-02 02:00+00'));
+SELECT price_vnd FROM listing_prices WHERE listing_id = 31 AND valid @> timestamptz '2026-02-14 09:30+00';
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT price_vnd FROM listing_prices WHERE listing_id = 77 AND valid @> timestamptz '2026-02-14 09:30+00';
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF)
+SELECT price_vnd FROM listing_prices WHERE listing_id = 77::bigint AND valid @> timestamptz '2026-02-14 09:30+00';
+```
+
+Lab: load best of 3: 1,953 ms with the constraint, 373 ms with the B-tree; index 16 MB vs 7,872 kB. The flash sale fails with `conflicting key value violates exclusion constraint "listing_prices_listing_id_valid_excl"`. Price at 14 Feb 09:30: 831,000. Integer literal: Index Cond on `valid` only, 1,905 buffers, best 5.2 ms; `77::bigint`: both columns, 4 buffers, best 0.018 ms.
+
+**Two writers.** Terminal A, then terminal B within 4 s:
+
+```sql
+-- A
+BEGIN;
+INSERT INTO listing_prices VALUES (32, 120000, tstzrange('2026-05-01', '2026-05-02'));
+SELECT pg_sleep(4);
+COMMIT;
+-- B
+\timing on
+INSERT INTO listing_prices VALUES (32, 125000, tstzrange('2026-05-01 12:00', '2026-05-03'));
+```
+
+Lab: B fails after 3,180 ms with the exclusion-constraint error.
+
+**MySQL.**
+
+```sql
+-- my
+CREATE TABLE listing_prices (
+  listing_id BIGINT      NOT NULL,
+  price_vnd  BIGINT      NOT NULL,
+  valid_from DATETIME(6) NOT NULL,
+  valid_to   DATETIME(6) NOT NULL DEFAULT '9999-12-31 00:00:00',   -- half-open [valid_from, valid_to)
+  PRIMARY KEY (listing_id, valid_from),
+  CHECK (valid_from < valid_to)
+);
+SET SESSION cte_max_recursion_depth = 10000;
+INSERT INTO listing_prices
+WITH RECURSIVE d(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM d WHERE n < 99),
+               l(id) AS (SELECT 1 UNION ALL SELECT id + 1 FROM l WHERE id < 2000)
+SELECT l.id, 100000 + (l.id * 37 + d.n * 11) % 900 * 1000,
+       TIMESTAMP '2026-01-01 00:00:00' + INTERVAL d.n DAY, TIMESTAMP '2026-01-01 00:00:00' + INTERVAL (d.n + 1) DAY
+FROM l, d;
+INSERT INTO listing_prices VALUES (31, 99000, '2026-03-01 20:00:00', '2026-03-02 02:00:00');
+SELECT price_vnd FROM listing_prices
+WHERE listing_id = 31 AND valid_from <= '2026-03-01 21:00:00' AND valid_to > '2026-03-01 21:00:00';
+DELETE FROM listing_prices WHERE listing_id = 31 AND price_vnd = 99000;
+DELIMITER //
+CREATE TRIGGER lp_no_overlap BEFORE INSERT ON listing_prices FOR EACH ROW
+BEGIN
+  IF EXISTS (SELECT 1 FROM listing_prices
+             WHERE listing_id = NEW.listing_id AND valid_from < NEW.valid_to AND valid_to > NEW.valid_from) THEN
+    SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'overlapping price period';
+  END IF;
+END//
+DELIMITER ;
+INSERT INTO listing_prices VALUES (31, 99000, '2026-03-01 20:00:00', '2026-03-02 02:00:00');
+```
+
+Lab: without the trigger, two prices at 21:00 (996,000 and 99,000); with it, `ERROR 1644 (45000): overlapping price period`. Repeat the two-writer test with the MySQL syntax (`SELECT SLEEP(4)`), and while A sleeps look at its locks:
+
+```sql
+SELECT LOCK_MODE, COUNT(*) FROM performance_schema.data_locks
+WHERE OBJECT_SCHEMA = DATABASE() AND OBJECT_NAME = 'listing_prices' GROUP BY 1;
+```
+
+Lab: A held 101 `S` locks and one `S,GAP` lock (plus `IS`, `IX`); B failed with ERROR 1644 after about 2.6 s, in both REPEATABLE READ and READ COMMITTED.
+
+**MongoDB** (`s7_periods.js`, then two copies of the race script run at the same time):
+
+```js
+db.listing_prices.drop();
+const day = 86400000, t0 = Date.UTC(2026, 0, 1);
+const docs = [];
+for (let l = 1; l <= 2000; l++) {
+  const prices = [];
+  for (let d = 0; d < 100; d++) prices.push({ price_vnd: 100000 + (l * 37 + d * 11) % 900 * 1000,
+    from: new Date(t0 + d * day), to: new Date(t0 + (d + 1) * day) });
+  docs.push({ _id: l, prices });
+}
+db.listing_prices.insertMany(docs);
+function addPeriod(listingId, price, from, to) {
+  return db.listing_prices.updateOne(
+    { _id: listingId, prices: { $not: { $elemMatch: { from: { $lt: to }, to: { $gt: from } } } } },
+    { $push: { prices: { price_vnd: price, from, to } } });
+}
+printjson(addPeriod(31, 99000, new Date('2026-03-01T20:00:00Z'), new Date('2026-03-02T02:00:00Z')));
+printjson(addPeriod(31, 149000, new Date('2026-05-01T00:00:00Z'), new Date('2026-06-01T00:00:00Z')));
+```
+
+```js
+// race_A.js; race_B.js is the same with writer 'B', from 2026-06-10T12:00Z, to 2026-06-12T00:00Z
+const from = new Date('2026-06-10T00:00:00Z'), to = new Date('2026-06-11T00:00:00Z');
+let won = 0;
+for (let l = 1001; l <= 2000; l++) {
+  won += db.listing_prices.updateOne(
+    { _id: l, prices: { $not: { $elemMatch: { from: { $lt: to }, to: { $gt: from } } } } },
+    { $push: { prices: { price_vnd: 1, writer: 'A', from, to } } }).modifiedCount;
+}
+print('A won', won);
+// afterwards, in mongosh:
+// db.listing_prices.countDocuments({ _id: { $gt: 1000 }, 'prices.writer': { $all: ['A', 'B'] } })
+```
+
+Lab: overlap matchedCount 0, free slot 1; average document 5,017 bytes; A won 500, B won 500, documents with both: 0.
+
+## Exercise 4: Append-only ledger (Concept 4)
+
+**PostgreSQL seed.**
+
+```sql
+-- pg
+CREATE TABLE stock_movements (
+  id           bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  sku_id       int         NOT NULL,
+  warehouse_id smallint    NOT NULL,          -- 1 = HCMC, 2 = Bangkok
+  qty          int         NOT NULL,          -- + received / returned, - sold / damaged
+  reason       text        NOT NULL,          -- 'receipt' | 'sale' | 'return' | 'adjustment' | 'reversal'
+  ref          text,
+  created_at   timestamptz NOT NULL
+);
+INSERT INTO stock_movements (sku_id, warehouse_id, qty, reason, ref, created_at)
+SELECT 1 + g % 2000, 1 + (g / 2000) % 2,
+       CASE (g / 4000) % 10 WHEN 0 THEN 50 WHEN 9 THEN 1 ELSE -(1 + g % 3) END,
+       CASE (g / 4000) % 10 WHEN 0 THEN 'receipt' WHEN 9 THEN 'return' ELSE 'sale' END,
+       'ORD-' || g,
+       timestamptz '2026-01-01' + g * interval '25 seconds'
+FROM generate_series(0, 999999) AS g;
+CREATE INDEX stock_movements_sku_wh ON stock_movements (sku_id, warehouse_id) INCLUDE (qty);
+VACUUM ANALYZE stock_movements;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT sum(qty) FROM stock_movements WHERE sku_id = 42 AND warehouse_id = 1;
+EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT sku_id, warehouse_id, sum(qty) FROM stock_movements GROUP BY 1, 2;
+```
+
+Lab: SKU 42 = 876 (warehouse 1) and 875 (warehouse 2); all balances 874–876. Index Only Scan, 5 buffers, best 0.022 ms; full report best 56 ms. Table 73 MB, index 30 MB.
+
+**Balance table.** Build empty copies `sm_none`, `sm_row`, `sm_stmt` (`LIKE stock_movements INCLUDING ALL`), a `stock_levels (sku_id, warehouse_id, on_hand)` table, and the row and statement triggers from Concept 4. Insert the first 100,000 movements into each copy, truncating it and `stock_levels` first, five interleaved rounds. Lab medians (best): none 267 ms (222), row trigger 2,041 (1,793), statement trigger 328 (208). Then the hot row, two terminals:
+
+```sql
+-- A
+BEGIN;
+INSERT INTO sm_row (sku_id, warehouse_id, qty, reason, ref, created_at) VALUES (7, 1, -1, 'sale', 'ORD-A', now());
+SELECT pg_sleep(3);
+COMMIT;
+-- B, 1 s later
+\timing on
+INSERT INTO sm_row (sku_id, warehouse_id, qty, reason, ref, created_at) VALUES (7, 1, -2, 'sale', 'ORD-B', now());
+```
+
+Lab: 2,028 ms on `sm_row`, 2.7 ms on `sm_none`.
+
+**Append-only and reversal.**
+
+```sql
+-- pg
+CREATE FUNCTION trg_append_only() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  RAISE EXCEPTION '% is append-only: % rejected', TG_TABLE_NAME, TG_OP
+    USING HINT = 'Insert a reversal movement instead';
+END $$;
+CREATE TRIGGER t_append_only BEFORE UPDATE OR DELETE ON stock_movements
+  FOR EACH ROW EXECUTE FUNCTION trg_append_only();
+CREATE TRIGGER t_append_only_trunc BEFORE TRUNCATE ON stock_movements
+  FOR EACH STATEMENT EXECUTE FUNCTION trg_append_only();
+UPDATE stock_movements SET qty = 40 WHERE id = 1;
+SELECT sum(qty) FROM stock_movements WHERE sku_id = 1 AND warehouse_id = 1;
+INSERT INTO stock_movements (sku_id, warehouse_id, qty, reason, ref, created_at)
+SELECT sku_id, warehouse_id, -qty, 'reversal', 'reverses #' || id, timestamptz '2026-12-01 09:00+00' FROM stock_movements WHERE id = 1;
+INSERT INTO stock_movements (sku_id, warehouse_id, qty, reason, ref, created_at)
+SELECT sku_id, warehouse_id, 40, 'receipt', ref, timestamptz '2026-12-01 09:00+00' FROM stock_movements WHERE id = 1;
+SELECT sum(qty) FROM stock_movements WHERE sku_id = 1 AND warehouse_id = 1;
+```
+
+Lab: `ERROR: stock_movements is append-only: UPDATE rejected`; on hand 874 → 864.
+
+**MySQL.** Seed the same ledger (recursive CTE to 999,999, `g DIV 2000`, `g DIV 4000`, `INTERVAL (g * 25) SECOND`, index `(sku_id, warehouse_id, qty)`), then:
+
+```sql
+-- my
+EXPLAIN ANALYZE SELECT SUM(qty) FROM stock_movements WHERE sku_id = 42 AND warehouse_id = 1;
+CREATE TRIGGER sm_no_update BEFORE UPDATE ON stock_movements FOR EACH ROW
+  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'stock_movements is append-only: UPDATE rejected';
+CREATE TRIGGER sm_no_delete BEFORE DELETE ON stock_movements FOR EACH ROW
+  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'stock_movements is append-only: DELETE rejected';
+-- TRUNCATE test on a throwaway copy only
+CREATE TABLE sm_trunc_test LIKE stock_movements;
+INSERT INTO sm_trunc_test SELECT * FROM stock_movements WHERE id <= 10;
+CREATE TRIGGER smt_no_delete BEFORE DELETE ON sm_trunc_test FOR EACH ROW
+  SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'append-only: DELETE rejected';
+DELETE FROM sm_trunc_test;
+TRUNCATE sm_trunc_test;
+SELECT COUNT(*) FROM sm_trunc_test;
+DROP TABLE sm_trunc_test;
+```
+
+Lab: covering index lookup best 0.18 ms; full report best 599 ms; DELETE rejected, TRUNCATE succeeded, 0 rows left. Row-trigger balance table: 100,000 inserts median 1,361 ms vs 443 ms.
+
+**MongoDB.** Insert the same 1,000,000 movements with a JS loop (`k = Math.floor(g / 4000) % 10`, same formulas), `createIndex({ sku_id: 1, warehouse_id: 1, qty: 1 })`, then run the `$match` + `$group` from Concept 4 and its `explain('executionStats')`. Lab: PROJECTION_COVERED, 250 keys, 0 documents, 1 ms; full `$group` 180 ms (best of 3).
+
+## Exercise 5: Slowly changing dimensions and document versions (Concept 5)
+
+```sql
+-- pg
+CREATE TABLE products_t1 (product_id int PRIMARY KEY, category text NOT NULL);
+CREATE TABLE product_versions (
+  version_key bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  product_id  int NOT NULL, category text NOT NULL,
+  valid_from  timestamptz NOT NULL,
+  valid_to    timestamptz NOT NULL DEFAULT 'infinity',
+  is_current  boolean NOT NULL DEFAULT true);
+CREATE UNIQUE INDEX product_versions_current ON product_versions (product_id) WHERE is_current;
+INSERT INTO products_t1
+SELECT p, (ARRAY['Beauty','Health','Home','Fashion','Electronics'])[1 + p % 5] FROM generate_series(1, 20000) p;
+INSERT INTO product_versions (product_id, category, valid_from) SELECT product_id, category, '2025-01-01' FROM products_t1;
+CREATE TABLE sales (line_id bigint PRIMARY KEY, product_id int NOT NULL, version_key bigint NOT NULL,
+                    sold_at timestamptz NOT NULL, amount_vnd bigint NOT NULL);
+INSERT INTO sales
+SELECT g, 1 + (g * 7) % 20000, 0, timestamptz '2026-01-01' + (g * 38.88) * interval '1 second', 50000 + (g % 40) * 5000
+FROM generate_series(1, 200000) g;
+UPDATE sales s SET version_key = v.version_key FROM product_versions v
+WHERE v.product_id = s.product_id AND s.sold_at >= v.valid_from AND s.sold_at < v.valid_to;
+CREATE VIEW feb_t1 AS SELECT p.category, sum(s.amount_vnd) AS revenue FROM sales s JOIN products_t1 p USING (product_id)
+  WHERE s.sold_at >= '2026-02-01' AND s.sold_at < '2026-03-01' GROUP BY 1;
+CREATE VIEW feb_t2 AS SELECT v.category, sum(s.amount_vnd) AS revenue FROM sales s JOIN product_versions v USING (version_key)
+  WHERE s.sold_at >= '2026-02-01' AND s.sold_at < '2026-03-01' GROUP BY 1;
+SELECT a.category, a.revenue AS t1, b.revenue AS t2 FROM feb_t1 a JOIN feb_t2 b USING (category) ORDER BY 1;
+-- 1 March: 800 products move from Beauty to Health
+UPDATE products_t1 SET category = 'Health' WHERE category = 'Beauty' AND product_id <= 4000;
+WITH closed AS (
+  UPDATE product_versions SET valid_to = '2026-03-01', is_current = false
+  WHERE is_current AND category = 'Beauty' AND product_id <= 4000 RETURNING product_id)
+INSERT INTO product_versions (product_id, category, valid_from) SELECT product_id, 'Health', '2026-03-01' FROM closed;
+SELECT a.category, a.revenue AS t1, b.revenue AS t2 FROM feb_t1 a JOIN feb_t2 b USING (category) ORDER BY 1;
+SELECT sum(s.amount_vnd) FROM sales s JOIN product_versions v USING (product_id)
+WHERE s.sold_at >= '2026-02-01' AND s.sold_at < '2026-03-01';   -- the wrong join
+```
+
+Lab: before, both views: Beauty 1,835,490,000, Health 1,711,250,000, Home 1,897,710,000, Fashion 1,773,475,000, Electronics 1,960,025,000. After: type 1 Beauty 1,474,005,000 and Health 2,072,735,000; type 2 unchanged. 20,800 versions. The wrong join: 9,539,435,000 instead of 9,177,950,000. MySQL with the same data and a generated `is_current` (Concept 5) gave identical numbers, and `Duplicate entry '5-1'` when the new versions were inserted before closing the old ones.
+
+**MongoDB** (`s7_versions.js`): load 20,000 products with `version: 1`, create a unique index on `products_history { product_id: 1, version: 1 }`, and use `versionedUpdate()` from Concept 5 for two editors who both read product 5 at version 1. Then time 5,000 plain `updateOne` calls against 5,000 versioned updates, five interleaved rounds. Lab: A `ok -> v2`, B matched 0; history holds v1 (Beauty, 150,000); plain median 1,713 ms, versioned 5,724 ms; 130 bytes per history document.
+
+## Clean up
+
+```sql
+-- pg
+DROP TABLE IF EXISTS listings, l_none, l_row_hist, l_row_audit, l_stmt_hist, listing_price_history, audit_log,
+  listing_prices, listing_prices_plain, order_lines_t, stock_movements, sm_none, sm_row, sm_stmt, stock_levels,
+  products_t1, product_versions, sales CASCADE;
+-- my
+DROP TABLE IF EXISTS listings, l_none, l_row_hist, l_row_audit, listing_price_history, audit_log, listing_prices,
+  stock_movements, sm_none, sm_row, stock_levels, products_t1, product_versions, sales;
+```
+
+```js
+// mongosh
+['listings', 'listing_price_history', 'listing_prices', 'stock_movements', 'products', 'products_history'].forEach(c => db[c].drop());
+```
+
+## Session quiz
+
+1. A seller cannot re-list a SKU they deleted last month. Explain the cause and give the fix in each of the three engines.
+2. Why is `UNIQUE (marketplace, shop_sku, deleted_at)` wrong, and which PostgreSQL option makes that exact constraint work?
+3. A pricing job updates 100,000 listings. Rank the four PostgreSQL variants from the lab by time and explain the order.
+4. Name two ways a row-level audit trigger can be bypassed and one protection for each.
+5. Why did the PostgreSQL exclusion constraint make writer B wait, and what would an application-level "check, then insert" have done instead?
+6. A `btree_gist` lookup reads 1,905 buffers for one listing. What is the likely cause, and how do you confirm it from the plan?
+7. Why can an append-only ledger take two sales of the same SKU concurrently while a balance table cannot, and when is the balance table still worth it?
+8. Finance reruns January's report in April and gets different category totals. What design caused it, and what two designs prevent it?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-7-history-and-audit/lab/answers">Answers to the session quiz</DeepDive>
