@@ -1,0 +1,171 @@
+---
+title: "Concept 3: Progress is a hash field plus an event, logs are a list"
+description: "job.updateProgress writes the value into the job hash's progress field and appends a progress event to the queue's events stream in one script; job.log RPUSHes a line to bull:<queue>:<id>:logs, trimmed by keepLogs. Measured on Redis 8.8.4: a listening dashboard received all four progress updates of an export job before its completed event; 1,000 sequential updateProgress calls took 339 ms; keepLogs 3 left the last 3 of 10 lines."
+type: "concept"
+tags: ["bullmq", "redis", "progress", "logs", "observability"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/jobs/job-data"
+  - "https://docs.bullmq.io/guide/events"
+---
+
+<Tldr>
+Inside a processor, `await job.updateProgress({ pct: 50, rows: 20000 })` runs one Lua script: **`HSET bull:<queue>:<id> progress <json>`** (the latest value, for anyone who reads the job later) and **`XADD bull:<queue>:events … event progress jobId <id> data <json>`** (a notification for anyone listening now). `await job.log('exported 20000 rows')` **`RPUSH`**es a line to **`bull:<queue>:<id>:logs`**; with `keepLogs: n` it also `LTRIM`s the list to the last n lines. Measured: a `QueueEvents` listener received the export job's four progress events (25, 50, 75, 100 %) and then its completed event; the hash held the last value `{"pct":100,"rows":40000}` and the logs list four lines. **1,000** sequential `updateProgress` calls took **339 ms**, about 0.34 ms each. With `keepLogs: 3`, ten log calls left `line 8`, `line 9`, `line 10`.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `progress` field | Field in the job hash; the last value passed to `updateProgress` (a number or any JSON) |
+| `bull:export:events` | The queue's event stream; one entry per state change, progress update and more (Concept 4) |
+| `bull:export:<id>:logs` | List of log lines for one job; `job.getLogs`/`queue.getJobLogs` read it |
+| `keepLogs` | Job option: keep only the newest n lines (`LTRIM key -n -1` after each `RPUSH`) |
+| `QueueEvents` | Listener that reads the events stream with blocking `XREAD` |
+| **✓ / ✗** | Under the `keepLogs` limit, the line is kept / over it, the oldest line is trimmed |
+
+What one export job left in Redis:
+
+```text
+HGET bull:export:1 progress          {"pct":100,"rows":40000}
+LRANGE bull:export:1:logs 0 -1       exported 10000 rows | exported 20000 rows | exported 30000 rows | exported 40000 rows
+XRANGE bull:export:events - +        (one job, progress 50 version)
+1795913514513-0  event added      jobId 1  name export-orders
+1795913514513-1  event waiting    jobId 1
+1795913514516-0  event active     jobId 1  prev waiting
+1795913514517-0  event progress   jobId 1  data 50
+1795913514518-0  event completed  jobId 1  returnvalue {"file":"a.csv"}  prev active
+1795913514518-1  event drained
+```
+
+## The path of a progress update and a log line
+
+<Flow
+  title="BullMQ: progress and logs of an export job"
+  height={400}
+  nodes={[
+    { id: 'proc', label: 'Processor', sub: 'export-orders job', x: 20, y: 20, w: 180 },
+    { id: 'hash', label: 'export:1 (hash)', sub: 'field progress', x: 300, y: 20, w: 200 },
+    { id: 'events', label: 'export:events', sub: 'stream', x: 600, y: 20, w: 180 },
+    { id: 'logs', label: 'export:1:logs', sub: 'list of lines', x: 300, y: 160, w: 200 },
+    { id: 'listener', label: 'Dashboard', sub: 'QueueEvents', x: 600, y: 160, w: 180 },
+    { id: 'keep', label: '✓ Line kept', sub: 'under keepLogs', x: 200, y: 300, w: 180 },
+    { id: 'trim', label: '✗ Oldest trimmed', sub: 'LTRIM -n -1', x: 420, y: 300, w: 190 },
+  ]}
+  edges={[
+    { id: 'p-h', from: 'proc', to: 'hash', label: 'HSET' },
+    { id: 'h-e', from: 'hash', to: 'events', label: 'XADD' },
+    { id: 'e-l', from: 'events', to: 'listener', label: 'XREAD' },
+    { id: 'p-logs', from: 'proc', to: 'logs', label: 'RPUSH' },
+    { id: 'logs-k', from: 'logs', to: 'keep' },
+    { id: 'logs-t', from: 'logs', to: 'trim' },
+  ]}
+  cases={[
+    {
+      title: 'Four progress updates reach a dashboard',
+      path: 'updateProgress → HSET progress ✓ + XADD progress ✓ → QueueEvents XREAD → dashboard ✓ (×4) → completed event',
+      summary: 'The hash keeps the latest value; the stream tells listeners about every change.',
+      subs: { listener: 'listening' },
+      steps: [
+        {
+          title: 'updateProgress 25 %',
+          note: 'One script: HSET bull:export:1 progress {"pct":25,"rows":10000}, then XADD bull:export:events MAXLEN ~ 10000 * event progress jobId 1 data {…}. If the job no longer exists the script returns -1 and nothing is written.',
+          code: 'await job.updateProgress({ pct: 25, rows: 10000 });',
+          active: ['proc', 'hash', 'events'],
+          edges: ['p-h', 'h-e'],
+          subs: { hash: 'progress 25 %' },
+        },
+        {
+          title: 'The listener receives it',
+          note: 'QueueEvents is blocked in XREAD on the stream and emits a "progress" event with { jobId, data }. Measured: the dashboard saw progress 25, 50, 75, 100, then completed orders-2026-11.csv, in that order.',
+          code: "queueEvents.on('progress', ({ jobId, data }) => render(jobId, data));",
+          active: ['events', 'listener'],
+          edges: ['e-l'],
+          subs: { listener: '25 %' },
+        },
+        {
+          title: 'Updates 50, 75, 100 %',
+          note: 'Each call overwrites the hash field and appends a new stream entry. A client that opens the job later sees only {"pct":100,"rows":40000}; a listener that was connected saw all four.',
+          active: ['proc', 'hash', 'events', 'listener'],
+          edges: ['p-h', 'h-e', 'e-l'],
+          subs: { hash: 'progress 100 %', listener: '100 %, completed' },
+        },
+        {
+          title: 'Cost',
+          note: '1,000 sequential updateProgress calls on one job took 339 ms (0.34 ms each, one round trip per call). Updating every row of a 40,000-row export would add about 14 s; update every few percent instead.',
+          active: ['proc', 'hash'],
+          edges: ['p-h'],
+        },
+      ],
+    },
+    {
+      title: 'Ten log lines with keepLogs 3',
+      path: 'job.log × 10 → RPUSH ✓ → lines 1–3 kept ✓ → line 4 onward: LTRIM ✗ oldest dropped → last 3 remain',
+      summary: 'Logs are per job and unbounded unless you set keepLogs.',
+      subs: { logs: 'empty' },
+      steps: [
+        {
+          title: 'Lines 1–3: ✓ kept',
+          note: 'addLog RPUSHes the line, then LTRIM bull:chk:1:logs -3 -1, which keeps everything while there are 3 or fewer lines.',
+          code: "await queue.add('export', {}, { keepLogs: 3 });\n// in the processor:\nawait job.log(`line ${i}`);",
+          active: ['proc', 'logs', 'keep'],
+          edges: ['p-logs', 'logs-k'],
+          subs: { logs: 'line 1, 2, 3' },
+        },
+        {
+          title: 'Line 4 onward: ✗ the oldest goes',
+          note: 'Each further RPUSH is followed by LTRIM -3 -1, dropping the oldest line. After 10 calls: line 8, line 9, line 10.',
+          active: ['proc', 'logs', 'trim'],
+          edges: ['p-logs', 'logs-t'],
+          subs: { logs: 'line 8, 9, 10' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+| Property | Consequence |
+|---|---|
+| Progress = last value in the hash | A page that loads later shows the current progress without listening to events |
+| Progress = event in the stream | Live updates for connected listeners; the stream is trimmed (Concept 4), so it is not a history |
+| One round trip per call | Throttle updates: every 1–5 % or every few seconds, not every row |
+| Logs are a list per job | Readable in Bull Board and via `getJobLogs`; without `keepLogs` a chatty job grows its list without limit |
+| Logs are deleted with the job | `removeOnComplete` removes the hash and the logs list; ship important logs to your log system too |
+
+<Pitfall>
+Progress and logs live in Redis memory, next to the queue. A job that logs one line per processed order for a 200,000-order export puts 200,000 entries into one list; 100 such jobs kept as completed is millions of lines in RAM. Use `keepLogs`, log summaries ("exported 20,000 rows"), and send detailed logs to your normal logging pipeline.
+</Pitfall>
+
+## Real-world scenario: a GMV report export for a brand manager
+
+A brand manager requests a 12-month GMV export across Shopee, TikTok Shop and Lazada from the reporting portal. The API adds an `export-gmv` job and returns its id; the page subscribes to progress over a WebSocket fed by one `QueueEvents` listener in the API process. The job calls `updateProgress({ pct, marketplace })` after each marketplace month (36 updates, not 3 million rows) and `job.log(...)` once per marketplace with row counts, with `keepLogs: 20`. If the manager reloads the page, it reads `job.progress` from the hash and continues from there; when the completed event arrives, the page shows the download link from the return value.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 4 | The events stream, its trimming and what a listener misses when it disconnects |
+| [BullMQ Session 1 lab](/blogs/message-queues/bullmq/session-1-jobs-in-redis/lab) | The job hash these fields belong to |
+| [Session 6, Concept 5](/blogs/message-queues/bullmq/session-6-redis-underneath/concept-5-capstone-label-queue) | Memory per job, including what retention keeps |
+| [Kafka Session 1 lab](/blogs/message-queues/kafka/session-1-the-log/lab) | Kafka messages are immutable: no per-message progress field |
+
+## Key takeaways
+
+1. `updateProgress` = `HSET progress` + `XADD` progress event, in one script.
+2. Listeners get every update live; later readers get only the last value from the hash.
+3. 1,000 sequential progress updates took 339 ms: throttle them.
+4. `job.log` appends to a per-job list; `keepLogs: n` keeps the newest n lines.
+5. Progress and logs are Redis memory and disappear with the job.
+
+## Check questions
+
+1. Which two keys does `job.updateProgress(50)` write, and why both?
+2. A user opens the job page after the job reached 75 %. What can the page show without listening to events?
+3. Why would updating progress once per row of a 40,000-row export be a bad idea? Use the measured cost.
+4. With `keepLogs: 3`, which lines remain after 10 calls to `job.log`, and which Redis command removed the others?
+5. What happens to a job's logs when the job is removed by `removeOnComplete`?
+6. Where would you put a per-order audit trail for an export job: job logs, progress, or somewhere else? Why?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-5-flows-and-events/concept-3-progress-and-logs/answers">Worked answers to Q1–Q6</DeepDive>

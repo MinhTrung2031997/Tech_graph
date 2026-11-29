@@ -1,0 +1,189 @@
+---
+title: "Concept 1: A flow is a parent waiting on a set of child keys"
+description: "FlowProducer adds a parent job in waiting-children and its children in their own queues; the parent's dependencies set lists every child's Redis key. Each completed child moves its key to the parent's processed hash with its return value, and the child that empties the set moves the parent to wait. Measured on Redis 8.8.4: an order's parent job started 0.2–0.3 ms after its last label completed (5 runs); a parent with 500 children was added in 30 ms and started 28 ms after the workers did."
+type: "concept"
+tags: ["bullmq", "redis", "flows", "parent-child", "dependencies"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/flows"
+  - "https://docs.bullmq.io/guide/flows/get-flow-tree"
+---
+
+<Tldr>
+`flowProducer.add({ name: 'ship-order', queueName: 'order', children: [...] })` writes the whole tree in one atomic step. The parent goes into the sorted set **`bull:order:waiting-children`**, not into a wait list, and its set **`bull:order:<parentId>:dependencies`** holds the full Redis key of every child (`bull:label:<childId>`). The children are ordinary jobs in their own queue, each carrying its `parentKey`. When a child completes, the finish script removes its key from `dependencies` and stores its return value in **`bull:order:<parentId>:processed`**. The child that empties the set moves the parent to `bull:order:wait`. The parent reads all results with `job.getChildrenValues()`. Measured: three labels returned tracking numbers `VN1000`–`VN3000`, the parent started **0.2–0.3 ms** after the last one completed and finished with all three. A parent with **500 children** was added in **30 ms** and started **28 ms** after the workers did.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `FlowProducer` | Adds a tree of jobs (parent + children, any depth, any queues) in one Redis transaction |
+| `bull:order:waiting-children` | Sorted set of parents whose children are not all finished. A parent here is not fetchable |
+| `bull:order:<id>:dependencies` | Set of the unfinished children's keys, e.g. `bull:label:ea72b7a0-…` |
+| `bull:order:<id>:processed` | Hash: child key → the child's return value (JSON) |
+| `parentKey` / `parent` | Fields in each child's hash: `bull:order:<id>` and `{"id":…,"queueKey":"bull:order"}` |
+| `getChildrenValues()` | Reads the processed hash: the children's results, keyed by child key |
+| Flow job ids | UUIDs (`b6e36b5b-1977-…`), unless you give your own `opts.jobId` |
+| **✓ / ✗** | This child was the last one, so the parent moves to wait / children are still pending, so the parent stays |
+
+Right after adding the flow for order SP-1001 with three parcels:
+
+```text
+parent state                              waiting-children
+ZRANGE bull:order:waiting-children 0 -1   b6e36b5b-1977-4f63-af38-b3abc80dc3c7
+SMEMBERS bull:order:b6e3…:dependencies    bull:label:ea72b7a0-…  bull:label:f1d94616-…  bull:label:90632577-…
+LRANGE bull:label:wait 0 -1               90632577-…  f1d94616-…  ea72b7a0-…
+HGET bull:label:ea72b7a0-… parentKey      bull:order:b6e36b5b-1977-4f63-af38-b3abc80dc3c7
+```
+
+## The path of one order and its labels
+
+<Flow
+  title="BullMQ: an order ships when its three labels are made"
+  height={510}
+  nodes={[
+    { id: 'fp', label: 'FlowProducer', sub: 'add(order + 3 labels)', x: 20, y: 20, w: 180 },
+    { id: 'wc', label: 'order:waiting-children', sub: 'parent parked here', x: 290, y: 20, w: 220 },
+    { id: 'deps', label: 'order:…:dependencies', sub: '3 child keys', x: 600, y: 20, w: 190 },
+    { id: 'lwait', label: 'label:wait', sub: '3 label jobs', x: 20, y: 160, w: 180 },
+    { id: 'lworker', label: 'Label worker', sub: 'makes one label', x: 290, y: 160, w: 220 },
+    { id: 'processed', label: 'order:…:processed', sub: 'child key → result', x: 600, y: 160, w: 190 },
+    { id: 'pending', label: '✗ Children left', sub: 'parent stays parked', x: 290, y: 300, w: 220 },
+    { id: 'last', label: '✓ Last child done', sub: 'parent → order:wait', x: 570, y: 300, w: 200 },
+    { id: 'owait', label: 'order:wait', sub: 'parent fetchable', x: 290, y: 430, w: 220 },
+    { id: 'oworker', label: 'Order worker', sub: 'getChildrenValues', x: 600, y: 430, w: 180 },
+  ]}
+  edges={[
+    { id: 'fp-wc', from: 'fp', to: 'wc', label: 'ZADD' },
+    { id: 'wc-deps', from: 'wc', to: 'deps', label: 'SADD' },
+    { id: 'fp-lw', from: 'fp', to: 'lwait', label: 'LPUSH' },
+    { id: 'lw-lwk', from: 'lwait', to: 'lworker' },
+    { id: 'lwk-deps', from: 'lworker', to: 'deps', label: 'SREM' },
+    { id: 'lwk-proc', from: 'lworker', to: 'processed', label: 'HSET' },
+    { id: 'lwk-pend', from: 'lworker', to: 'pending' },
+    { id: 'lwk-last', from: 'lworker', to: 'last' },
+    { id: 'last-ow', from: 'last', to: 'owait' },
+    { id: 'ow-owk', from: 'owait', to: 'oworker' },
+  ]}
+  cases={[
+    {
+      title: 'Order SP-1001 with three parcels',
+      path: 'flow add ✓ → label 1 done: SREM, HSET, ✗ 2 left → label 2: ✗ 1 left → label 3: ✓ last → parent to wait → parent reads 3 results',
+      summary: 'Each finished child shrinks the dependencies set; the one that empties it releases the parent.',
+      steps: [
+        {
+          title: 'Add the tree',
+          note: 'One MULTI: the parent hash and ZADD bull:order:waiting-children, SADD of the three child keys into its dependencies set, and three label jobs LPUSHed to bull:label:wait, each with parentKey bull:order:b6e36b5b-… in its hash.',
+          code: "await flow.add({ name: 'ship-order', queueName: 'order', data: { order: 'SP-1001' },\n  children: [1, 2, 3].map(parcel => ({ name: 'make-label', queueName: 'label', data: { parcel } })) });",
+          active: ['fp', 'wc', 'deps', 'lwait'],
+          edges: ['fp-wc', 'wc-deps', 'fp-lw'],
+          subs: { wc: 'parent b6e3…', deps: '3 child keys', lwait: '3 labels' },
+        },
+        {
+          title: 'Label 1 completes: ✗ two left',
+          note: 'The finish script SREMs bull:label:ea72b7a0-… from the parent\'s dependencies, HSETs it into processed with the return value {"tracking":"VN1000"}, then checks SCARD dependencies: 2, so the parent stays in waiting-children.',
+          active: ['lwait', 'lworker', 'deps', 'processed', 'pending'],
+          edges: ['lw-lwk', 'lwk-deps', 'lwk-proc', 'lwk-pend'],
+          subs: { deps: '2 left', processed: 'VN1000' },
+        },
+        {
+          title: 'Label 2 completes: ✗ one left',
+          note: 'Same script: processed now has two entries, dependencies one. Children of the same parent can run in parallel on different workers; the order of completion does not matter.',
+          active: ['lworker', 'deps', 'processed', 'pending'],
+          edges: ['lwk-deps', 'lwk-proc', 'lwk-pend'],
+          subs: { deps: '1 left', processed: 'VN1000, VN2000' },
+        },
+        {
+          title: 'Label 3 completes: ✓ the parent is released',
+          note: 'SCARD dependencies is 0 after the SREM, so the same script ZREMs the parent from waiting-children and LPUSHes it to bull:order:wait (or prioritized/delayed per its options). Nothing polls for this: the last child\'s own completion does it. Measured over 5 runs: the parent started 0.2–0.3 ms after the last child\'s completed event.',
+          active: ['lworker', 'deps', 'processed', 'last', 'owait'],
+          edges: ['lwk-deps', 'lwk-proc', 'lwk-last', 'last-ow'],
+          subs: { deps: 'empty', processed: '3 results', wc: 'empty', owait: 'parent b6e3…' },
+        },
+        {
+          title: 'The parent runs with all results',
+          note: 'getChildrenValues() returned { "bull:label:ea72…": {tracking: "VN1000"}, …f1d9…: VN2000, …9063…: VN3000 }. The parent returned "shipped" and completed; dependencies count 0.',
+          code: 'const labels = await job.getChildrenValues();   // 3 tracking numbers',
+          active: ['owait', 'oworker', 'processed'],
+          edges: ['ow-owk'],
+          subs: { oworker: '✓ shipped' },
+        },
+      ],
+    },
+    {
+      title: 'One parent, 500 children',
+      path: 'flow add 500 children ✓ 30 ms → 500 × SREM/HSET → the 500th: ✓ last → parent starts 28 ms after workers start',
+      summary: 'Fan-out is cheap: one transaction to add, one SREM per child to finish.',
+      steps: [
+        {
+          title: 'Add 500 children',
+          note: 'flow.add with 500 children in the label queue took 30 ms: 501 job hashes, 500 entries in one dependencies set, all in one transaction.',
+          active: ['fp', 'wc', 'deps', 'lwait'],
+          edges: ['fp-wc', 'wc-deps', 'fp-lw'],
+          subs: { deps: '500 child keys', lwait: '500 labels' },
+        },
+        {
+          title: 'Workers drain the children',
+          note: 'A label worker with concurrency 50: each completion SREMs one key and HSETs one result. The first 499 end in ✗ children left.',
+          active: ['lwait', 'lworker', 'deps', 'processed', 'pending'],
+          edges: ['lw-lwk', 'lwk-deps', 'lwk-proc', 'lwk-pend'],
+          subs: { deps: 'shrinking', processed: 'growing' },
+        },
+        {
+          title: '✓ The 500th child releases the parent',
+          note: 'The parent started 28 ms after the workers were created: the 500 children were processed and the parent fetched within that time.',
+          active: ['lworker', 'last', 'owait', 'oworker'],
+          edges: ['lwk-last', 'last-ow', 'ow-owk'],
+          subs: { oworker: 'started at +28 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+| Property | Consequence |
+|---|---|
+| The tree is added atomically | No half-added order: either the parent and all children exist, or none |
+| Children are normal jobs | They use their own queue's workers, retries, rate limits and priorities |
+| The parent is released by the last child's script | No polling, no extra latency; works across queues and workers |
+| Results are stored per child key | The parent can aggregate (all tracking numbers) without a database round trip |
+| Parent is not fetchable while waiting | A parent cannot time out by itself; if a child never finishes, the parent waits forever (Concept 2) |
+| Nested flows | A child can have children; each level waits for the one below |
+
+<Pitfall>
+The processed hash keeps every child's return value until the parent is removed. A parent with 10,000 children that each return a 2 KB PDF as base64 keeps 20 MB in Redis. Return small results (a URL, a tracking number) from children, store large artefacts in object storage, and set `removeOnComplete` on parents so their processed hashes are deleted.
+</Pitfall>
+
+## Real-world scenario: "ready to ship" after all parcels are labelled
+
+On TikTok Shop an order with three parcels may only be marked ready to ship when all three shipping labels exist. The brand's order service adds one flow per order: a `ship-order` parent in the `order` queue and one `make-label` child per parcel in the `label` queue, which is rate-limited to the carrier API (Session 4 Concept 4). The parent's job calls the marketplace's ship API once, with the tracking numbers from `getChildrenValues()`. Before flows, the service polled the database every 30 seconds for "orders with all labels done", which added up to 30 seconds of delay and a full-table query per poll; with flows the parent job starts as soon as its last label completes (0.2–0.3 ms in the lab).
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | What the parent does when one child fails |
+| [Session 4, Concept 4](/blogs/message-queues/bullmq/session-4-delays-priorities-schedules/concept-4-rate-limits-and-concurrency) | Children in a rate-limited queue keep the parent waiting longer |
+| [BullMQ Session 1 lab](/blogs/message-queues/bullmq/session-1-jobs-in-redis/lab) | The job hash fields a child's `parentKey` is stored in |
+| [Kafka Session 7 lab](/blogs/message-queues/kafka/session-7-kafka-as-a-queue/lab) | Kafka has no parent/child dependency tracking |
+
+## Key takeaways
+
+1. A flow parent sits in `waiting-children` with a `dependencies` set of its children's keys.
+2. Each completed child moves its key from `dependencies` to `processed` with its return value.
+3. The child that empties `dependencies` moves the parent to `wait`, inside its own finish script.
+4. The whole tree is added atomically: 500 children in 30 ms; the parent started 28 ms after the workers did.
+5. Keep children's return values small: they stay in Redis until the parent is removed.
+
+## Check questions
+
+1. Right after `flow.add`, why does `LRANGE bull:order:wait 0 -1` not show the parent?
+2. Which two keys of the parent does each completed child change, and what does it write?
+3. What moves the parent to the wait list, and why is there no delay between the last child and the parent?
+4. The three labels finished in the order 2, 1, 3. Does the parent's result change?
+5. Why are flow job ids UUIDs, and when would you set your own `jobId` on a child?
+6. A parent has 10,000 children that each return a 2 KB string. What does that cost in Redis, and how would you change the design?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-5-flows-and-events/concept-1-flows-parent-child/answers">Worked answers to Q1–Q6</DeepDive>

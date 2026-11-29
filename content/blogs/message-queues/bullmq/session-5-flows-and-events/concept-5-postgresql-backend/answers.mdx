@@ -1,0 +1,65 @@
+---
+title: "Answers: BullMQ 6 can run on PostgreSQL instead of Redis"
+description: "Worked answers to the Session 5 Concept 5 check questions."
+companion: "answers"
+tags: ["bullmq", "postgresql", "skip-locked", "answers"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE"
+  - "https://www.postgresql.org/docs/17/sql-notify.html"
+---
+
+<Tldr>
+The PostgreSQL backend trades speed per job for transactions, SQL visibility and one less system to operate. The mechanics (rows, SKIP LOCKED, NOTIFY, commits) explain both its slower throughput and its more punctual delays.
+</Tldr>
+
+## Q1. What to change
+
+**Question:** what do you change in the Session 4 code to run a queue on PostgreSQL, and what must exist in the database first?
+
+Two things in the code: import `createPostgresBackend` from `bullmq` and pass it as the third constructor argument of every `Queue`, `Worker`, `FlowProducer` and `QueueEvents`, with a PostgreSQL connection (`{ connectionString: 'postgres://…', migrate: true }`, or a `pg.Pool`) instead of the Redis one. Install the `pg` driver in the project (8.23.1 here). In the database: the schema `bullmq` with its tables and functions. `migrate: true` creates it on first connect; `runMigrations(pool)` does it explicitly (12 migrations in 83 ms). Without it the first call fails with `PostgreSQL schema "bullmq" is not initialized. Run the migrations explicitly or pass migrate: true on the connection.`
+
+> **Common mistake:** passing your own `pg.Pool` without setting the search path. The backend's SQL uses unqualified names; with a pool you create, add `options: '-c search_path=bullmq'` (the lab hit `function pause(unknown, unknown) does not exist` without it). A connection config lets BullMQ set it for you.
+
+## Q2. SKIP LOCKED
+
+**Question:** why does the claim query use `SKIP LOCKED`, and what would happen with a plain `FOR UPDATE`?
+
+Many workers run the same "give me the next waiting job" query at the same time. With a plain `FOR UPDATE`, all of them pick the same first row; one gets the lock, the others wait for it, and when the first commits they re-check the row, find it no longer waiting and come back empty or retry: workers serialize behind one row. With `SKIP LOCKED`, a worker that finds the first row locked moves on to the next unlocked one, so N workers claim N different rows in parallel with no waiting.
+
+> **Common mistake:** adding `NOWAIT` instead. `NOWAIT` raises an error on a locked row; `SKIP LOCKED` silently takes another.
+
+## Q3. Priority 0 first, in SQL
+
+**Question:** both backends serve priority-0 jobs before prioritized ones. Which part of the claim query shows this for PostgreSQL?
+
+`ORDER BY priority, seq`. Priority 0 sorts before 1, 2, …, and `seq` (a sequence, negative for LIFO jobs) keeps FIFO order within a priority. So a priority-0 job always comes before a priority-1 job, matching the Redis backend, where the wait list is served before the prioritized sorted set. The partial index `job_ready_idx (queue, priority, seq) WHERE state = 'waiting'` makes that ordered scan cheap.
+
+> **Common mistake:** expecting the PostgreSQL backend to "fix" the priority-0 behaviour. Both backends implement the same semantics.
+
+## Q4. 3 ms vs 56–60 ms
+
+**Question:** why were delayed jobs 3 ms late on PostgreSQL but 56–60 ms on Redis?
+
+On Redis, an idle worker blocks in `BZPOPMIN` with a timeout ending at the due time, and Redis expires blocked commands on its `hz 10` timer, so wake-ups land 0–100 ms late (median 56–60 ms in this run). On PostgreSQL, the worker waits for a notification with a Node.js `setTimeout` set to the due time, which fires within a few milliseconds; then it promotes and claims the row. Measured: p50 3 ms, max 6 ms.
+
+> **Common mistake:** concluding that PostgreSQL is faster in general. It started delayed jobs more punctually; per-job throughput was 3–8 times lower.
+
+## Q5. Why slower
+
+**Question:** processing was 3–8 times slower on PostgreSQL. Name two reasons from the mechanics.
+
+1. **Commits:** each state change (claim, complete) is a transaction whose commit waits for a WAL flush; Redis appends to its AOF buffer and replies, fsyncing once a second.
+2. **Row versions and indexes:** an UPDATE of `state` writes a new row version and updates the indexes that cover it (the partial ready and delayed indexes), leaving dead versions for VACUUM; Redis moves an id between in-memory structures.
+3. Also: SQL parsing and planning, the jsonb data column, and more round trips per job.
+
+> **Common mistake:** blaming the network. Both servers were local containers; the difference is the work each does per state change.
+
+## Q6. Choosing a backend
+
+**Question:** a service handles 5,000 jobs a day and already runs PostgreSQL; another handles 50,000 orders an hour at 11.11 peak. Which backend for each, and why?
+
+- **5,000 jobs a day, PostgreSQL already there:** the PostgreSQL backend. That is about one job every 17 seconds, far below what it handled here (about 3,000 a second); you avoid running Redis, get committed adds, SQL visibility and backups for free.
+- **50,000 orders an hour at peak (about 14 a second, with bursts far above that):** either can handle the average, but the peak bursts, the extra commits on a shared database and the other jobs each order creates (labels, stock sync, notifications) favour Redis, which processed the same jobs 3–8 times faster with lower start latency. Keep it on Redis with AOF and replication (Session 6), or on a dedicated PostgreSQL if durability per add matters more than throughput.
+
+> **Common mistake:** choosing by average rate. Size for the peak burst and for everything else that shares the database.

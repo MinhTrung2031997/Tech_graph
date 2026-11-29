@@ -1,0 +1,283 @@
+---
+title: "Concept 5: BullMQ 6 can run on PostgreSQL instead of Redis"
+description: "BullMQ 6 ships a PostgreSQL backend: the same Queue and Worker code, with jobs as rows in bullmq.job, claimed with SELECT … FOR UPDATE SKIP LOCKED and woken with LISTEN/NOTIFY. Measured against Redis 8.8.4 on the same laptop: adding 10,000 jobs took about the same (212 ms vs 152–219 ms), processing them was 3–8 times slower (2.5–3.4 s vs 0.36–1.1 s), add-to-start latency 4.9 ms vs 0.5–2.1 ms at the median, but delayed jobs were far more punctual (3 ms vs 56–60 ms median lateness)."
+type: "concept"
+tags: ["bullmq", "postgresql", "skip-locked", "listen-notify", "job-queue"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE"
+  - "https://www.postgresql.org/docs/17/sql-notify.html"
+  - "https://docs.bullmq.io/"
+---
+
+<Tldr>
+BullMQ 6.7.10 exports **`createPostgresBackend`**. Pass it as the third argument of `Queue`, `Worker`, `FlowProducer` or `QueueEvents`, with a PostgreSQL connection instead of a Redis one, and the same job code runs on PostgreSQL 13 or later. `runMigrations` (or `migrate: true`) creates the schema `bullmq` with 12 migrations in 83 ms: tables `job`, `job_dependency`, `job_log`, `event`, `scheduler`, `rate_limit`, `dedup`, `meta` and more. A job is a **row** with a `state` column. A worker claims the next one with **`SELECT id … WHERE state = 'waiting' ORDER BY priority, seq FOR UPDATE SKIP LOCKED LIMIT 1`** and sleeps on **`LISTEN bullmq_jobs`**, which producers wake with `pg_notify`. Same workload, same laptop: adds about as fast as Redis (10,000 in **212 ms** vs **152–219 ms**), processing **3–8× slower** (**2.5–3.4 s** vs **0.36–1.1 s** per 10,000), add → start **4.9 ms** vs **0.5–2.1 ms** at the median, and delayed jobs **3 ms** late at the median instead of **56–60 ms**, because the worker times them with its own timer rather than a Redis blocking timeout.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `createPostgresBackend` | Backend factory; `new Worker('labels', fn, { connection: { connectionString, migrate: true } }, createPostgresBackend)` |
+| `bullmq.job` | One row per job: `queue`, `id`, `state` (waiting, delayed, active, completed, failed, …), `priority`, `seq`, `data` jsonb, `lock_token`, `locked_until_ms`, `pending_deps` … |
+| `job_ready_idx` | Partial index `(queue, priority, seq) WHERE state = 'waiting'` used by the claim query |
+| `FOR UPDATE SKIP LOCKED` | Lock the first matching row; rows locked by another worker are skipped, not waited for |
+| `LISTEN bullmq_jobs` / `pg_notify` | A worker's dedicated connection waits for a notification naming its queue |
+| Ordering | `ORDER BY priority, seq`: priority 0 first, then prioritized jobs, the same rule as in Redis (Session 4, Concept 2) |
+| **✓ / ✗** | The worker locked a waiting row / the row is locked by another worker and skipped |
+
+The rows of a small queue, right after adding five plain jobs, one delayed and one prioritized:
+
+```text
+ id | name   | state   | priority | seq   | delay_ms | has_due
+----+--------+---------+----------+-------+----------+--------
+ 1  | label  | waiting |        0 | 30221 |        0 | f
+ …  (jobs 2–5 the same, seq 30222–30225)
+ 7  | urgent | waiting |        1 | 30227 |        0 | f
+ 6  | later  | delayed |        0 | 30226 |    60000 | t        -- process_at_ms set
+```
+
+## PostgreSQL backend: the path of a job
+
+<Flow
+  title="BullMQ on PostgreSQL: a row, a notification and SKIP LOCKED"
+  height={420}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'Queue + PG backend', x: 20, y: 20, w: 180 },
+    { id: 'table', label: 'bullmq.job', sub: "row, state 'waiting'", x: 300, y: 20, w: 200 },
+    { id: 'notify', label: 'NOTIFY bullmq_jobs', sub: "payload 'labels'", x: 600, y: 20, w: 180 },
+    { id: 'claim', label: 'move_to_active()', sub: 'FOR UPDATE SKIP LOCKED', x: 300, y: 160, w: 200 },
+    { id: 'worker', label: 'Worker', sub: 'LISTEN connection', x: 600, y: 160, w: 180 },
+    { id: 'got', label: '✓ Row locked', sub: "state → 'active'", x: 180, y: 300, w: 180 },
+    { id: 'skip', label: '✗ Row taken', sub: 'skipped, next row', x: 420, y: 300, w: 180 },
+  ]}
+  edges={[
+    { id: 'p-t', from: 'producer', to: 'table', label: 'INSERT' },
+    { id: 't-n', from: 'table', to: 'notify', label: 'pg_notify' },
+    { id: 'n-w', from: 'notify', to: 'worker', label: 'wake' },
+    { id: 'w-c', from: 'worker', to: 'claim', label: 'call' },
+    { id: 'c-t', from: 'claim', to: 'table' },
+    { id: 'c-g', from: 'claim', to: 'got' },
+    { id: 'c-s', from: 'claim', to: 'skip' },
+  ]}
+  cases={[
+    {
+      title: 'Add and claim one job',
+      path: 'INSERT row ✓ + pg_notify → idle worker woken → SELECT … FOR UPDATE SKIP LOCKED ✓ → UPDATE state active, lock_token → commit',
+      summary: 'The same job lifecycle as in Redis, expressed as row updates in transactions.',
+      subs: { worker: 'idle, LISTENing' },
+      steps: [
+        {
+          title: 'Add: a row and a notification',
+          note: 'The add function INSERTs the job row (state waiting, seq from a sequence, data as jsonb) and calls pg_notify(\'bullmq_jobs\', \'labels\'). The notification is delivered when the transaction commits.',
+          code: "const queue = new Queue('labels',\n  { connection: { connectionString: 'postgres://postgres@localhost:5433/postgres', migrate: true } },\n  createPostgresBackend);\nawait queue.add('make-label', { order: 'TT-1' });",
+          active: ['producer', 'table', 'notify'],
+          edges: ['p-t', 't-n'],
+          subs: { table: 'row 1 waiting' },
+        },
+        {
+          title: 'The worker wakes',
+          note: 'The worker\'s dedicated connection is in LISTEN bullmq_jobs; the backend waits on the notification with a Node.js timeout instead of a Redis BZPOPMIN. Measured add → processor start: p50 4.88 ms, p99 41.7 ms (Redis: p50 0.5–2.1 ms).',
+          active: ['notify', 'worker'],
+          edges: ['n-w'],
+          subs: { worker: 'woken' },
+        },
+        {
+          title: '✓ Claim the row',
+          note: 'move_to_active runs SELECT id FROM job WHERE queue = $1 AND state = \'waiting\' ORDER BY priority, seq FOR UPDATE SKIP LOCKED LIMIT 1 on the partial index job_ready_idx, then sets state active, lock_token and locked_until_ms, and commits.',
+          active: ['worker', 'claim', 'table', 'got'],
+          edges: ['w-c', 'c-t', 'c-g'],
+          subs: { table: 'row 1 active', got: 'row 1, lock token' },
+        },
+      ],
+    },
+    {
+      title: 'Two workers want the same row',
+      path: 'worker A locks row 1 ✓ → worker B: row 1 ✗ locked, skipped → B locks row 2 ✓ → no waiting, no double processing',
+      summary: 'SKIP LOCKED lets many workers claim different rows at the same time.',
+      subs: { table: 'rows 1, 2 waiting' },
+      steps: [
+        {
+          title: 'Worker A locks row 1',
+          note: 'A\'s transaction holds a row lock on row 1 until it commits the state change.',
+          active: ['claim', 'table', 'got'],
+          edges: ['c-t', 'c-g'],
+          subs: { got: 'A: row 1' },
+        },
+        {
+          title: '✗ Worker B skips row 1',
+          note: 'B runs the same query at the same moment. Without SKIP LOCKED it would wait for A\'s lock and then find the row no longer waiting; with it, B ignores row 1 and locks row 2. (The same pattern measured directly in the Transactions course.)',
+          active: ['worker', 'claim', 'skip', 'got'],
+          edges: ['w-c', 'c-s', 'c-g'],
+          subs: { skip: 'B skips row 1', got: 'B: row 2' },
+        },
+        {
+          title: 'Throughput cost',
+          note: 'Each claim and each completion is a transaction with a commit (WAL flush). Measured with concurrency 50: 10,000 jobs processed in 2,472–3,392 ms (median 3,046) against 363–1,134 ms on Redis on the same laptop.',
+          active: ['claim', 'table'],
+          edges: ['c-t'],
+          subs: { table: '10k in ~3 s' },
+        },
+      ],
+    },
+    {
+      title: 'A delayed job',
+      path: "INSERT state 'delayed', process_at_ms ✓ → worker sets a Node timer to the due time → promote ✓ → claim → 3 ms late (p50)",
+      summary: 'Delays are timed by the worker\'s own timer, not a 100 ms server tick.',
+      steps: [
+        {
+          title: 'The row waits as delayed',
+          note: 'state delayed, process_at_ms = timestamp + delay, indexed by job_delayed_idx (queue, process_at_ms) WHERE state = \'delayed\'.',
+          active: ['producer', 'table'],
+          edges: ['p-t'],
+          subs: { table: "row 6 'delayed'" },
+        },
+        {
+          title: '✓ Promoted on time',
+          note: 'The worker learns the next due time and waits with setTimeout for exactly that long. Measured on 20 jobs: lateness p50 3 ms, max 6 ms, against p50 56–60 ms and max 101–111 ms on Redis with hz 10 (Session 4, Concept 1).',
+          active: ['worker', 'claim', 'table', 'got'],
+          edges: ['w-c', 'c-t', 'c-g'],
+          subs: { got: '3 ms late (p50)' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Redis backend: the same job
+
+<Flow
+  title="BullMQ on Redis: a list push, a marker and RPOPLPUSH"
+  height={420}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'Queue (default)', x: 20, y: 20, w: 180 },
+    { id: 'wait', label: 'labels:wait', sub: 'list', x: 300, y: 20, w: 200 },
+    { id: 'marker', label: 'labels:marker', sub: 'ZADD 0 "0"', x: 600, y: 20, w: 180 },
+    { id: 'fetch', label: 'moveToActive', sub: 'Lua script', x: 300, y: 160, w: 200 },
+    { id: 'worker', label: 'Worker', sub: 'BZPOPMIN marker', x: 600, y: 160, w: 180 },
+    { id: 'got', label: '✓ Job popped', sub: 'RPOPLPUSH → active', x: 180, y: 300, w: 180 },
+    { id: 'empty', label: '✗ List empty', sub: 'block again', x: 420, y: 300, w: 180 },
+  ]}
+  edges={[
+    { id: 'p-w', from: 'producer', to: 'wait', label: 'LPUSH' },
+    { id: 'w-m', from: 'wait', to: 'marker', label: 'mark' },
+    { id: 'm-wk', from: 'marker', to: 'worker', label: 'wake' },
+    { id: 'wk-f', from: 'worker', to: 'fetch', label: 'EVALSHA' },
+    { id: 'f-w', from: 'fetch', to: 'wait' },
+    { id: 'f-g', from: 'fetch', to: 'got' },
+    { id: 'f-e', from: 'fetch', to: 'empty' },
+  ]}
+  cases={[
+    {
+      title: 'Add and fetch one job',
+      path: 'LPUSH + marker ✓ → BZPOPMIN returns → moveToActive: RPOPLPUSH ✓ → active + lock',
+      summary: 'Everything in memory, one script per step.',
+      subs: { worker: 'idle, blocking' },
+      steps: [
+        {
+          title: 'Add: list push and marker',
+          note: 'The add script writes the job hash, LPUSHes the id to wait and ZADDs member "0" with score 0 to the marker. Adding 10,000 in batches of 1,000: 152–219 ms (PostgreSQL: 212 ms).',
+          active: ['producer', 'wait', 'marker'],
+          edges: ['p-w', 'w-m'],
+          subs: { wait: 'job 1' },
+        },
+        {
+          title: 'The worker wakes',
+          note: 'BZPOPMIN on the marker returns at once. Measured add → processor start: p50 0.5–2.1 ms over three runs.',
+          active: ['marker', 'worker'],
+          edges: ['m-wk'],
+        },
+        {
+          title: '✓ Pop the job',
+          note: 'moveToActive: RPOPLPUSH wait active, SET the lock key with PX 30000. No transaction log flush: durability comes from AOF, written per command and fsynced once a second (Session 6). 10,000 jobs processed in 363–1,134 ms with concurrency 50.',
+          active: ['worker', 'fetch', 'wait', 'got'],
+          edges: ['wk-f', 'f-w', 'f-g'],
+          subs: { got: 'job 1 active' },
+        },
+      ],
+    },
+    {
+      title: 'Two workers race',
+      path: 'worker A: RPOPLPUSH ✓ job 1 → worker B: RPOPLPUSH ✓ job 2 or ✗ empty → Redis runs scripts one at a time',
+      summary: 'No locks needed: Redis executes one script at a time, so two workers can never pop the same id.',
+      subs: { wait: 'job 1' },
+      steps: [
+        {
+          title: 'A pops job 1',
+          note: 'Scripts run serially in Redis\'s single command thread; A\'s RPOPLPUSH removes job 1 from the list.',
+          active: ['fetch', 'wait', 'got'],
+          edges: ['f-w', 'f-g'],
+        },
+        {
+          title: '✗ B finds the list empty',
+          note: 'B\'s script runs after A\'s and finds nothing (or the next job). It returns no job and B goes back to blocking on the marker.',
+          active: ['worker', 'fetch', 'empty'],
+          edges: ['wk-f', 'f-e'],
+          subs: { empty: 'B blocks again' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Side by side
+
+Same script, same laptop, 10,000 jobs with a small JSON payload (`{ order, parcel }`, about 30 bytes), concurrency 50 (3 runs each; the Redis numbers spread widely because other containers were busy at the same time):
+
+| Measure | Redis 8.8.4 | PostgreSQL 17 |
+|---|---|---|
+| Add 10,000 (batches of 1,000) | 152–219 ms (medians of 3 runs, two sessions) | 212 ms (191–213) |
+| Process 10,000 | 363–1,134 ms | 2,472–3,392 ms (median 3,046) |
+| Add → processor start, p50 / p99 | 0.5–2.1 ms / 1.9–23 ms | 4.9 ms / 41.7 ms |
+| Delayed job lateness, p50 / max | 56–60 ms / 101–111 ms | 3 ms / 6 ms |
+| A job is | keys: hash + list/zset entries | one row in `bullmq.job` |
+| Durable when the add returns | after the next AOF fsync (≤ 1 s with everysec), Session 6 | at commit: WAL flushed by default (from the documentation) |
+| Inspect with | `redis-cli`, Bull Board | SQL: `SELECT state, count(*) FROM bullmq.job GROUP BY 1` |
+
+## What this means for you
+
+| Property | Consequence |
+|---|---|
+| Same API, different store | Moving a queue between backends is a constructor change, not a rewrite; test the features you use |
+| Jobs are rows | Backups, monitoring and access control come from the database you already run; jobs can be inspected with SQL |
+| Every state change is a commit | Several times slower per job; fine for thousands of jobs a minute, not for the peak rates Redis handles |
+| Commit durability | An acknowledged add is on disk (with default `synchronous_commit`), no AOF window |
+| Delays timed by the worker | Far more punctual delayed jobs than Redis at `hz 10` |
+| Connection pool vs concurrency | With the default pool (10 connections) and worker concurrency 50, 10,000 jobs took 6.9 s and 31 s in two runs; with `max: 20`, 2.4 s. Size the pool for the worker's concurrency |
+| New in BullMQ 6 | Younger than the Redis backend; check the release notes for features not yet supported |
+
+<Pitfall>
+Do not point the PostgreSQL backend at the same busy primary as your order tables without measuring. Each job is several committed transactions plus dead row versions that VACUUM must clean up: a queue processing 1,000 jobs a second adds thousands of commits a second to the WAL and to replication. Use a separate database (or at least watch `pg_stat_user_tables.n_dead_tup` for `bullmq.job`) and set `removeOnComplete`, so completed rows do not pile up.
+</Pitfall>
+
+## Real-world scenario: an internal tool without Redis
+
+An enabler's finance team runs a small reconciliation service: about 5,000 jobs a day that match marketplace payout reports against orders. It already uses PostgreSQL and has no Redis in its stack. With BullMQ 6 on the PostgreSQL backend they get retries, delays (re-check a payout in 6 hours), schedules (pull reports at 02:00) and flows without operating Redis, and every job is visible to their SQL dashboards. The order-ingestion service that handles 11.11 peaks stays on Redis: at its rate, 3–8 times the cost per job would need far more database capacity.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Transactions Session 5, Concept 4](/blogs/databases/transactions/session-5-locks-and-indexes/concept-4-nowait-skip-locked-timeouts) | `SKIP LOCKED` measured directly: how the claim query avoids waiting |
+| [Session 6, Concept 1](/blogs/message-queues/bullmq/session-6-redis-underneath/concept-1-persistence-and-crashes) | What Redis keeps after a crash, compared with a committed row |
+| [Session 4, Concept 1](/blogs/message-queues/bullmq/session-4-delays-priorities-schedules/concept-1-delayed-jobs) | Why Redis-backed delays are up to 100 ms late |
+| [Comparing Session 1 lab](/blogs/message-queues/comparing/session-1-log-vs-queue-vs-job-store/lab) | Where messages live in Kafka, RabbitMQ and BullMQ |
+
+## Key takeaways
+
+1. BullMQ 6 runs the same Queue/Worker code on PostgreSQL via `createPostgresBackend` (PostgreSQL 13+).
+2. Jobs are rows in `bullmq.job`; workers claim them with `FOR UPDATE SKIP LOCKED` and wake on `LISTEN/NOTIFY`.
+3. Measured: adds about as fast as Redis, processing 3–8× slower, start latency a few ms higher.
+4. Delayed jobs were more punctual on PostgreSQL (3 ms vs 56–60 ms median), and an acknowledged add is committed.
+5. Choose it for moderate volumes where you already run PostgreSQL; keep Redis for high-throughput queues.
+
+## Check questions
+
+1. What do you change in the Session 4 code to run a queue on PostgreSQL, and what must exist in the database first?
+2. Why does the claim query use `SKIP LOCKED`, and what would happen with a plain `FOR UPDATE`?
+3. Both backends serve priority-0 jobs before prioritized ones. Which part of the claim query shows this for PostgreSQL?
+4. Why were delayed jobs 3 ms late on PostgreSQL but 56–60 ms on Redis?
+5. Processing was 3–8 times slower on PostgreSQL. Name two reasons from the mechanics.
+6. A service handles 5,000 jobs a day and already runs PostgreSQL; another handles 50,000 orders an hour at 11.11 peak. Which backend for each, and why?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-5-flows-and-events/concept-5-postgresql-backend/answers">Worked answers to Q1–Q6</DeepDive>

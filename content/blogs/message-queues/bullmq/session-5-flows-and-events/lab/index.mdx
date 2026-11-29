@@ -1,0 +1,297 @@
+---
+title: "Lab and session quiz: Flows, progress and events"
+description: "Run a three-label order flow and watch the parent's dependencies drain, fail one child under each of the five failure options, stream progress and logs to a listener and see what a restarted listener misses, then run the same jobs on BullMQ 6's PostgreSQL backend."
+type: "how-to"
+tags: ["bullmq", "redis", "postgresql", "flows", "events", "progress", "lab"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/flows"
+  - "https://docs.bullmq.io/guide/events"
+  - "https://www.postgresql.org/docs/17/sql-select.html#SQL-FOR-UPDATE-SHARE"
+---
+
+<Tldr>
+Exercises 1–4 use the course Redis container `mq-redis` on `localhost:6379` and the Node.js project from the [BullMQ Session 1 lab](/blogs/message-queues/bullmq/session-1-jobs-in-redis/lab). Exercise 5 adds a PostgreSQL 17 container `mq-pg` on port **5433** (so it does not clash with a local PostgreSQL) and the `pg` driver. Every script cleans up its own queues. Counts, states and orders should match the lab output exactly; job ids (UUIDs) and times will differ.
+</Tldr>
+
+## Setup
+
+```bash
+docker start mq-redis                                    # from the Session 1 lab
+docker run -d --name mq-pg --memory 512m -p 5433:5432 \
+  -e POSTGRES_HOST_AUTH_METHOD=trust postgres:17-alpine  # Exercise 5 only; trust auth: a lab, not production
+npm install pg@8.23.1                                    # Exercise 5 only, in the same project as bullmq
+```
+
+## Exercise 1: an order flow (Concept 1)
+
+**Predict:** what is the parent's state right after `flow.add`? Which key tells you how many labels are still missing?
+
+```js
+// Exercise 1: a flow. One order parent, three label children; the keys before and after.
+import { FlowProducer, Queue, Worker } from 'bullmq';
+import IORedis from 'ioredis';
+const connection = { host: 'localhost', port: Number(process.env.REDIS_PORT || 6379) };
+const redis = new IORedis(connection);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const flow = new FlowProducer({ connection });
+const orders = new Queue('order', { connection }), labels = new Queue('label', { connection });
+await orders.obliterate({ force: true }); await labels.obliterate({ force: true });
+
+const tree = await flow.add({
+  name: 'ship-order', queueName: 'order', data: { order: 'SP-1001' },
+  children: [1, 2, 3].map(parcel => ({ name: 'make-label', queueName: 'label', data: { order: 'SP-1001', parcel } })),
+});
+const pid = tree.job.id;
+console.log('parent state:', await tree.job.getState());
+console.log('dependencies:', await redis.smembers(`bull:order:${pid}:dependencies`));
+console.log('label wait:', await redis.llen('bull:label:wait'), 'jobs');
+
+let lastLabelAt = 0, parentAt = 0, values;
+const labelWorker = new Worker('label', async job => {
+  await sleep(50 * job.data.parcel);
+  return { tracking: `VN${job.data.parcel}000` };
+}, { connection, concurrency: 3 });
+labelWorker.on('completed', () => { lastLabelAt = performance.now(); });
+const orderWorker = new Worker('order', async job => {
+  parentAt = performance.now();
+  values = await job.getChildrenValues();
+  return 'shipped';
+}, { connection });
+await sleep(700);
+console.log('processed hash:', await redis.hgetall(`bull:order:${pid}:processed`));
+console.log('parent got', Object.values(values).map(v => v.tracking), '| state', await tree.job.getState(),
+  `| started ${(parentAt - lastLabelAt).toFixed(1)} ms after the last label completed`);
+await labelWorker.close(); await orderWorker.close();
+await orders.obliterate({ force: true }); await labels.obliterate({ force: true });
+await flow.close(); await orders.close(); await labels.close(); redis.disconnect();
+```
+
+**Lab output:**
+
+```text
+parent state: waiting-children
+dependencies: [
+  'bull:label:a52f9112-4950-4de9-b091-9135244ac01c',
+  'bull:label:81b24812-4ebf-4063-b003-66789960b2da',
+  'bull:label:59dbd700-bd87-4b3e-999d-e686c35d39b2'
+]
+label wait: 3 jobs
+processed hash: {
+  'bull:label:a52f9112-4950-4de9-b091-9135244ac01c': '{"tracking":"VN1000"}',
+  'bull:label:81b24812-4ebf-4063-b003-66789960b2da': '{"tracking":"VN2000"}',
+  'bull:label:59dbd700-bd87-4b3e-999d-e686c35d39b2': '{"tracking":"VN3000"}'
+}
+parent got [ 'VN1000', 'VN2000', 'VN3000' ] | state completed | started 0.7 ms after the last label completed
+```
+
+**Compare:** the parent waited in `waiting-children` with three child keys in its dependencies set and started less than a millisecond after the last label completed (0.2–0.9 ms over several runs), with all three results.
+
+## Exercise 2: one label fails (Concept 2)
+
+**Predict:** for each option, does the parent end `waiting-children`, `failed` or `completed`, and does its processor run?
+
+```js
+// Exercise 2: label 2 fails on its only attempt. What happens to the parent under each option?
+import { FlowProducer, Queue, Worker } from 'bullmq';
+import IORedis from 'ioredis';
+const connection = { host: 'localhost', port: Number(process.env.REDIS_PORT || 6379) };
+const redis = new IORedis(connection);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const flow = new FlowProducer({ connection });
+const options = ['default', 'failParentOnFailure', 'continueParentOnFailure', 'ignoreDependencyOnFailure', 'removeDependencyOnFailure'];
+for (const option of options) {
+  // Fresh queue names per option, so a parent left waiting by one run cannot be picked up by the next.
+  const oq = `order-${option}`, lq = `label-${option}`;
+  const orders = new Queue(oq, { connection }), labels = new Queue(lq, { connection });
+  await orders.obliterate({ force: true }); await labels.obliterate({ force: true });
+  const opts = option === 'default' ? { attempts: 1 } : { [option]: true, attempts: 1 };
+  const tree = await flow.add({ name: 'ship-order', queueName: oq, data: {},
+    children: [1, 2, 3].map(parcel => ({ name: 'make-label', queueName: lq, data: { parcel }, opts })) });
+  const seen = [];
+  const lw = new Worker(lq, async job => {
+    await sleep(100 * job.data.parcel);
+    if (job.data.parcel === 2) throw new Error('carrier API 500');
+    return 'ok';
+  }, { connection });
+  const ow = new Worker(oq, async job => {
+    const ok = Object.keys(await job.getChildrenValues()).length;
+    const failed = Object.keys(await job.getFailedChildrenValues()).length;
+    seen.push(`processor ran (${ok} results, ${failed} failed)`);
+    return 'done';
+  }, { connection });
+  ow.on('failed', (job, err) => seen.push(`failed: ${err.message.slice(0, 40)}`));
+  await sleep(1200);
+  const p = `bull:${oq}:${tree.job.id}`;
+  console.log(`${option}: ${await tree.job.getState()} [${seen.join('; ') || 'processor never ran'}]` +
+    ` deps=${await redis.scard(`${p}:dependencies`)} processed=${await redis.hlen(`${p}:processed`)}` +
+    ` failed=${await redis.hlen(`${p}:failed`)} unsuccessful=${await redis.zcard(`${p}:unsuccessful`)}`);
+  await lw.close(); await ow.close();
+  await orders.obliterate({ force: true }); await labels.obliterate({ force: true });
+  await orders.close(); await labels.close();
+}
+await flow.close(); redis.disconnect();
+```
+
+**Lab output** (BullMQ also prints the `has pending dependencies` error with a stack trace for the `continueParentOnFailure` run):
+
+```text
+default: waiting-children [processor never ran] deps=1 processed=2 failed=0 unsuccessful=0
+failParentOnFailure: failed [failed: child bull:label-failParentOnFailure:a1b] deps=0 processed=2 failed=0 unsuccessful=1
+continueParentOnFailure: failed [processor ran (1 results, 1 failed); failed: Job bf6cc2e3-713e-43ff-8840-f6fc58ae61a8] deps=0 processed=2 failed=1 unsuccessful=0
+ignoreDependencyOnFailure: completed [processor ran (2 results, 1 failed)] deps=0 processed=2 failed=1 unsuccessful=0
+removeDependencyOnFailure: completed [processor ran (2 results, 0 failed)] deps=0 processed=2 failed=0 unsuccessful=0
+```
+
+**Compare:** only the default leaves the parent waiting forever. `failParentOnFailure` fails it without running it; `continueParentOnFailure` runs it while label 3 is still pending, so its completion is refused. Each option uses its own queue names: a parent left in `waiting-children` by one run would otherwise be picked up by the next run's worker once the queues are obliterated.
+
+## Exercises 3 and 4: progress, logs and events (Concepts 3 and 4)
+
+**Predict:** with `keepLogs: 3` and four `job.log` calls, which lines remain? A listener restarted with default options: how many of the 100 completions that happened while it was down does it receive?
+
+```js
+// Exercises 3-4: progress, logs and the events stream; what a restarted listener misses.
+import { Queue, Worker, QueueEvents } from 'bullmq';
+import IORedis from 'ioredis';
+const connection = { host: 'localhost', port: Number(process.env.REDIS_PORT || 6379) };
+const redis = new IORedis(connection);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const queue = new Queue('export', { connection });
+await queue.obliterate({ force: true });
+
+// 3. Progress and logs reach a listener.
+const events = new QueueEvents('export', { connection }); await events.waitUntilReady();
+const seen = [];
+events.on('progress', ({ data }) => seen.push(`progress ${data.pct}%`));
+events.on('completed', ({ returnvalue }) => seen.push(`completed ${returnvalue}`));
+const worker = new Worker('export', async job => {
+  for (const pct of [25, 50, 75, 100]) {
+    await job.updateProgress({ pct, rows: pct * 400 });
+    await job.log(`exported ${pct * 400} rows`);
+  }
+  return 'orders-2026-11.csv';
+}, { connection });
+const job = await queue.add('export-orders', { month: '2026-11' }, { keepLogs: 3 });
+await job.waitUntilFinished(events, 10000);
+await sleep(100);
+console.log('listener saw:', seen.join(', '));
+console.log('progress field:', await redis.hget(`bull:export:${job.id}`, 'progress'));
+console.log('logs (keepLogs 3):', await redis.lrange(`bull:export:${job.id}:logs`, 0, -1));
+console.log('stream entries:', (await redis.xrange('bull:export:events', '-', '+')).map(e => e[1][1]).join(' '));
+
+// 4. The listener is down while 100 jobs complete.
+await events.close();
+await queue.addBulk(Array.from({ length: 100 }, (_, i) => ({ name: 'y', data: { i } })));
+while ((await queue.getCompletedCount()) < 101) await sleep(50);
+await worker.close();
+for (const lastEventId of [undefined, '0-0']) {
+  let got = 0;
+  const qe = new QueueEvents('export', { connection, ...(lastEventId ? { lastEventId } : {}) });
+  qe.on('completed', () => got++);
+  await qe.waitUntilReady(); await sleep(1000);
+  console.log(`restarted listener, lastEventId ${lastEventId ?? '$ (default)'}: ${got} completed events`);
+  await qe.close();
+}
+console.log('XLEN', await redis.xlen('bull:export:events'), '| maxLenEvents', await redis.hget('bull:export:meta', 'opts.maxLenEvents'));
+await queue.obliterate({ force: true }); await queue.close(); redis.disconnect();
+```
+
+**Lab output:**
+
+```text
+listener saw: progress 25%, progress 50%, progress 75%, progress 100%, completed orders-2026-11.csv
+progress field: {"pct":100,"rows":40000}
+logs (keepLogs 3): [ 'exported 20000 rows', 'exported 30000 rows', 'exported 40000 rows' ]
+stream entries: added waiting active progress progress progress progress completed drained
+restarted listener, lastEventId $ (default): 0 completed events
+restarted listener, lastEventId 0-0: 101 completed events
+XLEN 810 | maxLenEvents 10000
+```
+
+**Compare:** the listener saw every update live; the hash kept only the last progress value. Restarted at `$` it received nothing; from `0-0` it replayed the 101 completed entries still in the stream (the stream had only 810 entries, so nothing had been trimmed yet; on a busy queue the oldest would be gone).
+
+## Exercise 5: the PostgreSQL backend (Concept 5)
+
+**Predict:** in which order will `SELECT … ORDER BY state, priority, seq` list three plain jobs, one delayed and one with priority 1? Is processing 10,000 jobs faster or slower than on Redis?
+
+```js
+// Exercise 5: the same jobs on BullMQ's PostgreSQL backend. Needs: npm install pg@8.23.1
+import { Queue, Worker, createPostgresBackend } from 'bullmq';
+import pg from 'pg';
+const url = process.env.PG_URL || 'postgres://postgres@localhost:5433/postgres';
+const connection = { connectionString: url, max: 20, migrate: true };   // pool of 20; migrate creates schema bullmq
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const queue = new Queue('labels', { connection }, createPostgresBackend);
+await queue.waitUntilReady();
+await queue.obliterate({ force: true });
+
+// Rows, not keys.
+await queue.addBulk(Array.from({ length: 3 }, (_, i) => ({ name: 'make-label', data: { order: `TT-${i}` } })));
+await queue.add('later', {}, { delay: 60000 });
+await queue.add('urgent', {}, { priority: 1 });
+const db = new pg.Client({ connectionString: url }); await db.connect();
+console.table((await db.query("SELECT id, name, state, priority, seq FROM bullmq.job WHERE queue = 'labels' ORDER BY state, priority, seq")).rows);
+await queue.obliterate({ force: true });
+
+// Throughput and delay accuracy.
+const jobs = Array.from({ length: 10000 }, (_, i) => ({ name: 'make-label', data: { order: `TT-${i}`, parcel: 1 } }));
+let t = Date.now();
+for (let i = 0; i < jobs.length; i += 1000) await queue.addBulk(jobs.slice(i, i + 1000));
+console.log('add 10,000:', Date.now() - t, 'ms');
+let done = 0; t = Date.now();
+const worker = new Worker('labels', async () => { done++; }, { connection, concurrency: 50, removeOnComplete: { count: 0 } }, createPostgresBackend);
+while (done < 10000) await sleep(20);
+console.log('process 10,000:', Date.now() - t, 'ms');
+await worker.close();
+const late = [];
+const w2 = new Worker('labels', async job => { late.push(Date.now() - (job.timestamp + job.opts.delay)); }, { connection }, createPostgresBackend);
+await w2.waitUntilReady();
+for (let i = 0; i < 20; i++) await queue.add('d', {}, { delay: 2000 + i * 113 });
+await sleep(6000); late.sort((a, b) => a - b);
+console.log(`delayed jobs late by: median ${late[10]} ms, max ${late[19]} ms`);
+await w2.close(); await queue.obliterate({ force: true }); await queue.close(); await db.end();
+```
+
+**Lab output:**
+
+```text
+┌─────────┬─────┬──────────────┬───────────┬──────────┬─────────┐
+│ (index) │ id  │ name         │ state     │ priority │ seq     │
+├─────────┼─────┼──────────────┼───────────┼──────────┼─────────┤
+│ 0       │ '1' │ 'make-label' │ 'waiting' │ 0        │ '90531' │
+│ 1       │ '2' │ 'make-label' │ 'waiting' │ 0        │ '90532' │
+│ 2       │ '3' │ 'make-label' │ 'waiting' │ 0        │ '90533' │
+│ 3       │ '5' │ 'urgent'     │ 'waiting' │ 1        │ '90535' │
+│ 4       │ '4' │ 'later'      │ 'delayed' │ 0        │ '90534' │
+└─────────┴─────┴──────────────┴───────────┴──────────┴─────────┘
+add 10,000: 399 ms
+process 10,000: 3976 ms
+delayed jobs late by: median 9 ms, max 60 ms
+```
+
+Run it a second time with `max: 20` removed from the connection (the `pg` default pool is 10 connections): the lab measured 6.9 s and 31 s for the same 10,000 jobs, against 2.4–4.0 s with 20 connections. The same jobs on Redis took 0.4–1.1 s (Concept 5). While it runs, watch the claims in another terminal:
+
+```bash
+docker exec mq-pg psql -U postgres -c "SELECT state, count(*) FROM bullmq.job GROUP BY state"
+```
+
+**Compare:** jobs are rows; the worker claims them with `FOR UPDATE SKIP LOCKED` in `ORDER BY priority, seq`, so the priority-0 jobs come first, as on Redis.
+
+## Reset
+
+```bash
+docker rm -f mq-pg       # Exercise 5's container; the Redis container stays for the next session
+```
+
+## Session quiz
+
+1. Which Redis key holds a flow parent while its children run, and which key shrinks as children complete?
+2. How did the parent in Exercise 1 learn the three tracking numbers?
+3. Under default options, label 2 failed. Why did the parent stay in `waiting-children`, and what would you monitor to catch it?
+4. Under `continueParentOnFailure`, the parent ran but still ended failed. Why?
+5. Which two keys does `job.updateProgress` write, and why does a later reader see only the last value?
+6. Why did the restarted listener receive 0 completed events with the default options, and when does `lastEventId: '0-0'` stop helping?
+7. In Exercise 5, why did the job with priority 1 come after the three plain jobs?
+8. Give one reason to choose BullMQ's PostgreSQL backend and one to stay on Redis, with numbers from this lab.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-5-flows-and-events/lab/answers">Answers to the session quiz</DeepDive>

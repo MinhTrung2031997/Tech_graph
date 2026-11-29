@@ -1,0 +1,182 @@
+---
+title: "Concept 4: Queue events are a capped Redis stream"
+description: "Every state change of every job is appended to the queue's Redis stream bull:<queue>:events, capped at about 10,000 entries; QueueEvents reads it with blocking XREAD starting from '$'. Measured on Redis 8.8.4: an export job with four progress updates produced 9 entries; after 30,000 jobs the stream held 10,012 entries (481,597 bytes); a listener restarted with the default '$' received 0 of 100 completed events that happened while it was down; add → waitUntilFinished took 1.52 ms at the median."
+type: "concept"
+tags: ["bullmq", "redis", "events", "redis-streams", "queue-events"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/events"
+  - "https://redis.io/docs/latest/develop/data-types/streams/"
+---
+
+<Tldr>
+The scripts that add, move and finish jobs also **`XADD`** an entry to the queue's stream **`bull:<queue>:events`** (`added`, `waiting`, `active`, `progress`, `completed`, `failed`, `delayed`, `drained`, …), with **`MAXLEN ~ 10000`** (`opts.maxLenEvents` in the queue's meta). A `QueueEvents` instance reads that stream with blocking **`XREAD`**, by default starting at **`$`**, which means "only entries added after I connect". Measured: an export job with four progress updates produced **9 entries**. After **30,000** jobs the stream held **10,012** entries in **481,597 bytes**: approximate trimming, so older events are simply gone. A listener restarted with the default received **0 of 100** completed events that happened while it was down; restarted with `lastEventId: '0-0'` it replayed the **4,950** completed events still in the stream. `job.waitUntilFinished(queueEvents)` returned **1.52 ms** after `add` at the median (p99 4.46 ms).
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `bull:export:events` | Redis stream: append-only entries with an id `<ms>-<seq>` and field/value pairs (`event completed jobId 1 returnvalue …`) |
+| `MAXLEN ~ 10000` | Each `XADD` trims the stream to about 10,000 entries; `~` lets Redis trim whole internal nodes, so it can be a little longer |
+| `QueueEvents` | Listener: `XREAD BLOCK 10000 STREAMS bull:<queue>:events <lastId>` in a loop, emitting one Node.js event per entry |
+| `lastEventId` | Where a new listener starts. Default `$`: only new entries. `0-0`: everything still in the stream |
+| `waitUntilFinished(qe)` | Resolves when the listener sees this job's `completed` (or rejects on `failed`) |
+| Worker events (`worker.on('completed')`) | Local Node.js events in the worker process, not read from the stream |
+| **✓ / ✗** | The entry is still in the stream and reaches the listener / it was trimmed, or written before the listener's start position |
+
+The nine entries of the export job, in order: `added`, `waiting`, `active`, four `progress`, `completed` with `returnvalue` and `prev active`, and `drained` when the queue became empty. A job with one progress update produced six (listed in Concept 3).
+
+## The path of an event
+
+<Flow
+  title="BullMQ: events from the scripts to listeners"
+  height={400}
+  nodes={[
+    { id: 'scripts', label: 'BullMQ scripts', sub: 'add, move, finish', x: 20, y: 20, w: 180 },
+    { id: 'stream', label: 'export:events', sub: 'stream, MAXLEN ~10000', x: 300, y: 20, w: 210 },
+    { id: 'live', label: 'Listener A', sub: 'connected, XREAD', x: 600, y: 20, w: 180 },
+    { id: 'kept', label: '✓ Entry kept', sub: 'within ~10,000', x: 200, y: 160, w: 180 },
+    { id: 'trimmed', label: '✗ Entry trimmed', sub: 'oldest dropped', x: 420, y: 160, w: 180 },
+    { id: 'late', label: 'Listener B', sub: 'restarted', x: 600, y: 160, w: 180 },
+    { id: 'missed', label: '✗ Missed', sub: "started at '$'", x: 420, y: 300, w: 180 },
+    { id: 'replay', label: '✓ Replayed', sub: "lastEventId '0-0'", x: 620, y: 300, w: 170 },
+  ]}
+  edges={[
+    { id: 's-st', from: 'scripts', to: 'stream', label: 'XADD' },
+    { id: 'st-live', from: 'stream', to: 'live', label: 'XREAD' },
+    { id: 'st-k', from: 'stream', to: 'kept' },
+    { id: 'st-t', from: 'stream', to: 'trimmed' },
+    { id: 'late-m', from: 'late', to: 'missed' },
+    { id: 'late-r', from: 'late', to: 'replay' },
+    { id: 'st-late', from: 'stream', to: 'late' },
+  ]}
+  cases={[
+    {
+      title: 'A connected listener',
+      path: 'script XADD ✓ → entry in stream ✓ → listener A blocked in XREAD wakes → Node event → waitUntilFinished resolves (1.52 ms p50)',
+      summary: 'A listener that is connected sees every entry, in order, within milliseconds.',
+      steps: [
+        {
+          title: 'The finish script appends completed',
+          note: 'moveToFinished XADDs bull:entry:events MAXLEN ~ 10000 * event completed jobId 1 returnvalue {"file":"a.csv"} prev active, in the same script that moves the job to completed.',
+          active: ['scripts', 'stream'],
+          edges: ['s-st'],
+          subs: { stream: '…-0 completed jobId 1' },
+        },
+        {
+          title: 'Listener A wakes',
+          note: 'It was blocked in XREAD BLOCK 10000 STREAMS bull:entry:events <its last id>. Redis returns the new entry; QueueEvents emits completed { jobId: "1", returnvalue: {...} } and remembers the entry id for its next XREAD.',
+          code: "queueEvents.on('completed', ({ jobId, returnvalue }) => notify(jobId, returnvalue));",
+          active: ['stream', 'live', 'kept'],
+          edges: ['st-live', 'st-k'],
+          subs: { live: 'completed jobId 1' },
+        },
+        {
+          title: 'waitUntilFinished',
+          note: 'An HTTP handler that adds a job and awaits job.waitUntilFinished(queueEvents) is built on the same listener. Measured over 300 jobs with an idle worker: add → resolved p50 1.52 ms, p99 4.46 ms, max 5.01 ms.',
+          code: 'const result = await (await queue.add(\'z\', {})).waitUntilFinished(queueEvents);',
+          active: ['scripts', 'stream', 'live'],
+          edges: ['s-st', 'st-live'],
+        },
+      ],
+    },
+    {
+      title: '30,000 jobs: the stream is capped',
+      path: '30,000 jobs × ~3 entries → XADD MAXLEN ~ 10000 → ✓ newest ~10,000 kept → ✗ older entries trimmed',
+      summary: 'The stream is a short window of recent events, not a history.',
+      steps: [
+        {
+          title: 'Every XADD trims',
+          note: 'opts.maxLenEvents in bull:export:meta was 10000. Each XADD with MAXLEN ~ 10000 lets Redis drop whole old nodes of the stream once it is longer.',
+          active: ['scripts', 'stream', 'trimmed'],
+          edges: ['s-st', 'st-t'],
+        },
+        {
+          title: 'What is left',
+          note: 'After 30,000 jobs (each at least added, waiting, active, completed): XLEN 10012, MEMORY USAGE 481,597 bytes, about 48 bytes per entry. The first remaining id was 1795913502946-45: everything before it is gone.',
+          active: ['stream', 'kept', 'trimmed'],
+          edges: ['st-k', 'st-t'],
+          subs: { stream: 'XLEN 10012, 482 KB', kept: 'newest 10,012' },
+        },
+      ],
+    },
+    {
+      title: 'A listener that was down',
+      path: 'listener stopped → 100 jobs complete → restart with $ → ✗ 0 events · restart with 0-0 → ✓ 4,950 completed events replayed',
+      summary: 'QueueEvents is not a durable subscription: where it starts is your choice, and trimmed entries are lost.',
+      subs: { live: 'stopped' },
+      steps: [
+        {
+          title: '100 jobs complete while nobody listens',
+          note: 'The entries are appended as usual; the stream does not know about listeners.',
+          active: ['scripts', 'stream'],
+          edges: ['s-st'],
+          subs: { stream: '+100 completed' },
+        },
+        {
+          title: '✗ Restart with the default $',
+          note: 'A new QueueEvents starts XREAD at $, the end of the stream. Measured: 0 of the 100 completed events received in the following second.',
+          active: ['stream', 'late', 'missed'],
+          edges: ['st-late', 'late-m'],
+          subs: { missed: '0 of 100' },
+        },
+        {
+          title: '✓ Restart with lastEventId 0-0',
+          note: 'Starting from the beginning replayed every completed entry still in the stream: 4,950, including the 100, but not the earlier ones already trimmed. To resume exactly, persist the last entry id you processed and pass it as lastEventId; to never miss a completion, record results in your database from the worker instead.',
+          code: "new QueueEvents('export', { connection, lastEventId: savedId ?? '0-0' });",
+          active: ['stream', 'late', 'replay', 'kept'],
+          edges: ['st-late', 'late-r', 'st-k'],
+          subs: { replay: '4,950 replayed' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+| Property | Consequence |
+|---|---|
+| One stream per queue | Every listener reads every event of the queue; filter by `jobId` yourself |
+| Capped at about 10,000 entries | On a busy queue (thousands of jobs a minute) the window is seconds to minutes long |
+| Default start `$` | A restarted listener misses what happened while it was down |
+| No consumer groups, no acks | Unlike Kafka consumer groups, nothing tracks which events a listener processed |
+| Cheap and fast | About 48 bytes per entry; events arrive within 1–5 ms |
+| `maxLenEvents` option | Raise it for longer replay windows, at the cost of memory |
+
+<Pitfall>
+Do not drive business logic from `QueueEvents` alone, such as "when the label job completes, mark the order shipped". A listener that restarts at the wrong moment misses the event, and the order is never marked. Put the business step in the worker (or in a flow parent, Concept 1), so it runs as part of the job, and use events for dashboards, WebSocket updates and `waitUntilFinished` in request handlers.
+</Pitfall>
+
+## Real-world scenario: live order-import status for an ops team
+
+During the 11.11 import of 300,000 marketplace orders, the ops dashboard showed import progress per shop. A `QueueEvents` listener in the dashboard backend pushed `progress` and `failed` events to the browser. When the backend was redeployed mid-import, it came back with the default `$` and the failed-job panel stayed empty, although 40 jobs had failed in the meantime: the queue processed about 3,000 jobs a minute, so the 10,000-entry stream covered only about a minute. The fix was to read the counts and the failed list from the queue itself (`getJobCounts()`, `getFailed()`) when the page loads and use events only for live increments.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 3 | Progress updates are entries in this stream |
+| [Kafka Session 3 lab](/blogs/message-queues/kafka/session-3-consumers-and-groups/lab) | Kafka consumer groups store committed offsets: durable resumption |
+| [RabbitMQ Session 4 lab](/blogs/message-queues/rabbitmq/session-4-queue-types/lab) | RabbitMQ streams: replay from an offset with retention you choose |
+| [Replication Session 7, Concept 5](/blogs/databases/replication/session-7-logical-replication-cdc/concept-5-delivery-and-outbox) | When an event must not be lost, it belongs in the database (outbox) |
+
+## Key takeaways
+
+1. Job state changes are appended to `bull:<queue>:events`, a Redis stream capped at about 10,000 entries.
+2. `QueueEvents` reads it with blocking `XREAD`, from `$` by default.
+3. After 30,000 jobs only 10,012 entries (482 KB) remained; older events were gone.
+4. A listener restarted with `$` got 0 of the 100 events it missed; `0-0` replays only what is still in the stream.
+5. Use events for live UI and `waitUntilFinished`; keep business logic in workers.
+
+## Check questions
+
+1. Which nine entries did the export job with four progress updates produce, and which script wrote each?
+2. Why did the stream hold 10,012 entries and not exactly 10,000?
+3. A listener restarted with the default options. Why did it receive none of the 100 completed events, and what would make it resume where it stopped?
+4. Restarted with `lastEventId: '0-0'`, the listener replayed 4,950 completed events. Why not 30,100?
+5. Compare `QueueEvents` with a Kafka consumer group: what does Kafka store that BullMQ does not?
+6. A request handler awaits `waitUntilFinished` for a 2-second job. What happens if the `QueueEvents` instance reconnects during those 2 seconds?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-5-flows-and-events/concept-4-queue-events/answers">Worked answers to Q1–Q6</DeepDive>
