@@ -1,0 +1,205 @@
+---
+title: "Concept 4: Unbounded arrays, the 16 MB limit and the bucket pattern"
+description: "One product document grown review by review in MongoDB 8.0: a single $push cost 0.7–2.6 ms at 0.29 MB, 5.0 ms at 5.5 MB and 12.8–13.0 ms at 13.8 MB (4.4 to 53 ms under heavy load); at 58,495 reviews (16.00 MB) the next one failed with 'Resulting document after update is larger than 16777216'. The bucket pattern (200 reviews per document) kept inserts at 0.21–0.38 ms at any size, at the price of a slightly more complex read."
+type: "concept"
+tags: ["schema-design", "mongodb", "arrays", "document-limit", "bucket-pattern"]
+status: "draft"
+sources:
+  - "https://www.mongodb.com/docs/manual/reference/limits/#mongodb-limit-BSON-Document-Size"
+  - "https://www.mongodb.com/docs/manual/data-modeling/design-patterns/group-data/bucket-pattern/"
+  - "https://www.mongodb.com/docs/manual/core/gridfs/"
+---
+
+<Tldr>
+An array that grows with the business is a time bomb with a visible fuse. One product document received reviews of 290 bytes each, in batches of 1,000, with 50 single-review `$push` operations timed at each checkpoint. The cost per `$push` climbed with the document, roughly in proportion to its size: **0.7–2.6 ms at 0.29 MB, 5.0–5.1 ms at 5.5 MB, 10.0–10.1 ms at 11.0 MB, 12.8–13.0 ms at 13.8 MB** in two runs on a quiet server (4.4 → 53 ms in a run while other databases were busy), because each change rewrites the whole document. Then the limit: a batch failed at 58,350 reviews (15.96 MB) with `BSONObj size: 17022394 (0x103BDBA) is invalid. Size must be between 0 and 16793600(16MB)`, and single reviews failed after **58,495 reviews (16.00 MB)** with error 10334, **`Resulting document after update is larger than 16777216`**. An insert over the limit gets `object to insert too large. size in bytes: 16777241, max size: 16777216`. The limit is per document and cannot be raised. The **bucket pattern** stores reviews in documents of at most 200 (about 57 kB): product 1's 20,000 reviews became 100 buckets, adding a review cost **0.21–0.38 ms** whatever the total, and a new bucket was created by an upsert every 200 reviews. Reading the newest 10 then means reading the newest bucket or two (1.5–2.8 ms in this client-side version), so buckets suit append-heavy lists read in ranges: stock movements, order events, metrics.
+</Tldr>
+
+## Growth, measured
+
+| Term | Meaning |
+|---|---|
+| BSON document limit | 16 MiB = 16,777,216 bytes per document, for inserts and for the result of an update |
+| Unbounded array | An embedded array whose length grows with time or popularity (reviews, events, followers) |
+| Bucket | A document holding a bounded slice of a list: up to N entries, or one hour, one day |
+| **✓ / ✗** | Write accepted / rejected or slowed |
+
+| Reviews in the document | Document size | ms per single `$push`, quiet runs 2 and 3 | busy run 1 |
+|---|---|---|---|
+| 1,050 | 0.29 MB | 2.64 / 0.68 | 4.44 |
+| 5,100 | 1.39 MB | 2.46 / 2.16 | 9.40 |
+| 10,150 | 2.77 MB | 2.64 / 2.28 | 10.90 |
+| 20,200 | 5.52 MB | 5.06 / 4.98 | 12.48 |
+| 30,250 | 8.27 MB | 7.20 / 7.20 | 17.26 |
+| 40,300 | 11.02 MB | 10.02 / 10.14 | 25.38 |
+| 50,350 | 13.77 MB | 12.76 / 13.02 | 53.28 |
+| 58,495 | 16.00 MB | next `$push` rejected (all three runs) | |
+
+Each figure is the mean of 50 single-review `$push` operations. On a quiet server the cost grew by about 0.9 ms per MB of document; under load the large document suffered most (53 ms at 13.8 MB), because every write copies and compresses all of it. A referenced review costs 0.12–0.21 ms regardless of how many exist (Concept 3).
+
+<Flow
+  title="MongoDB: one product document grows to the limit"
+  height={360}
+  nodes={[
+    { id: 'app', label: 'Review writer', sub: '$push one review', x: 20, y: 20, w: 200 },
+    { id: 'doc', label: 'growth { _id: 1 }', sub: 'reviews array', x: 300, y: 20, w: 200 },
+    { id: 'wt', label: 'WiredTiger', sub: 'writes a new version', x: 580, y: 20, w: 200 },
+    { id: 'lim', label: '16 MB check', sub: '16,777,216 bytes', x: 300, y: 180, w: 200 },
+    { id: 'res', label: 'Result', sub: 'state', x: 580, y: 180, w: 200 },
+  ]}
+  edges={[
+    { id: 'app-doc', from: 'app', to: 'doc', label: '$push' },
+    { id: 'doc-wt', from: 'doc', to: 'wt', label: 'rewrite' },
+    { id: 'doc-lim', from: 'doc', to: 'lim' },
+    { id: 'lim-res', from: 'lim', to: 'res' },
+    { id: 'wt-res', from: 'wt', to: 'res' },
+  ]}
+  cases={[
+    {
+      title: 'Growing: every write gets slower',
+      path: '$push ✓ accepted → whole document rewritten → 0.7–2.6 ms at 0.29 MB … 13 ms at 13.8 MB',
+      summary: 'The write cost follows the document size, not the change size.',
+      steps: [
+        {
+          title: 'A small document',
+          note: '1,050 reviews, 0.29 MB: 0.68–2.64 ms per single-review $push (quiet runs).',
+          code: "db.growth.updateOne({ _id: 1 }, { $push: { reviews: { review_id: n, customer_id: 7, rating: 5, text: 'x'.repeat(200), created_at: new Date() } } })",
+          active: ['app', 'doc', 'wt', 'res'],
+          edges: ['app-doc', 'doc-wt', 'wt-res'],
+          subs: { doc: '0.29 MB', res: '✓ 0.7–2.6 ms' },
+        },
+        {
+          title: 'A large document',
+          note: '50,350 reviews, 13.77 MB: 12.76–13.02 ms for the same 290-byte change (53.28 ms in the busy run). On a replica set the oplog entry describes only the change (from the documentation), but the primary and each secondary still write a new 13.77 MB version; the cache holds old and new versions until they are evicted.',
+          active: ['app', 'doc', 'wt', 'res'],
+          edges: ['app-doc', 'doc-wt', 'wt-res'],
+          subs: { doc: '13.77 MB', res: '✗ 13–53 ms per review' },
+        },
+      ],
+    },
+    {
+      title: 'At the limit: writes rejected',
+      path: 'batch of 1,000 ✗ at 15.96 MB → single $push ✓ 145 more → 58,495 reviews, 16.00 MB ✗ every further $push rejected',
+      summary: 'The document is now read-only for this array.',
+      steps: [
+        {
+          title: 'A batch crosses the limit',
+          note: 'At 58,350 reviews (15.96 MB) the next $each of 1,000 would make 17,022,394 bytes: MongoServerError 10334: BSONObj size: 17022394 (0x103BDBA) is invalid. Size must be between 0 and 16793600(16MB) First element: _id: 1. The update is rejected as a whole; the document is unchanged.',
+          active: ['doc', 'lim', 'res'],
+          edges: ['doc-lim', 'lim-res'],
+          subs: { lim: '✗ 17,022,394 B', res: '✗ batch rejected' },
+        },
+        {
+          title: 'Single reviews until it is full',
+          note: '145 more single reviews fit; review 58,496 failed: 10334 - Resulting document after update is larger than 16777216. From now on the product cannot receive reviews in this shape. Inserting a new document over the limit fails too: object to insert too large. size in bytes: 16777241, max size: 16777216.',
+          active: ['app', 'doc', 'lim', 'res'],
+          edges: ['app-doc', 'doc-lim', 'lim-res'],
+          subs: { doc: '16.00 MB, 58,495', res: '✗ writes rejected' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## The bucket pattern
+
+<Flow
+  title="MongoDB: reviews in buckets of 200"
+  height={340}
+  nodes={[
+    { id: 'app', label: 'Review writer', sub: 'upsert', x: 20, y: 20, w: 200 },
+    { id: 'idx', label: 'Index', sub: '{ product_id, first_at: -1 }', x: 300, y: 20, w: 220 },
+    { id: 'full', label: 'Buckets 1–100', sub: '200 reviews each, full', x: 580, y: 20, w: 200 },
+    { id: 'open', label: 'Open bucket', sub: 'count < 200', x: 580, y: 180, w: 200 },
+    { id: 'page', label: 'Product page', sub: 'newest 10', x: 20, y: 180, w: 200 },
+  ]}
+  edges={[
+    { id: 'app-idx', from: 'app', to: 'idx', label: 'find open' },
+    { id: 'idx-open', from: 'idx', to: 'open', label: '$push' },
+    { id: 'idx-full', from: 'idx', to: 'full', quiet: true },
+    { id: 'page-idx', from: 'page', to: 'idx', label: 'sort, limit 2' },
+  ]}
+  cases={[
+    {
+      title: 'Add a review',
+      path: 'index ✓ finds the bucket with count < 200 → $push + $inc ✓ 0.21–0.38 ms → full? upsert ✓ creates a new bucket',
+      summary: 'Each write touches a document of at most about 57 kB.',
+      steps: [
+        {
+          title: 'Push into the open bucket',
+          note: 'Product 1\'s 20,000 reviews were loaded as 100 buckets of 200 (average 56,660 bytes). Each new review: 0.27–0.38 ms for product 1, 0.21–0.27 ms for product 2. The cost no longer depends on how many reviews the product has.',
+          code: "db.review_buckets.updateOne(\n  { product_id: 1, count: { $lt: 200 } },\n  { $push: { reviews: review }, $inc: { count: 1 }, $setOnInsert: { first_at: review.created_at } },\n  { upsert: true })",
+          active: ['app', 'idx', 'open'],
+          edges: ['app-idx', 'idx-open'],
+          subs: { open: '✓ 0.21–0.38 ms' },
+        },
+        {
+          title: 'A full bucket starts a new one',
+          note: 'When no bucket matches count < 200, the upsert inserts a new bucket with the filter fields (product_id), the pushed review, count 1 and first_at. Each round of 200 reviews created exactly 1 new bucket. Two writers racing at the boundary can both create a bucket; that leaves one bucket slightly under-filled, which is harmless.',
+          active: ['idx', 'full', 'open'],
+          edges: ['idx-full'],
+          subs: { full: 'never written again' },
+        },
+      ],
+    },
+    {
+      title: 'Read the newest 10',
+      path: 'index ✓ newest 2 buckets → 400 reviews fetched → sorted and cut to 10 → 1.5–2.8 ms',
+      summary: 'Writes got cheaper; reads now touch one or two 57 kB buckets.',
+      steps: [
+        {
+          title: 'The newest buckets',
+          note: 'find({ product_id }).sort({ first_at: -1 }).limit(2), then the client sorts the reviews and keeps 10: 2.4–2.8 ms for product 1, 1.5–1.7 ms for product 2. Two buckets are needed when the newest one holds fewer than 10. A $slice projection on the newest bucket, or a subset kept on the product (Concept 1), makes this page cheaper; the buckets then serve paging and history.',
+          code: 'db.review_buckets.find({ product_id: 1 }).sort({ first_at: -1 }).limit(2)',
+          active: ['page', 'idx', 'open', 'full'],
+          edges: ['page-idx', 'idx-open', 'idx-full'],
+          subs: { page: '1.5–2.8 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Where unbounded lists come from in a marketplace
+
+| List | Grows with | Shape |
+|---|---|---|
+| Reviews per product | popularity | reference (+ subset on the product) |
+| Orders per customer | time | reference (`orders.customer_id`), never an array in `customers` |
+| Stock movements per SKU | every order and shipment | bucket per SKU per day, or one document per movement |
+| Status events per order | bounded (about 10) | embed |
+| Price history per listing | time | bucket per listing per month, or a separate collection ([Session 4](/blogs/databases/schema-design/session-4-products-and-skus/concept-4-prices-and-history)) |
+| Large files (invoices, images) | n/a | object storage or GridFS, not a document field |
+
+<Pitfall>
+Discovering the limit in production. The failure arrives on the most popular product first, as an error on an ordinary write (`Resulting document after update is larger than 16777216`), long after the design was chosen, and it comes after months in which that product's writes were already 10 times slower than everyone else's. If a list has no business maximum, do not embed it; if you must, cap it with `$slice` on every `$push` and keep the full list elsewhere.
+</Pitfall>
+
+## Real-world scenario: stock movements during a campaign
+
+Each SKU's stock document kept an array of movements (sale, return, inbound) for auditing. During a campaign the top SKU received 30,000 sales in a week; its document passed several megabytes, every sale's `$push` slowed down, and stock updates for that SKU started to queue behind each other. The fix: keep the current quantity in a small stock document (updated with `$inc`), and write movements into day buckets (`{ sku, day, count, movements: [...] }`, capped at 1,000 per bucket) or into their own collection with a TTL or archive job.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 3 | Why a write to a large document costs the whole document |
+| Concept 5 | The same growth problem with a JSONB array in PostgreSQL |
+| [Session 7, Concept 4](/blogs/databases/schema-design/session-7-history-and-audit/concept-4-append-only-ledgers) | Append-only event tables as the relational answer |
+
+## Key takeaways
+
+1. A `$push` rewrites the whole document: 0.7–2.6 ms at 0.29 MB, about 13 ms at 13.8 MB (53 ms under load) for the same 290-byte review.
+2. The limit is 16,777,216 bytes per document; after 58,495 reviews every further write to the array failed with error 10334.
+3. Buckets keep each document bounded: 0.21–0.38 ms per review at any total, a new bucket per 200.
+4. Unbounded lists belong in their own collection or in buckets; a subset on the parent serves the page.
+
+## Check questions
+
+1. Why did one `$push` get 5 to 20 times slower as the document grew from 0.29 MB to 13.8 MB?
+2. The batch of 1,000 failed at 15.96 MB but single reviews still fit. Why, and what is the document's state after the failed batch?
+3. Why does the bucket upsert filter on `count: { $lt: 200 }`, and what happens when every bucket is full?
+4. What does reading the newest 10 reviews cost in the bucket shape, and how would you make it cheaper?
+5. Which marketplace lists in the table may be embedded, and why?
+6. A product document is at 12 MB. What do you do today, before it reaches the limit?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-2-embed-or-reference/concept-4-unbounded-arrays/answers">Worked answers to Q1–Q6</DeepDive>

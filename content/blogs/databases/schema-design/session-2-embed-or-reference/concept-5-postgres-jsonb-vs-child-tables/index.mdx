@@ -1,0 +1,174 @@
+---
+title: "Concept 5: The same model in PostgreSQL: JSONB arrays vs child tables"
+description: "Order lines and product reviews stored as JSONB arrays and as child tables in PostgreSQL 17. Reading one order: 5.2–7.6 µs from a JSONB column vs 10.5–25.6 µs with a join. Changing one line: 680 vs 289 bytes of WAL. Adding a review to the best-seller's 20,000-element JSONB array: 33–49 ms and 471 KB of WAL vs 0.08–0.27 ms and 423 bytes for an INSERT. Top SKUs: 294 ms unnesting JSONB vs 77 ms on the child table; and JSONB accepted a line for a SKU that does not exist."
+type: "concept"
+tags: ["schema-design", "postgresql", "jsonb", "toast", "embedding"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/datatype-json.html"
+  - "https://www.postgresql.org/docs/17/storage-toast.html"
+  - "https://www.postgresql.org/docs/17/functions-json.html"
+  - "https://www.postgresql.org/docs/17/gin-builtin-opclasses.html"
+---
+
+<Tldr>
+PostgreSQL can embed too: a `jsonb` column holding an array is a document inside a row, with the same trade-offs as MongoDB. `orders_json` stores each order's lines as a JSONB array (275 bytes on average). **Reading** one order was faster from the column, **5.2–7.6 µs** vs **10.5–25.6 µs** joining `orders` to `order_lines` (20,000 orders, 5 runs), and still 6.2–6.7 µs when the array was expanded back to rows with `jsonb_to_recordset`. **Changing one line** rewrote the whole small value: 680 bytes of WAL vs 289 for the child row, both well under a millisecond. Growth is where it hurts: `products_json` with every review in one array put product 1's 20,000 reviews (6.2 MB as text, 430 kB compressed in TOAST) in one value, and **appending one review cost 33–49 ms and 471 KB of WAL**, against **0.08–0.27 ms and 423 bytes** for an `INSERT` into `reviews`; product 2 (90 reviews) cost 0.26–0.71 ms and 4.1 kB. **Analytics** across documents is slower: top 10 SKUs took **294 ms** unnesting 400,000 arrays vs **77 ms** on `order_lines`. Containment search with a GIN `jsonb_path_ops` index matched the B-tree (0.84 vs 0.81 ms) but the index is larger (12 MB vs 7.2 MB). And JSONB enforces nothing: a line with `variant_id` 999999, `qty` −3 and `unit_price` "abc" was accepted, while `order_lines` rejected the SKU with a foreign key error. Use JSONB arrays for small, bounded, read-together data that needs no constraints; use child tables for anything that grows, is queried across parents, or must be valid.
+</Tldr>
+
+## The two models
+
+| Term | Meaning |
+|---|---|
+| `jsonb` | Binary JSON column type; the whole value is read and written as one unit |
+| TOAST | Values larger than about 2 kB are compressed and/or moved to a side table in chunks; an update writes a new copy of the whole value |
+| Child table | `order_lines (order_id, line_no, …)` with a foreign key to the parent |
+| `jsonb_path_ops` | GIN operator class supporting `@>` containment, smaller than the default `jsonb_ops` (Session 3) |
+
+| | JSONB array | Child table |
+|---|---|---|
+| Orders with lines (400,000 / 1,000,000 lines) | `orders_json`: 143 MB heap, 151 MB total | `orders` + `order_lines`: 91 MB heap, 165 MB total |
+| Reviews (200,000) | `products_json`: 176 kB heap + TOAST, 8.8 MB total | `reviews`: 51 MB heap, 61 MB total |
+| Product 1's reviews | one value: 6,224,304 B as text, **429,940 B stored** (compressed; the lab's review text is repetitive) | 20,000 rows |
+
+The JSONB orders use more heap than the two tables (143 vs 91 MB) because every element repeats its key names (`"line_no"`, `"variant_id"`, …), and less in total because there is no `order_lines` primary key index or `variant_id` index.
+
+<Flow
+  title="PostgreSQL: JSONB arrays vs child tables"
+  height={400}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'request', x: 20, y: 20, w: 200 },
+    { id: 'oj', label: 'orders_json', sub: 'lines jsonb, 275 B', x: 300, y: 20, w: 200 },
+    { id: 'ol', label: 'orders + order_lines', sub: 'join on order_id', x: 580, y: 20, w: 200 },
+    { id: 'pj', label: 'products_json', sub: 'reviews jsonb', x: 300, y: 180, w: 200 },
+    { id: 'toast', label: 'TOAST', sub: 'product 1: 430 kB stored', x: 300, y: 320, w: 200 },
+    { id: 'rv', label: 'reviews', sub: '200,000 rows', x: 580, y: 180, w: 200 },
+    { id: 'wal', label: 'WAL', sub: 'bytes per change', x: 580, y: 320, w: 200 },
+  ]}
+  edges={[
+    { id: 'app-oj', from: 'app', to: 'oj', label: 'PK' },
+    { id: 'oj-ol', from: 'oj', to: 'ol', quiet: true },
+    { id: 'app-pj', from: 'app', to: 'pj', label: 'UPDATE' },
+    { id: 'pj-toast', from: 'pj', to: 'toast', label: 'rewrite' },
+    { id: 'toast-wal', from: 'toast', to: 'wal', label: '471 KB' },
+    { id: 'rv-wal', from: 'rv', to: 'wal', label: '423 B' },
+    { id: 'app-rv', from: 'app', to: 'rv', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Read one order',
+      path: 'orders_json ✓ 1 row, lines inline: 5.2–7.6 µs → orders ✓ + order_lines ✓ join: 10.5–25.6 µs',
+      summary: 'Small embedded arrays read faster, as in MongoDB.',
+      steps: [
+        {
+          title: 'One row with its lines',
+          note: 'A PL/pgSQL loop over 20,000 orders, 5 runs: 7.6, 5.2, 5.4, 5.5, 5.4 µs per order. Expanding the array to one row per line with jsonb_to_recordset: 6.2–6.7 µs. The 275-byte value is stored inline in the row, so there is no TOAST lookup.',
+          code: "SELECT external_order_id, status, lines FROM orders_json WHERE id = 123459;\nSELECT o.external_order_id, l.* FROM orders_json o,\n  jsonb_to_recordset(o.lines) AS l(line_no int, variant_id int, qty int, unit_price numeric)\nWHERE o.id = 123459;",
+          active: ['app', 'oj'],
+          edges: ['app-oj'],
+          subs: { oj: '✓ 1 row, 5.2–7.6 µs' },
+        },
+        {
+          title: 'The join',
+          note: 'orders by primary key, order_lines by its primary key range: 25.6, 10.5, 10.8, 11.7, 12.2 µs. About 6 µs more per order, a fraction of a network round trip.',
+          code: 'SELECT o.external_order_id, ol.* FROM orders o JOIN order_lines ol ON ol.order_id = o.id WHERE o.id = 123459;',
+          active: ['oj', 'ol'],
+          edges: ['oj-ol'],
+          subs: { ol: '✓ 1 + 4 rows, 10.5–25.6 µs' },
+        },
+      ],
+    },
+    {
+      title: 'Change one line',
+      path: 'orders_json ✓ jsonb_set rewrites the 275 B value: 680 B WAL → order_lines ✓ 1 row: 289 B WAL',
+      summary: 'For a small array the rewrite is cheap.',
+      steps: [
+        {
+          title: 'qty of line 2 → 5',
+          note: 'jsonb_set produces a new array and the row gets a new version: 680 bytes of WAL, 0.06–0.15 ms. Updating the child row: 289 bytes, 0.15–0.21 ms (the first run, right after a checkpoint, wrote a 23.7 kB full-page image). Inside BEGIN … ROLLBACK, 3 runs.',
+          code: "UPDATE orders_json SET lines = jsonb_set(lines, '{1,qty}', '5') WHERE id = 123459;\nUPDATE order_lines SET qty = 5 WHERE order_id = 123459 AND line_no = 2;",
+          active: ['app', 'oj', 'ol', 'wal'],
+          edges: ['app-oj', 'oj-ol'],
+          subs: { wal: '680 B vs 289 B' },
+        },
+      ],
+    },
+    {
+      title: 'Append a review',
+      path: 'products_json ✓ product 1: whole TOAST value rewritten, 471 KB WAL, 33–49 ms → reviews ✓ INSERT: 423 B, 0.08–0.27 ms',
+      summary: 'The PostgreSQL version of a growing document.',
+      steps: [
+        {
+          title: 'Append to a 20,000-element array',
+          note: 'reviews || jsonb_build_object(…) builds a new 20,001-element value; it is compressed and written to TOAST as new chunks: 651–652 WAL records, 470,647–470,959 bytes, 33–49 ms (3 runs). The old chunks become dead and wait for VACUUM. With realistic, less compressible text the value would be several MB per append.',
+          code: "UPDATE products_json SET reviews = reviews || jsonb_build_object('review_id', 300001, 'customer_id', 7,\n  'rating', 5, 'text', repeat('x', 200), 'created_at', now()) WHERE id = 1;",
+          active: ['app', 'pj', 'toast', 'wal'],
+          edges: ['app-pj', 'pj-toast', 'toast-wal'],
+          subs: { toast: '✗ 430 kB rewritten', wal: '471 KB, 33–49 ms' },
+        },
+        {
+          title: 'The child table',
+          note: 'One INSERT into reviews: 3 WAL records, 423–431 bytes, 0.08–0.27 ms, the same for product 1 and product 2. For product 2 (90 reviews, 3.4 kB stored) the JSONB append cost 0.26–0.71 ms and 4.1 kB: cheap, until the product becomes popular.',
+          code: "INSERT INTO reviews VALUES (300001, 1, 7, 5, repeat('x', 200), now());",
+          active: ['app', 'rv', 'wal'],
+          edges: ['app-rv', 'rv-wal'],
+          subs: { rv: '✓ 1 row', wal: '423 B, 0.08–0.27 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Queries across parents and constraints
+
+| Question | JSONB array | Child table |
+|---|---|---|
+| Top 10 SKUs by units, all orders | `jsonb_array_elements` over 400,000 arrays: **294 ms** (293–333, median of 5) | `GROUP BY variant_id`: **77 ms** (74–91) |
+| Orders containing variant 49 | `lines @> '[{"variant_id": 49}]'` with GIN `jsonb_path_ops`: **0.84 ms**, index 12 MB | index on `variant_id`: **0.81 ms**, index 7.2 MB |
+| Line for SKU 999999, qty −3, price "abc" | **accepted** (array length 5) | `ERROR: … violates foreign key constraint "order_lines_variant_id_fkey"` |
+| Statistics for the planner | none per key inside the array (Session 3) | per column: `n_distinct`, histograms |
+
+```sql
+BEGIN;
+UPDATE orders_json SET lines = lines || '[{"line_no": 5, "variant_id": 999999, "qty": -3, "unit_price": "abc"}]'
+WHERE id = 123459;                                   -- UPDATE 1
+INSERT INTO order_lines VALUES (123459, 5, 999999, -3, 100);
+-- ERROR:  insert or update on table "order_lines" violates foreign key constraint "order_lines_variant_id_fkey"
+-- DETAIL:  Key (variant_id)=(999999) is not present in table "variants".
+ROLLBACK;
+```
+
+`order_lines` caught the unknown SKU; it would accept `qty = -3` until a `CHECK (qty > 0)` is added, which a JSONB array cannot have per element without a trigger or a `CHECK` over a function.
+
+<Pitfall>
+Using a JSONB array as an append log. Each append rewrites the whole value: 471 KB of WAL to add a 300-byte review to product 1, every write to that product serialized on its row lock, dead TOAST chunks for VACUUM, and replicas replaying all of it. PostgreSQL allows values up to 1 GB (from the documentation), so there is no hard error to warn you as MongoDB's 16 MB limit does; the cost just keeps growing. Rows in a child table are the append log.
+</Pitfall>
+
+## Real-world scenario: marketplace payloads
+
+Marketplace APIs return orders as JSON with nested items, promotions and logistics data that differ per platform. Storing the raw payload in a `jsonb` column (`orders.raw_payload`) is reasonable: it is written once, read for debugging and re-processing, and never updated. The fields the business queries, joins and constrains (order id, status, lines with SKU, quantity and price) belong in columns and child tables, extracted when the payload arrives. Keeping both gives auditability without giving up constraints and fast aggregates.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 4 | The same growth problem in MongoDB, with a hard limit |
+| [Session 3, Concept 2](/blogs/databases/schema-design/session-3-json-columns/concept-2-jsonb-operators-and-gin) | JSONB operators and GIN indexes in depth |
+| [Session 3, Concept 5](/blogs/databases/schema-design/session-3-json-columns/concept-5-rewrites-and-type-drift) | Whole-value rewrites and type drift measured |
+
+## Key takeaways
+
+1. A small JSONB array reads faster than a join (5.2–7.6 vs 10.5–25.6 µs) and is cheap to rewrite (680 B of WAL).
+2. A growing JSONB array rewrites itself on every append: 33–49 ms and 471 KB of WAL at 20,000 elements vs 0.08–0.27 ms and 423 B per row.
+3. Queries across parents are slower on JSONB (294 vs 77 ms for top SKUs); containment with GIN is fine but the index is larger.
+4. JSONB has no foreign keys or per-element constraints: an unknown SKU and a negative quantity were accepted.
+
+## Check questions
+
+1. Why did `orders_json` use more heap than `orders` + `order_lines` but less space in total?
+2. Why did appending one review to product 1 write 471 KB of WAL?
+3. The top-SKU query took 294 ms on JSONB and 77 ms on the child table. Where did the extra time go?
+4. GIN on `lines` answered "orders containing variant 49" as fast as the B-tree. What can the GIN index not do that the child table can?
+5. Which data in this schema is a good fit for a JSONB column?
+6. How is a JSONB array that grows forever worse than MongoDB's embedded array, and how is it better?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-2-embed-or-reference/concept-5-postgres-jsonb-vs-child-tables/answers">Worked answers to Q1–Q6</DeepDive>
