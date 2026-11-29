@@ -1,0 +1,290 @@
+---
+title: "Concept 5: Foreign keys: what they cost and what they catch"
+description: "A foreign key checks every child insert and every parent delete. Loading 750,000 order lines took 5.7 s with the foreign key and 0.76 s without it in PostgreSQL (medians of 3), 11.6 s vs 6.1 s in MySQL. Deleting 100 orders took about 1 s when a child table's order_id had no index and 2.5 ms with one. Without foreign keys, MongoDB kept 25 orphan lines after 10 orders were deleted, and finding them with $lookup over 750,000 lines took 6–15 s."
+type: "concept"
+tags: ["schema-design", "foreign-key", "referential-integrity", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/ddl-constraints.html#DDL-CONSTRAINTS-FK"
+  - "https://dev.mysql.com/doc/refman/8.4/en/create-table-foreign-keys.html"
+  - "https://www.mongodb.com/docs/manual/reference/operator/aggregation/lookup/"
+---
+
+<Tldr>
+A foreign key is checked in **both directions**: each child insert looks up its parent, and each parent delete (or key update) looks for children. Measured on the 300,000 orders and 750,000 lines from Concept 2: loading the lines took **5.7 s with the foreign key vs 0.76 s without** in PostgreSQL (7×: one check, with a row lock on the parent, per inserted row) and **11.6 vs 6.1 s** in MySQL. On delete, the lookup for children needs an index on the child column, which **PostgreSQL does not create**: deleting 100 orders took **about 1 s** with an unindexed `k_pay.order_id` and **2.5 ms** with an index. [Indexing Session 9, Concept 3](/blogs/databases/indexing/session-9-indexes-for-joins/concept-3-foreign-keys) takes that trap apart (5.5 s vs 2 ms on 2M rows) and covers the parent-row locks; this page is about the modeling decision. What you buy: the database refused to delete an order that still had lines (PostgreSQL error, MySQL ERROR 1451). MongoDB has no foreign keys: deleting 10 orders left **25 orphan lines**, and finding them took a **6–15 s** `$lookup` over all 750,000 lines. Keep foreign keys in OLTP schemas, index every child column, and load bulk data in a way that checks once instead of per row.
+</Tldr>
+
+## Two directions of checking
+
+| Term | Meaning |
+|---|---|
+| Parent / child | `k_ord_sur` (referenced) / `k_line_sur`, `k_pay` (referencing) |
+| Insert check | Inserting or updating a child: does the parent exist? Uses the parent's primary key |
+| Delete check | Deleting or re-keying a parent: do children exist? Needs an index on the **child** column |
+| `NO ACTION` / `RESTRICT` | Refuse the delete if children exist (the default) |
+| `ON DELETE CASCADE` | Delete the children too |
+| Orphan | A child whose parent no longer exists |
+
+## PostgreSQL
+
+```sql
+CREATE TABLE k_line_sur  (order_id bigint NOT NULL REFERENCES k_ord_sur, line_no smallint, sku_id int, qty int,
+                          PRIMARY KEY (order_id, line_no));
+CREATE TABLE k_line_nofk (LIKE k_line_sur INCLUDING ALL);             -- same table, no foreign key
+CREATE TABLE k_pay (id bigint PRIMARY KEY, order_id bigint NOT NULL REFERENCES k_ord_sur, amount bigint NOT NULL);
+```
+
+<Flow
+  title="PostgreSQL: the foreign key on insert and on delete"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Load / delete', sub: 'request', x: 290, y: 20, w: 220 },
+    { id: 'par', label: 'k_ord_sur', sub: 'parent, 300,000 orders', x: 20, y: 130, w: 220 },
+    { id: 'line', label: 'k_line_sur', sub: 'PK (order_id, line_no)', x: 290, y: 130, w: 220 },
+    { id: 'pay', label: 'k_pay', sub: 'order_id: index?', x: 560, y: 130, w: 220 },
+    { id: 'pr', label: 'Parent check', sub: 'reading', x: 20, y: 240, w: 220 },
+    { id: 'lr', label: 'Lines check', sub: 'reading', x: 290, y: 240, w: 220 },
+    { id: 'payr', label: 'Payments check', sub: 'reading', x: 560, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-par', from: 'app', to: 'par' },
+    { id: 'a-line', from: 'app', to: 'line' },
+    { id: 'a-pay', from: 'app', to: 'pay' },
+    { id: 'par-r', from: 'par', to: 'pr' },
+    { id: 'line-r', from: 'line', to: 'lr' },
+    { id: 'pay-r', from: 'pay', to: 'payr' },
+  ]}
+  cases={[
+    {
+      title: 'Insert 750,000 lines',
+      path: 'each line → k_ord_sur PK lookup + FOR KEY SHARE ✓ → 5.7 s | no FK → 0.76 s',
+      summary: 'The check is cheap per row and expensive per million.',
+      steps: [
+        {
+          title: 'With the foreign key',
+          note: 'TRUNCATE + INSERT … SELECT of 750,000 lines, three runs: 5.07, 5.76, 5.66 s. For each row a trigger looks up the parent by primary key and locks it FOR KEY SHARE (from the documentation; Indexing Session 9 shows the lock).',
+          active: ['app', 'line', 'par', 'pr'],
+          edges: ['a-line', 'a-par', 'par-r'],
+          subs: { pr: '750,000 checks, 5.7 s' },
+        },
+        {
+          title: 'Without',
+          note: 'k_line_nofk, same rows and primary key: 0.81, 0.72, 0.76 s. About 7× faster, and nothing stops a line pointing at order 9,999,999.',
+          active: ['app', 'line', 'lr'],
+          edges: ['a-line', 'line-r'],
+          subs: { lr: '0.76 s, unchecked' },
+        },
+      ],
+    },
+    {
+      title: 'Delete 100 orders',
+      path: 'k_line_sur ✓ PK prefix finds children → k_pay ✗ no index: seq scan per order, ~1 s | with index ✓ 2.5 ms',
+      summary: 'Every child table needs an index on its foreign key column.',
+      steps: [
+        {
+          title: 'Unindexed child',
+          note: 'Children deleted first (250 lines, 100 payments), then DELETE FROM k_ord_sur WHERE id BETWEEN 1001 AND 1100. The delete check on k_line_sur uses its primary key (order_id is the first column). On k_pay there is no index on order_id: each of the 100 checks scans 300,000 payments. 803, 1,359 and 1,048 ms.',
+          active: ['app', 'par', 'line', 'lr', 'pay', 'payr'],
+          edges: ['a-par', 'a-pay', 'line-r', 'pay-r'],
+          subs: { lr: '✓ index (PK prefix)', payr: '✗ 100 scans, ~1 s' },
+        },
+        {
+          title: 'Index the child column',
+          note: 'CREATE INDEX ON k_pay (order_id); the same delete: 2.5, 2.3, 4.3 ms. PostgreSQL never creates this index for you.',
+          code: 'CREATE INDEX k_pay_order_id_idx ON k_pay (order_id);',
+          active: ['app', 'par', 'pay', 'payr'],
+          edges: ['a-par', 'pay-r'],
+          subs: { payr: '✓ 2.5 ms' },
+        },
+      ],
+    },
+    {
+      title: 'What it catches',
+      path: 'DELETE order 5 → k_line_sur ✗ still referenced → error, nothing deleted',
+      summary: 'The default action refuses to create orphans.',
+      steps: [
+        {
+          title: 'Delete a parent with children',
+          note: 'DELETE FROM k_ord_sur WHERE id = 5 → ERROR: update or delete on table "k_ord_sur" violates foreign key constraint "k_line_sur_order_id_fkey" on table "k_line_sur". DETAIL: Key (id)=(5) is still referenced from table "k_line_sur".',
+          active: ['app', 'par', 'line', 'lr'],
+          edges: ['a-par', 'line-r'],
+          subs: { lr: '✓ delete refused' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MySQL InnoDB
+
+InnoDB requires an index on the child column and creates one if none exists ([Indexing Session 9](/blogs/databases/indexing/session-9-indexes-for-joins/concept-3-foreign-keys) shows `ERROR 1553` when you try to drop it), so the delete trap does not exist; the insert cost does.
+
+<Flow
+  title="MySQL: the same load with and without the foreign key"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'INSERT … SELECT', sub: '750,000 lines', x: 290, y: 20, w: 220 },
+    { id: 'fk', label: 'k_line_sur', sub: 'FOREIGN KEY (order_id)', x: 20, y: 130, w: 220 },
+    { id: 'nofk', label: 'k_line_nofk', sub: 'no foreign key', x: 560, y: 130, w: 220 },
+    { id: 'fkr', label: 'With FK', sub: 'reading', x: 20, y: 240, w: 220 },
+    { id: 'del', label: 'DELETE order 5', sub: 'parent with lines', x: 290, y: 240, w: 220 },
+    { id: 'nofkr', label: 'Without FK', sub: 'reading', x: 560, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-fk', from: 'app', to: 'fk' },
+    { id: 'a-nofk', from: 'app', to: 'nofk' },
+    { id: 'fk-r', from: 'fk', to: 'fkr' },
+    { id: 'nofk-r', from: 'nofk', to: 'nofkr' },
+    { id: 'del-fk', from: 'del', to: 'fkr' },
+  ]}
+  cases={[
+    {
+      title: 'Insert',
+      path: 'with FK 11.6 s → without 6.1 s (medians of 3)',
+      summary: 'About 1.9× here, less than PostgreSQL’s 7×.',
+      steps: [
+        {
+          title: 'Three runs',
+          note: 'With the foreign key: 13.8, 11.6, 9.2 s. Without: 6.5, 5.5, 6.1 s. Both tables have the same primary key and ix_sku index.',
+          active: ['app', 'fk', 'fkr', 'nofk', 'nofkr'],
+          edges: ['a-fk', 'fk-r', 'a-nofk', 'nofk-r'],
+          subs: { fkr: '11.6 s', nofkr: '6.1 s' },
+        },
+      ],
+    },
+    {
+      title: 'Delete a referenced parent',
+      path: 'DELETE FROM k_ord_sur WHERE id = 5 ✗ ERROR 1451',
+      summary: 'Same protection as PostgreSQL.',
+      steps: [
+        {
+          title: 'Refused',
+          note: 'ERROR 1451 (23000): Cannot delete or update a parent row: a foreign key constraint fails (`sd56`.`k_line_sur`, CONSTRAINT `k_line_sur_ibfk_1` FOREIGN KEY (`order_id`) REFERENCES `k_ord_sur` (`id`)).',
+          active: ['del', 'fkr'],
+          edges: ['del-fk'],
+          subs: { fkr: '✓ ERROR 1451' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB
+
+No foreign keys: references are just values. The lab loaded 300,000 orders and 750,000 lines (`{ order_id, line_no, sku_id, qty }`, unique index on `order_id, line_no`), then deleted 10 orders without their lines.
+
+<Flow
+  title="MongoDB: orphans and the cost of finding them"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'deletes 10 orders', x: 290, y: 20, w: 220 },
+    { id: 'ord', label: 'k_morders', sub: '299,990 after delete', x: 20, y: 130, w: 220 },
+    { id: 'lin', label: 'k_mlines', sub: '750,000 lines', x: 560, y: 130, w: 220 },
+    { id: 'orph', label: 'Orphan scan', sub: '$lookup anti-join', x: 290, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-o', from: 'app', to: 'ord' },
+    { id: 'a-l', from: 'app', to: 'lin' },
+    { id: 'l-orph', from: 'lin', to: 'orph' },
+    { id: 'o-orph', from: 'ord', to: 'orph' },
+  ]}
+  cases={[
+    {
+      title: 'Delete without cascade',
+      path: 'k_morders ✓ 10 deleted → k_mlines ✗ untouched → 25 orphans',
+      summary: 'Nothing checks the reference.',
+      steps: [
+        {
+          title: 'deleteMany on orders only',
+          note: 'deleteMany({ _id: { $gte: 2001, $lte: 2010 } }) → deletedCount 10. The 25 lines of those orders remain; any page that loads lines and then their order finds nothing.',
+          active: ['app', 'ord', 'lin'],
+          edges: ['a-o'],
+          subs: { ord: '✓ 10 deleted', lin: '✗ 25 orphans' },
+        },
+      ],
+    },
+    {
+      title: 'Find the orphans',
+      path: 'k_mlines 750,000 → $lookup k_morders._id per line → 25 orphans in 6.1–15.2 s',
+      summary: 'Detecting what a foreign key would have prevented reads everything.',
+      steps: [
+        {
+          title: '$lookup + $match size 0',
+          note: 'Three runs: 15.2, 6.1 and 14.4 s, result 25. Each of the 750,000 lines does an _id lookup in k_morders. Run it as a scheduled job, never on a request.',
+          code: "db.k_mlines.aggregate([\n  { $lookup: { from: 'k_morders', localField: 'order_id', foreignField: '_id', as: 'o' } },\n  { $match: { o: { $size: 0 } } }, { $count: 'orphans' }])",
+          active: ['lin', 'ord', 'orph'],
+          edges: ['l-orph', 'o-orph'],
+          subs: { orph: '25 orphans, 6–15 s' },
+        },
+        {
+          title: 'Checking in the application instead',
+          note: '10,000 findOne({ _id }) existence checks from mongosh took 14.5 s, 1.45 ms each on the loaded server: a round trip per check, plus a race (the parent can be deleted between the check and the insert).',
+          active: ['app', 'ord', 'lin'],
+          edges: ['a-o', 'a-l'],
+          subs: { ord: '1.45 ms per check' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Comparison
+
+| | PostgreSQL | MySQL InnoDB | MongoDB |
+|---|---|---|---|
+| Insert 750,000 children, FK vs none | 5.7 vs 0.76 s | 11.6 vs 6.1 s | no FKs |
+| Index on child column | **you** create it (delete: ~1 s vs 2.5 ms per 100 orders) | created automatically | your choice; needed for application cascades |
+| Delete a referenced parent | refused (error) | refused (ERROR 1451) | allowed; 25 orphans |
+| Finding orphans | impossible to have | impossible to have | 6–15 s `$lookup` per 750,000 lines |
+
+### Keep, relax or drop?
+
+| Situation | Decision |
+|---|---|
+| OLTP orders, payments, refunds | Keep every FK; index every child column |
+| Bulk loads of millions of rows | Load into a staging table, check once with an anti-join, or add the FK `NOT VALID` and `VALIDATE` afterwards (PostgreSQL; Session 8) |
+| Tiny lookup table (statuses) | FK per row cost 7.8 vs 1.3 s per 1M in PostgreSQL ([Session 5, Concept 5](/blogs/databases/schema-design/session-5-orders-and-money/concept-5-order-status)); a CHECK may be enough |
+| Parent and child on different shards or services | No FK possible: application checks + scheduled orphan scans |
+| Append-only event or audit tables | Often no FK, so history survives parent deletion |
+
+<Pitfall>
+"We dropped foreign keys for performance" usually trades a measured per-row cost for an unmeasured cleanup job. The orphans appear slowly (a failed half of a two-step delete, an importer bug, a manual fix), and nobody notices until a report joins and silently drops rows. If you remove a foreign key, schedule the orphan query that replaces it and alert when it returns anything.
+</Pitfall>
+
+## Real-world scenario: the nightly marketplace import
+
+Every night a seller imports 2 million settlement lines from three marketplaces into a table with foreign keys to `orders`. The import takes 40 minutes and blocks the morning reports.
+
+| Fix | Effect |
+|---|---|
+| Load into an unconstrained staging table, then `INSERT … SELECT` the rows whose orders exist | One set-based check instead of 2 million row checks; unmatched rows are kept for review |
+| Keep the FK on the final table | Online writes stay protected |
+| Index `settlement_lines.order_id` | Deleting or merging orders stays fast |
+| A daily orphan query on tables without FKs | Problems surface in a day, not at year-end |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Indexing Session 9, Concept 3](/blogs/databases/indexing/session-9-indexes-for-joins/concept-3-foreign-keys) | The missing-index trap measured on 2M rows, and parent-row locks |
+| Concept 2 | A composite key makes every FK check wider |
+| [Session 5, Concept 1](/blogs/databases/schema-design/session-5-orders-and-money/concept-1-order-tables) | The order tables these FKs protect |
+
+## Key takeaways
+
+1. Foreign keys check on child insert (parent lookup) and on parent delete (child lookup).
+2. Loading 750,000 lines was 7× slower with the FK in PostgreSQL and 1.9× in MySQL.
+3. PostgreSQL does not index the child column: 100 order deletes took about 1 s without the index and 2.5 ms with it.
+4. Both SQL engines refused to delete an order that still had lines; MongoDB kept 25 orphans.
+5. Without FKs, finding orphans cost a 6–15 s scan of 750,000 lines: schedule it if you drop FKs.
+
+## Check questions
+
+1. Why was the PostgreSQL insert with a foreign key 7× slower, and how would you load a million lines faster without giving up the check?
+2. Why was deleting 100 orders slow because of `k_pay` but not because of `k_line_sur`?
+3. Why does MySQL not have the delete trap?
+4. What did each engine do when an order that still had lines was deleted?
+5. How do you find orphans in MongoDB, and why is checking the parent in the application before each insert not enough?
+6. Name two tables in a marketplace schema where you would deliberately not add a foreign key.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-6-keys-and-identifiers/concept-5-foreign-keys/answers">Worked answers to Q1–Q6</DeepDive>

@@ -1,0 +1,277 @@
+---
+title: "Concept 4: Exposing ids outside the database"
+description: "An id in a URL or an API is read by people and programs you do not control. Sequential order ids leak volume: two orders placed 24 hours apart had ids 8134 and 8998, so the seller takes 864 orders a day. 18-digit marketplace order numbers exceed JavaScript's safe integers: JSON.parse turned 576000000238453506 into 576000000238453500, and mongosh stored it as a double with the same value. A separate random public id cost a 9.3 MB unique index per 300,000 orders in PostgreSQL (10.5 MB in InnoDB) and about 1 µs per lookup."
+type: "concept"
+tags: ["schema-design", "public-id", "uuid", "json", "javascript", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Global_Objects/Number/MAX_SAFE_INTEGER"
+  - "https://www.rfc-editor.org/rfc/rfc8259#section-6"
+  - "https://www.postgresql.org/docs/17/functions-json.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/json.html"
+  - "https://www.mongodb.com/docs/manual/reference/bson-types/"
+---
+
+<Tldr>
+An internal key is chosen for the database: narrow and increasing. An id shown in a URL, an email or an API is chosen for the outside world, and the two goals conflict. **Sequential ids leak business data**: a buyer who orders twice, 24 hours apart, sees ids 8134 and 8998 and knows the shop takes **864 orders a day**; anyone can also try `/orders/8135`. **Large integers break in JavaScript**: an 18-digit TikTok-like order number passed as a JSON number came back from `JSON.parse` as **576000000238453500** (it was …506), and mongosh stored the same number as a **double** with that value; PostgreSQL `bigint` and MySQL `JSON` kept it exact, so the damage happens in the client. The fix is a **separate public id** (random UUID or an encoded token) next to the internal `bigint`: a **9.3 MB** unique index per 300,000 orders in PostgreSQL, 10.5 MB in InnoDB, and lookups about 1 µs slower (20,000 lookups: 95–103 ms by id, 113–162 ms by public id). Send every id that can exceed 2^53 as a **string**.
+</Tldr>
+
+## Internal key vs public id
+
+| Term | Meaning |
+|---|---|
+| Internal key | The primary key used in joins and foreign keys; never leaves the system |
+| Public id | The identifier in URLs, APIs, emails and support chats |
+| Enumeration | Guessing other valid ids from one you have (`8134` → `8135`) |
+| Safe integer (JavaScript) | Up to 2^53 − 1 = 9,007,199,254,740,991 (16 digits); larger numbers lose their last digits as doubles |
+| IDOR | Insecure direct object reference: the server returns an object because the id exists, without checking ownership |
+
+| What leaks from a sequential id | How |
+|---|---|
+| Order volume | Difference between two ids at known times: 864 per day in the seed |
+| Growth rate | The same, measured a month apart |
+| Other customers' orders | Any missing ownership check plus `id + 1` |
+| Creation order | Which of two orders came first (also true for ObjectId and UUIDv7, which embed a timestamp) |
+
+## PostgreSQL
+
+The 300,000 imported orders from Concept 1 have `bigint` ids issued in time order (3 platforms × one order every 5 minutes).
+
+<Flow
+  title="PostgreSQL: a sequential id in a URL, and a public id beside it"
+  height={300}
+  nodes={[
+    { id: 'buyer', label: 'Buyer / client', sub: 'sees the id', x: 290, y: 20, w: 220 },
+    { id: 'pk', label: 'k_ord_sur.id', sub: 'bigint, time-ordered', x: 20, y: 130, w: 220 },
+    { id: 'pub', label: 'k_ord_sur.public_id', sub: 'uuid, random', x: 560, y: 130, w: 220 },
+    { id: 'leak', label: 'What the id reveals', sub: 'reading', x: 20, y: 240, w: 220 },
+    { id: 'json', label: 'JSON to the client', sub: 'to_json(bigint)', x: 290, y: 240, w: 220 },
+    { id: 'cost', label: 'Cost of public_id', sub: 'reading', x: 560, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'b-pk', from: 'buyer', to: 'pk' },
+    { id: 'b-pub', from: 'buyer', to: 'pub' },
+    { id: 'pk-leak', from: 'pk', to: 'leak' },
+    { id: 'b-json', from: 'buyer', to: 'json' },
+    { id: 'pub-cost', from: 'pub', to: 'cost' },
+  ]}
+  cases={[
+    {
+      title: 'Sequential id in the URL',
+      path: 'order on 10 Jan 10:00 → id 8134 | order on 11 Jan 10:00 → id 8998 ✗ 864 orders per day revealed',
+      summary: 'Two ids and two dates are enough.',
+      steps: [
+        {
+          title: 'Two orders, a day apart',
+          note: 'The first order at or after 2026-01-10 10:00 (+07) has id 8134; the first at or after 2026-01-11 10:00 has id 8998. 8998 − 8134 = 864 orders in 24 hours across all three marketplaces.',
+          code: "SELECT min(id) FROM k_orders WHERE created_at >= '2026-01-10 10:00+07';  -- 8134\nSELECT min(id) FROM k_orders WHERE created_at >= '2026-01-11 10:00+07';  -- 8998",
+          active: ['buyer', 'pk', 'leak'],
+          edges: ['b-pk', 'pk-leak'],
+          subs: { leak: '✗ 864 orders/day' },
+        },
+        {
+          title: 'Big numbers in JSON',
+          note: 'to_json(576000000238453506::bigint) = 576000000238453506: PostgreSQL emits the exact number. A JavaScript client parsing it gets 576000000238453500. Emit ids as strings: to_json(id::text).',
+          active: ['buyer', 'json'],
+          edges: ['b-json'],
+          subs: { json: 'exact in, rounded out' },
+        },
+      ],
+    },
+    {
+      title: 'A public id next to the key',
+      path: 'ADD COLUMN public_id uuid DEFAULT gen_random_uuid() → rewrite 1.5 s → unique index 9.3 MB → lookup ✓ about 1 µs slower',
+      summary: 'Joins keep using the bigint; only the edge of the system sees the uuid.',
+      steps: [
+        {
+          title: 'Add it',
+          note: 'A volatile default makes ADD COLUMN rewrite the table: 1.5 s for 300,000 rows (heap 22 → 27 MB). CREATE UNIQUE INDEX on public_id: 65 ms, 9.3 MB (a sorted build; random inserts later will leave it about 70% full).',
+          code: 'ALTER TABLE k_ord_sur ADD COLUMN public_id uuid NOT NULL DEFAULT gen_random_uuid();\nCREATE UNIQUE INDEX k_ord_sur_public_id_key ON k_ord_sur (public_id);',
+          active: ['buyer', 'pub', 'cost'],
+          edges: ['b-pub', 'pub-cost'],
+          subs: { cost: '9.3 MB, rewrite 1.5 s' },
+        },
+        {
+          title: 'Look it up',
+          note: '20,000 single-row lookups in a PL/pgSQL loop, three rounds: by id 95, 101, 103 ms; by public_id 113, 122, 162 ms. About 5 µs vs 6 µs per lookup.',
+          active: ['pub', 'cost', 'pk'],
+          edges: ['pub-cost'],
+          subs: { cost: '✓ 95–103 vs 113–162 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MySQL InnoDB
+
+<Flow
+  title="MySQL: a BINARY(16) public id and JSON numbers"
+  height={300}
+  nodes={[
+    { id: 'req', label: 'GET /orders/:public_id', sub: 'request', x: 290, y: 20, w: 220 },
+    { id: 'ux', label: 'ux_public', sub: 'public_id + id', x: 20, y: 130, w: 220 },
+    { id: 'pk', label: 'PRIMARY', sub: 'clustered, by id', x: 560, y: 130, w: 220 },
+    { id: 'row', label: 'Order row', sub: 'reading', x: 560, y: 240, w: 220 },
+    { id: 'js', label: 'JSON column', sub: 'large integers', x: 290, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'r-ux', from: 'req', to: 'ux' },
+    { id: 'ux-pk', from: 'ux', to: 'pk' },
+    { id: 'pk-row', from: 'pk', to: 'row' },
+    { id: 'r-js', from: 'req', to: 'js' },
+  ]}
+  cases={[
+    {
+      title: 'Lookup by public id',
+      path: 'ux_public ✓ const, key_len 16 → PRIMARY by id → row',
+      summary: 'Two B-tree descents instead of one; the secondary entry carries the 8-byte id.',
+      steps: [
+        {
+          title: 'The unique index',
+          note: 'public_id BINARY(16) filled with RANDOM_BYTES(16), UNIQUE KEY ux_public: 10.5 MB for 300,000 orders (entries are 16 bytes + the 8-byte primary key). EXPLAIN: type const, key ux_public, key_len 16.',
+          active: ['req', 'ux'],
+          edges: ['r-ux'],
+          subs: { ux: '10.5 MB, const' },
+        },
+        {
+          title: 'Then the row',
+          note: 'The secondary entry gives the id; the row is read from the clustered index by id (from the documentation: InnoDB secondary lookups go through the primary key).',
+          active: ['ux', 'pk', 'row'],
+          edges: ['ux-pk', 'pk-row'],
+          subs: { row: '✓ 1 row' },
+        },
+      ],
+    },
+    {
+      title: '18-digit number in JSON',
+      path: 'JSON_EXTRACT ✓ 576000000238453506 (UNSIGNED INTEGER) → CAST AS DOUBLE ✗ 5.760000002384535e17',
+      summary: 'MySQL keeps it exact; any conversion to a double does not.',
+      steps: [
+        {
+          title: 'Inside MySQL',
+          note: 'JSON_EXTRACT(\'{"id":576000000238453506}\', \'$.id\') returns 576000000238453506 and JSON_TYPE says UNSIGNED INTEGER. CAST(576000000238453506 AS DOUBLE) = 5.760000002384535e17: the last digits are gone.',
+          active: ['req', 'js'],
+          edges: ['r-js'],
+          subs: { js: 'exact, until a double' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB
+
+mongosh is JavaScript: a number literal is a double. Three ways to store the same order number:
+
+<Flow
+  title="MongoDB: an 18-digit order number as double, Int64 and string"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'insertMany', sub: 'sn: 576000000238453506', x: 290, y: 20, w: 220 },
+    { id: 'dbl', label: 'Number literal', sub: 'stored as double', x: 20, y: 130, w: 220 },
+    { id: 'lng', label: "NumberLong('…')", sub: 'stored as long', x: 290, y: 130, w: 220 },
+    { id: 'str', label: 'String', sub: 'stored as string', x: 560, y: 130, w: 220 },
+    { id: 'dr', label: 'Read back', sub: 'reading', x: 20, y: 240, w: 220 },
+    { id: 'lr', label: 'Read back', sub: 'reading', x: 290, y: 240, w: 220 },
+    { id: 'sr', label: 'Read back', sub: 'reading', x: 560, y: 240, w: 220 },
+  ]}
+  edges={[
+    { id: 'a-d', from: 'app', to: 'dbl' },
+    { id: 'a-l', from: 'app', to: 'lng' },
+    { id: 'a-s', from: 'app', to: 'str' },
+    { id: 'd-r', from: 'dbl', to: 'dr' },
+    { id: 'l-r', from: 'lng', to: 'lr' },
+    { id: 's-r', from: 'str', to: 'sr' },
+  ]}
+  cases={[
+    {
+      title: 'Store and read',
+      path: 'literal ✗ double 576000000238453500 → NumberLong ✓ …506 → string ✓ …506',
+      summary: 'The rounding happens in the shell or driver, before the server sees the value.',
+      steps: [
+        {
+          title: 'Three documents',
+          note: '{ sn: 576000000238453506 } → $type "double", reads back as 576000000238453500. { sn: NumberLong("576000000238453506") } → "long", exact. { sn: "576000000238453506" } → "string", exact.',
+          active: ['app', 'dbl', 'dr', 'lng', 'lr', 'str', 'sr'],
+          edges: ['a-d', 'd-r', 'a-l', 'l-r', 'a-s', 's-r'],
+          subs: { dr: '✗ …453500', lr: '✓ …453506', sr: '✓ …453506' },
+        },
+        {
+          title: 'Querying',
+          note: 'countDocuments({ sn: NumberLong("576000000238453506") }) = 1: the double document does not match, so the order "does not exist" for a correct client and a duplicate import slips past a unique index.',
+          active: ['app', 'lng', 'lr'],
+          edges: ['a-l', 'l-r'],
+          subs: { lr: '1 match of 3' },
+        },
+      ],
+    },
+  ]}
+/>
+
+In Node.js, outside any database:
+
+```js
+JSON.parse('{"order_id":576000000238453506}').order_id     // 576000000238453500
+Number.isSafeInteger(576000000238453506)                    // false (MAX_SAFE_INTEGER = 9007199254740991)
+576000000238453506 === 576000000238453500                   // true: two orders, one number
+BigInt('576000000238453506').toString()                     // '576000000238453506'
+```
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB | JavaScript client |
+|---|---|---|---|---|
+| 18-digit integer stored | exact (`bigint`) | exact (`BIGINT`, JSON integer) | double if sent as a JS number | — |
+| Where precision is lost | the client parsing JSON | `CAST AS DOUBLE`, the client | the shell/driver, before storage | `JSON.parse`, `Number` |
+| Public id index, 300,000 rows | 9.3 MB `uuid` | 10.5 MB `BINARY(16)` (+ PK) | an extra unique index | — |
+
+| Public id option | Guessable | Width | Notes |
+|---|---|---|---|
+| Internal `bigint` | ✗ yes | 8 bytes | Leaks volume; fine for internal tools only |
+| UUIDv4 column | ✓ no | 16 bytes + an index | Simple; random index inserts |
+| UUIDv7 / ObjectId | partly (time is visible) | 12–16 bytes | Order and creation time leak, volume does not |
+| Encoded internal id (keyed permutation, then base32) | ✓ no, if the key is secret | no extra column | Decoding needs the key; rotating it breaks old links |
+| Marketplace `order_sn` | — | — | The buyer already knows it; still check ownership |
+
+<Pitfall>
+A random public id hides volume, but it is **not access control**. An order page must still check that the logged-in buyer owns the order; otherwise a leaked link (in an email forwarded to a courier, a screenshot in a review) exposes the order to anyone. Unguessable ids reduce the damage of a missing check; they do not replace it.
+</Pitfall>
+
+## Real-world scenario: the support dashboard that showed the wrong order
+
+A seller's support dashboard (JavaScript) loads orders from an API that returns `"order_sn": 576000000238453506` as a JSON number. Agents search by the number the buyer quotes and sometimes open the wrong order, or none: two TikTok-like numbers that differ only in the last digits parse to the same double.
+
+| Fix | Effect |
+|---|---|
+| Serialize every external id and every 64-bit id as a JSON string | No precision loss anywhere in the browser |
+| Store marketplace numbers as `text` / `VARCHAR` / string, never as numbers | They are identifiers, not quantities; no arithmetic, no overflow, leading zeros kept |
+| In MongoDB, write 64-bit integers with `Long` / `NumberLong` from the driver | No silent doubles |
+| URLs use `public_id`, not `id` | Volume and neighbours are not exposed |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 3 | Which id types embed time (UUIDv7, ObjectId) and what that reveals |
+| Concept 1 | `order_sn` is a natural key stored as text |
+| [Partitioning and sharding Session 8, Concept 3](/blogs/databases/partitioning-sharding/session-8-operations-across-shards/concept-3-generating-ids) | Snowflake ids above 2^53 sent as strings to browsers |
+
+## Key takeaways
+
+1. Sequential ids in URLs leak volume: ids 8134 and 8998 a day apart revealed 864 orders a day.
+2. Integers above 2^53 lose digits in JavaScript: 576000000238453506 became 576000000238453500 in `JSON.parse` and in mongosh.
+3. The databases kept 64-bit integers exact; send them to clients as strings.
+4. A separate random public id cost a 9.3–10.5 MB index per 300,000 orders and about 1 µs per lookup.
+5. Public ids are not authorization: always check ownership.
+
+## Check questions
+
+1. What can a buyer learn from two sequential order ids, and what else becomes possible?
+2. Why did `JSON.parse` change the order number, and why did PostgreSQL's `to_json` not prevent it?
+3. A MongoDB unique index on `sn` did not stop a duplicate import. How can that happen with 18-digit numbers?
+4. What did the PostgreSQL public id cost in storage, in migration time and per lookup?
+5. Compare a UUIDv4 public id with an encoded internal id. When would you choose each?
+6. Why should marketplace order numbers be stored as text even when they look numeric?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-6-keys-and-identifiers/concept-4-public-ids/answers">Worked answers to Q1–Q6</DeepDive>
