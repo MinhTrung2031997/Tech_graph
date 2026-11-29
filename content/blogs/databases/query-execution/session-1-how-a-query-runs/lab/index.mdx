@@ -1,0 +1,415 @@
+---
+title: "Lab and session quiz: How a query runs"
+description: "Load the course dataset (1M orders, 100k customers, 2M order items) into PostgreSQL, MySQL and MongoDB, then watch a query go through its stages, read plan trees with actual rows and loops, recompute PostgreSQL and MySQL costs by hand, and compare the plans each engine chose with the ones it rejected."
+type: "how-to"
+tags: ["query-execution", "planner", "explain", "postgresql", "mysql", "mongodb", "lab"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/using-explain.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-tracing.html"
+  - "https://www.mongodb.com/docs/manual/reference/explain-results/"
+---
+
+<Tldr>
+Every session of this course uses the same three containers and the same data: **PostgreSQL 17** (`idx-pg`), **MySQL 8.4** (`idx-mysql`) and **MongoDB 8.0** (`idx-mongo`), each with a database named `qe` holding `orders` (1,000,000 rows), `customers` (100,000) and `order_items` (2,000,000). This page creates them, prints the three seed scripts in full, and runs the measurements of Session 1. The numbers quoted come from the same scripts on one laptop, in a database named `qe12`, with other workloads running on the same servers: your times will differ; actual row counts and plan shapes should not. Estimated rows, and the costs built on them, move by a few percent each time `ANALYZE` draws a new sample ([Session 2](/blogs/databases/query-execution/session-2-statistics/concept-2-sampling-and-targets)), and MySQL costs also move with what is in the buffer pool.
+</Tldr>
+
+## Containers
+
+The same containers as the Indexing course. If you already have them, skip to the data.
+
+```bash
+docker run -d --name idx-pg -p 5433:5432 -e POSTGRES_PASSWORD=lab postgres:17-alpine -c shared_buffers=128MB
+docker run -d --name idx-mysql -p 3307:3306 -e MYSQL_ROOT_PASSWORD=lab mysql:8.4
+docker run -d --name idx-mongo -p 27018:27017 mongo:8.0
+
+alias qpg='docker exec -it idx-pg psql -U postgres -d qe'
+alias qmy='docker exec -it idx-mysql mysql -uroot -plab qe'
+alias qmg='docker exec -it idx-mongo mongosh --quiet qe'
+```
+
+## Data
+
+Create the databases, then load each seed (save the three scripts below as files first). Each takes one to two minutes.
+
+```bash
+docker exec idx-pg psql -U postgres -c "CREATE DATABASE qe"
+docker exec -i idx-pg psql -U postgres -d qe < pg-qe-seed.sql
+docker exec idx-mysql mysql -uroot -plab -e "CREATE DATABASE qe"
+docker exec -i idx-mysql mysql -uroot -plab qe < mysql-qe-seed.sql
+docker cp mongo-qe-seed.js idx-mongo:/tmp/ && docker exec idx-mongo mongosh --quiet qe /tmp/mongo-qe-seed.js
+```
+
+The values are generated, not random, so every reader gets the same rows. In particular: `created_at` rises with `id` (one order every 31.5 s through 2025), `status` cycles with `id` (every 20th order is cancelled, starting at id 1), and `amount` is scattered. The SQL engines and MongoDB use different hash formulas for `customer_id`, `sku` and `amount`, so those columns match in distribution but not row by row.
+
+### PostgreSQL seed (`pg-qe-seed.sql`)
+
+```sql
+-- Lab dataset: 1M orders of about 80 bytes each, ids in insert order, created_at rising with id.
+DROP TABLE IF EXISTS orders;
+CREATE TABLE orders (
+  id          bigint        PRIMARY KEY,
+  customer_id integer       NOT NULL,
+  status      text          NOT NULL,
+  channel     text          NOT NULL,
+  sku         text          NOT NULL,
+  amount      numeric(10,2) NOT NULL,
+  created_at  timestamptz   NOT NULL
+);
+INSERT INTO orders
+SELECT g,
+       1 + (hashint4(g) & 2147483647) % 100000,                          -- 100k customers, spread evenly
+       CASE WHEN g % 20 = 0 THEN 'shipped'                               -- 5%
+            WHEN g % 20 = 1 THEN 'cancelled'                             -- 5%
+            WHEN g % 10 IN (2, 3) THEN 'pending'                         -- 20%
+            WHEN g % 2 = 0 THEN 'delivered' ELSE 'paid' END,             -- 35% each
+       (ARRAY['web', 'app', 'store'])[1 + g % 3],                        -- sales channel
+       'SKU-' || lpad(((hashint4(g * 3) & 2147483647) % 5000)::text, 6, '0'),  -- 5,000 products
+       ((hashint4(g * 7) & 2147483647) % 50000) / 100.0,                 -- 0.00 to 499.99
+       timestamptz '2025-01-01' + g * interval '31.536 seconds'          -- one year, in id order
+FROM generate_series(1, 1000000) AS g;
+VACUUM ANALYZE orders;
+-- Session 9 dataset: 100k customers and 2M order items, joined to the existing 1M orders.
+DROP TABLE IF EXISTS order_items, customers;
+CREATE TABLE customers (
+  id         integer     PRIMARY KEY,
+  country    text        NOT NULL,
+  tier       text        NOT NULL,
+  email      text        NOT NULL,
+  created_at timestamptz NOT NULL
+);
+INSERT INTO customers
+-- Country and tier come from md5 so they are independent of each other and of the orders' formulas.
+SELECT c,
+       CASE WHEN h.n % 10 < 4 THEN 'VN' WHEN h.n % 10 < 7 THEN 'TH'                     -- 40% VN, 30% TH
+            WHEN h.n % 10 = 7 THEN 'SG' WHEN h.n % 10 = 8 THEN 'MY' ELSE 'PH' END,      -- 10% each
+       CASE WHEN h.t % 20 = 0 THEN 'gold' WHEN h.t % 5 = 1 THEN 'silver' ELSE 'basic' END,  -- 5% / 20% / 75%
+       'c' || c || '@example.com',
+       timestamptz '2023-01-01' + c * interval '10 minutes'
+FROM generate_series(1, 100000) AS c,
+     LATERAL (SELECT ('x' || substr(md5('n' || c), 1, 8))::bit(32)::bigint AS n,
+                     ('x' || substr(md5('t' || c), 1, 8))::bit(32)::bigint AS t) AS h;
+-- Two items per order, stored in order_id order (items 2g-1 and 2g belong to order g).
+CREATE TABLE order_items (
+  id       bigint        PRIMARY KEY,
+  order_id bigint        NOT NULL,
+  sku      text          NOT NULL,
+  qty      integer       NOT NULL,
+  price    numeric(10,2) NOT NULL
+);
+INSERT INTO order_items
+SELECT i, (i + 1) / 2,
+       'SKU-' || lpad(((hashint4(i * 5) & 2147483647) % 5000)::text, 6, '0'),
+       1 + i % 3,
+       ((hashint4(i * 11) & 2147483647) % 20000) / 100.0
+FROM generate_series(1, 2000000) AS i;
+VACUUM ANALYZE customers;
+VACUUM ANALYZE order_items;
+```
+
+### MySQL seed (`mysql-qe-seed.sql`)
+
+```sql
+-- Lab dataset: 1M orders, same shape as the PostgreSQL table.
+DROP TABLE IF EXISTS orders;
+CREATE TABLE orders (
+  id          BIGINT        NOT NULL PRIMARY KEY,
+  customer_id INT           NOT NULL,
+  status      VARCHAR(16)   NOT NULL,
+  channel     VARCHAR(8)    NOT NULL,
+  sku         VARCHAR(12)   NOT NULL,
+  amount      DECIMAL(10,2) NOT NULL,
+  created_at  DATETIME      NOT NULL
+) ENGINE = InnoDB;
+-- 1M row numbers from a 1,000 x 1,000 cross join of a 0-999 sequence.
+SET SESSION cte_max_recursion_depth = 1000;
+INSERT INTO orders
+WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 999),
+     nums AS (SELECT a.n * 1000 + b.n + 1 AS g FROM seq a CROSS JOIN seq b)
+SELECT g,
+       1 + (g * 2654435761) % 100000,                                   -- 100k customers, spread evenly
+       CASE WHEN g % 20 = 0 THEN 'shipped'                              -- 5%
+            WHEN g % 20 = 1 THEN 'cancelled'                            -- 5%
+            WHEN g % 10 IN (2, 3) THEN 'pending'                        -- 20%
+            WHEN g % 2 = 0 THEN 'delivered' ELSE 'paid' END,            -- 35% each
+       ELT(1 + g % 3, 'web', 'app', 'store'),                           -- sales channel
+       CONCAT('SKU-', LPAD((g * 40503) % 5000, 6, '0')),                -- 5,000 products
+       ((g * 7919) % 50000) / 100,                                      -- 0.00 to 499.99
+       TIMESTAMP '2025-01-01 00:00:00' + INTERVAL ROUND(g * 31.536) SECOND  -- one year, in id order
+FROM nums ORDER BY g;
+ANALYZE TABLE orders;
+-- Session 9 dataset: 100k customers and 2M order items, same values as PostgreSQL where possible.
+DROP TABLE IF EXISTS order_items, customers;
+CREATE TABLE customers (
+  id         INT          NOT NULL PRIMARY KEY,
+  country    CHAR(2)      NOT NULL,
+  tier       VARCHAR(8)   NOT NULL,
+  email      VARCHAR(40)  NOT NULL,
+  created_at DATETIME     NOT NULL
+) ENGINE = InnoDB;
+CREATE TABLE order_items (
+  id       BIGINT        NOT NULL PRIMARY KEY,
+  order_id BIGINT        NOT NULL,
+  sku      VARCHAR(12)   NOT NULL,
+  qty      INT           NOT NULL,
+  price    DECIMAL(10,2) NOT NULL
+) ENGINE = InnoDB;
+SET SESSION cte_max_recursion_depth = 2000;
+INSERT INTO customers
+WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 999),
+     nums AS (SELECT a.n * 1000 + b.n + 1 AS c FROM seq a CROSS JOIN seq b WHERE a.n < 100),
+     -- Country and tier come from md5 so they are independent of each other and of the orders' formulas.
+     h AS (SELECT c, CONV(SUBSTR(MD5(CONCAT('n', c)), 1, 8), 16, 10) AS n,
+                     CONV(SUBSTR(MD5(CONCAT('t', c)), 1, 8), 16, 10) AS t FROM nums)
+SELECT c,
+       CASE WHEN n % 10 < 4 THEN 'VN' WHEN n % 10 < 7 THEN 'TH'
+            WHEN n % 10 = 7 THEN 'SG' WHEN n % 10 = 8 THEN 'MY' ELSE 'PH' END,
+       CASE WHEN t % 20 = 0 THEN 'gold' WHEN t % 5 = 1 THEN 'silver' ELSE 'basic' END,
+       CONCAT('c', c, '@example.com'),
+       TIMESTAMP '2023-01-01 00:00:00' + INTERVAL c * 10 MINUTE
+FROM h ORDER BY c;
+-- Two items per order: items 2g-1 and 2g belong to order g.
+INSERT INTO order_items
+WITH RECURSIVE seq(n) AS (SELECT 0 UNION ALL SELECT n + 1 FROM seq WHERE n < 1999),
+     nums AS (SELECT a.n * 1000 + b.n + 1 AS i FROM seq a CROSS JOIN seq b WHERE b.n < 1000)
+SELECT i, (i + 1) DIV 2,
+       CONCAT('SKU-', LPAD((i * 48271) % 5000, 6, '0')),
+       1 + i % 3,
+       ((i * 7907) % 20000) / 100
+FROM nums ORDER BY i;
+ANALYZE TABLE customers, order_items;
+```
+
+### MongoDB seed (`mongo-qe-seed.js`)
+
+```js
+// Lab dataset: 1M orders, same shape as the SQL tables; _id is the order number.
+// Run with: mongosh <db> this-file.js
+db.orders.drop();
+const statuses = g => g % 20 === 0 ? 'shipped' : g % 20 === 1 ? 'cancelled'
+  : (g % 10 === 2 || g % 10 === 3) ? 'pending' : g % 2 === 0 ? 'delivered' : 'paid';
+const start = new Date('2025-01-01T00:00:00Z').getTime();
+for (let base = 1; base <= 1000000; base += 10000) {
+  const batch = [];
+  for (let g = base; g < base + 10000; g++) {
+    batch.push({
+      _id: g,
+      customer_id: 1 + Number((BigInt(g) * 2654435761n) % 100000n),   // 100k customers
+      status: statuses(g),
+      channel: ['web', 'app', 'store'][g % 3],
+      sku: 'SKU-' + String((g * 40503) % 5000).padStart(6, '0'),        // 5,000 products
+      amount: ((g * 7919) % 50000) / 100,
+      created_at: new Date(start + Math.round(g * 31536)),              // one year, in _id order
+    });
+  }
+  db.orders.insertMany(batch, { ordered: false });
+}
+printjson({ count: db.orders.countDocuments(), stats: db.orders.stats().size, storage: db.orders.stats().storageSize });
+// Session 9 dataset: 100k customers and 2M order items; _id is the customer / item number.
+db.customers.drop(); db.order_items.drop();
+// Country and tier come from md5 so they are independent of each other and of the orders' formulas.
+const md5n = s => parseInt(require('crypto').createHash('md5').update(s).digest('hex').slice(0, 8), 16);
+const country = c => { const n = md5n('n' + c) % 10; return n < 4 ? 'VN' : n < 7 ? 'TH' : n === 7 ? 'SG' : n === 8 ? 'MY' : 'PH'; };
+const tier = c => { const t = md5n('t' + c); return t % 20 === 0 ? 'gold' : t % 5 === 1 ? 'silver' : 'basic'; };
+const t0 = new Date('2023-01-01T00:00:00Z').getTime();
+let batch = [];
+for (let c = 1; c <= 100000; c++) {
+  batch.push({ _id: c, country: country(c), tier: tier(c), email: `c${c}@example.com`, created_at: new Date(t0 + c * 600000) });
+  if (batch.length === 10000) { db.customers.insertMany(batch, { ordered: false }); batch = []; }
+}
+// Two items per order: items 2g-1 and 2g belong to order g.
+for (let i = 1; i <= 2000000; i++) {
+  batch.push({ _id: i, order_id: Math.floor((i + 1) / 2), sku: 'SKU-' + String((i * 48271) % 5000).padStart(6, '0'),
+               qty: 1 + i % 3, price: ((i * 7907) % 20000) / 100 });
+  if (batch.length === 10000) { db.order_items.insertMany(batch, { ordered: false }); batch = []; }
+}
+printjson({ customers: db.customers.countDocuments(), items: db.order_items.countDocuments() });
+```
+
+## Extra objects created in this session
+
+| Engine | Object | Used in |
+|---|---|---|
+| PostgreSQL | `CREATE INDEX orders_created_at_idx ON orders (created_at);` | Concepts 1, 3, 4 |
+| PostgreSQL | `CREATE INDEX orders_amount_idx ON orders (amount);` | Concept 4 |
+| PostgreSQL | view `june_first_by_country` (below) | Concept 1 |
+| MySQL | `CREATE INDEX orders_created_at_idx ON orders (created_at);` | Concepts 1, 4 |
+| MySQL | `CREATE INDEX orders_status_idx ON orders (status);` | Concepts 2, 4 |
+| MongoDB | `db.orders.createIndex({ status: 1 }); db.orders.createIndex({ created_at: 1 })` | Concepts 1, 3, 4 |
+
+Create the PostgreSQL index on `created_at` and run `ANALYZE orders;` after it, before Exercise 1.
+
+## Exercise 1: time the stages (Concept 1)
+
+```sql
+-- qpg
+CREATE VIEW june_first_by_country AS
+SELECT c.country, count(*) AS orders, sum(o.amount) AS gmv FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-02' GROUP BY c.country;
+
+SET client_min_messages = log;
+SET log_parser_stats = on; SET log_planner_stats = on; SET log_executor_stats = on;
+SELECT c.country, count(*), sum(o.amount) FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-02' GROUP BY c.country ORDER BY 2 DESC;
+-- run it two more times, then:
+SELECT * FROM june_first_by_country ORDER BY orders DESC;
+```
+
+Read the `elapsed` value of each `PARSER`, `PARSE ANALYSIS`, `REWRITER`, `PLANNER` and `EXECUTOR` report. Lab, first query in a new connection: parse 0.017–0.027 ms, analysis 0.44–0.82 ms, rewrite 0.010–0.012 ms, plan 0.39–0.83 ms, execute 5.3–18.5 ms. Repeats: analysis 0.017–0.037 ms, plan 0.052–0.087 ms, execute 4.9–5.3 ms. View: rewrite 0.042–0.051 ms. Then compare `EXPLAIN` of the view with `EXPLAIN` of the query: the plans are identical.
+
+```sql
+-- qmy
+CREATE INDEX orders_created_at_idx ON orders (created_at);
+SET profiling = 1;
+-- run the same join twice (MySQL syntax is identical), then:
+SHOW PROFILE FOR QUERY 2;
+```
+
+Lab: optimizing 0.010 ms, statistics 0.027 ms, preparing 0.007 ms, executing 2.770 ms.
+
+```js
+// qmg
+db.orders.createIndex({ status: 1 }); db.orders.createIndex({ created_at: 1 });
+const q = { status: 'cancelled', created_at: { $gte: ISODate('2025-06-01'), $lt: ISODate('2025-06-08') } };
+const t = f => { const a = []; for (let i = 0; i < 21; i++) { const s = Date.now(); f(); a.push(Date.now() - s); } a.sort((x, y) => x - y); return a[10]; };
+print('cached', t(() => db.orders.find(q).toArray()));
+print('re-planned', t(() => { db.orders.getPlanCache().clear(); db.orders.find(q).toArray(); }));
+```
+
+Lab: 15 ms cached, 19 ms re-planned (medians of 21).
+
+## Exercise 2: read the tree (Concept 2)
+
+```sql
+-- qpg
+SET max_parallel_workers_per_gather = 0;
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE status = 'cancelled' LIMIT 10;
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE status = 'cancelled' ORDER BY amount DESC LIMIT 10;
+EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE status = 'cancelled';
+```
+
+Lab: LIMIT 10 read 181 rows (`Rows Removed by Filter: 171`), 3 buffers, 0.047 ms; with ORDER BY the Sort's actual time was `31.350..31.351` over a scan of all 1,000,000 rows (`top-N heapsort  Memory: 27kB`); without LIMIT 26.8 ms.
+
+```sql
+-- qmy
+CREATE INDEX orders_status_idx ON orders (status);
+EXPLAIN ANALYZE SELECT * FROM orders IGNORE INDEX (orders_status_idx) WHERE status = 'cancelled' LIMIT 10;
+EXPLAIN ANALYZE SELECT * FROM orders IGNORE INDEX (orders_status_idx) WHERE status = 'cancelled' ORDER BY amount DESC LIMIT 10;
+```
+
+Lab: `Table scan on orders … rows=181`; the sorted version `Sort: orders.amount DESC, limit input to 10 row(s) per chunk (actual time=117..117 …)` over `rows=1e+6`.
+
+```js
+// qmg
+db.orders.find({ status: 'cancelled' }).hint({ $natural: 1 }).limit(10).explain('executionStats').executionStats.totalDocsExamined
+db.orders.find({ status: 'cancelled' }).hint({ $natural: 1 }).sort({ amount: -1 }).limit(10).explain('executionStats').executionStats.executionStages
+```
+
+Lab: 181 documents examined; the SORT stage shows `limitAmount: 10`, `works: 1000012`, `totalDataSizeSorted: 1588`.
+
+## Exercise 3: recompute costs (Concept 3)
+
+```sql
+-- qpg
+SELECT relpages, reltuples FROM pg_class WHERE relname = 'orders';
+SHOW seq_page_cost; SHOW cpu_tuple_cost; SHOW cpu_operator_cost;
+SET max_parallel_workers_per_gather = 0;
+EXPLAIN SELECT * FROM orders;
+EXPLAIN SELECT * FROM orders WHERE status = 'cancelled' AND channel = 'web';
+EXPLAIN SELECT * FROM orders WHERE status = 'cancelled' ORDER BY amount DESC LIMIT 10;
+```
+
+Before reading each plan, write down the cost you expect. Lab: 20,102; 25,102; Sort 23,704.09..23,831.59 and Limit 23,704.09..23,704.12 (2 × 0.0025 × 51,000 × log2(20) = 1,102.09).
+
+```sql
+-- qmy
+SELECT COUNT(*) FROM information_schema.INNODB_BUFFER_PAGE
+WHERE TABLE_NAME = '`qe`.`orders`' AND INDEX_NAME = 'PRIMARY';
+EXPLAIN FORMAT=JSON SELECT * FROM orders IGNORE INDEX (orders_status_idx, orders_created_at_idx);
+SELECT count(*) FROM orders IGNORE INDEX (orders_status_idx, orders_created_at_idx) WHERE amount > 0;
+-- repeat the first two statements
+```
+
+Lab: 0 pages cached, `query_cost` 103,873.34; after the scan 3,530 pages cached, 101,188.80. Querying `INNODB_BUFFER_PAGE` walks the whole buffer pool: fine on a lab server, not on a busy production one.
+
+```js
+// qmg
+db.orders.find({ status: 'cancelled', created_at: { $gte: ISODate('2025-06-01'), $lt: ISODate('2025-06-08') } })
+  .explain('allPlansExecution').executionStats.allPlansExecution
+  .map(p => [p.executionStages.inputStage.indexName, p.executionStages.works, p.nReturned, p.score])
+```
+
+Lab: `created_at_1` 2,003 works, 101 returned, score 1.0506; `status_1` 2,003 works, 0 returned, score 1.0002. Recompute both scores.
+
+## Exercise 4: chosen vs rejected (Concept 4)
+
+```sql
+-- qpg
+CREATE INDEX orders_amount_idx ON orders (amount);
+ANALYZE orders;
+SET max_parallel_workers_per_gather = 0;
+EXPLAIN (ANALYZE) SELECT count(*), sum(customer_id) FROM orders WHERE amount < 25;
+SET enable_bitmapscan = off; SET enable_seqscan = off;    -- plain Index Scan
+EXPLAIN (ANALYZE) SELECT count(*), sum(customer_id) FROM orders WHERE amount < 25;
+RESET enable_bitmapscan; RESET enable_seqscan;
+SET enable_indexscan = off; SET enable_bitmapscan = off;  -- Seq Scan
+EXPLAIN (ANALYZE) SELECT count(*), sum(customer_id) FROM orders WHERE amount < 25;
+RESET ALL;
+```
+
+Repeat for `amount < 1`, `< 5`, `< 100` and `< 250` and fill in a table of cost and time per path. Lab: bitmap chosen and fastest up to `< 100`; at `< 250` sequential scan chosen (25,099, 48.1 ms) against bitmap (28,211, 44.1 ms).
+
+```sql
+-- qmy
+SET optimizer_trace = 'enabled=on', optimizer_trace_max_mem_size = 1000000;
+SELECT count(*), sum(amount) FROM orders WHERE status = 'cancelled' AND created_at >= '2025-06-01' AND created_at < '2025-06-08';
+SELECT TRACE FROM information_schema.OPTIMIZER_TRACE\G
+EXPLAIN ANALYZE SELECT count(*), sum(amount) FROM orders WHERE status = 'cancelled' AND created_at >= '2025-06-01' AND created_at < '2025-06-08';
+EXPLAIN ANALYZE SELECT count(*), sum(amount) FROM orders FORCE INDEX (orders_created_at_idx)
+WHERE status = 'cancelled' AND created_at >= '2025-06-01' AND created_at < '2025-06-08';
+```
+
+Lab: `considered_access_paths` ref on `orders_status_idx` rows 101,628 cost 17,011.4 chosen; range on `orders_created_at_idx` rows 36,288 cost 26,690.7 rejected. Chosen 27–37 ms, forced range 8–9.5 ms.
+
+```js
+// qmg
+const wk = { status: 'cancelled', created_at: { $gte: ISODate('2025-06-01'), $lt: ISODate('2025-06-08') } };
+const yr = { status: 'cancelled', created_at: { $gte: ISODate('2025-01-01'), $lt: ISODate('2026-01-01') } };
+const t = f => { const s = Date.now(); f(); return Date.now() - s; };
+db.orders.getPlanCache().clear();
+db.orders.find(wk).toArray(); db.orders.find(wk).toArray();           // cache the week plan
+print('year with the week plan', t(() => db.orders.find(yr).toArray()));
+db.orders.getPlanCache().clear();
+print('year planned fresh', t(() => db.orders.find(yr).toArray()));
+```
+
+Lab: 364–386 ms with the cached `created_at_1` plan, 79–100 ms planned fresh (`status_1`).
+
+## Reset
+
+Keep the data: every later session uses it. Drop what this session added if you want a clean start:
+
+```sql
+-- qpg
+DROP VIEW june_first_by_country; DROP INDEX orders_amount_idx; DROP INDEX orders_created_at_idx;
+-- qmy
+DROP INDEX orders_status_idx ON orders; DROP INDEX orders_created_at_idx ON orders;
+```
+
+```js
+// qmg
+db.orders.dropIndex('status_1'); db.orders.dropIndex('created_at_1'); db.orders.getPlanCache().clear();
+```
+
+## Session quiz
+
+1. A new connection runs one query and disconnects. Which stages cost more than on a pooled connection, and why?
+2. What does the rewriter do with a view, and what did that cost in the lab?
+3. Why did `LIMIT 10` read 181 rows, and why did adding `ORDER BY amount` make it read 1,000,000?
+4. A node shows `actual time=0.004..0.004 rows=1 loops=5000`. What did it cost in total?
+5. Recompute the cost of a sequential scan of `orders` with one filter condition.
+6. Why can the same MySQL query get a different cost a minute later without any data change?
+7. At what share of rows did PostgreSQL switch from a bitmap scan to a sequential scan on `amount`, and why did `created_at` behave differently?
+8. Why did a whole-year MongoDB query take 364–386 ms when the best plan for it ran in under 100 ms?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-1-how-a-query-runs/lab/answers">Answers to the session quiz</DeepDive>
