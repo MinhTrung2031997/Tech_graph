@@ -1,0 +1,331 @@
+---
+title: "Concept 2: Update, insert and delete anomalies"
+description: "The three anomalies reproduced on the 1M-row orders sheet in PostgreSQL, MySQL and MongoDB: a phone changed on 4 of 24 rows, a checkout that copied a product name just before a rename (a stale copy that even SELECT … FOR SHARE did not prevent in PostgreSQL), a new product rejected because it has no order, 200 customers that disappeared with their cancelled orders, and a MongoDB updateMany interrupted after 12,398–17,981 of 53,334 documents."
+type: "concept"
+tags: ["schema-design", "normalization", "anomalies", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/transaction-iso.html#XACT-READ-COMMITTED"
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-locking-reads.html"
+  - "https://www.mongodb.com/docs/manual/core/write-operations-atomicity/"
+---
+
+<Tldr>
+A copy of a fact can disagree with the original; a fact that lives only inside another fact's row can be impossible to insert or easy to delete. All of it was reproduced on `order_sheet`. **Update anomaly**: a support agent changed customer 7's phone on the latest order: 4 rows new, 20 rows old. A checkout that copied a product's name 2 s before a rename committed a line with the old name: 533 rows renamed, 1 stale, permanently. In PostgreSQL even `SELECT … FOR SHARE` did not help: the rename waited 1.67 s for the lock and still missed the new row. In MySQL the stale copy appeared with a plain `SELECT`; with `FOR SHARE` the rename waited 1.52 s and then updated 534 rows, including the checkout's, because InnoDB's `UPDATE` reads the latest committed rows. **Insert anomaly**: a product with no sales cannot be stored (`null value in column "order_id" … violates not-null constraint`); the sheet knows 48,001 customers, the business has 50,000. **Delete anomaly**: deleting the 20,000 cancelled orders' lines removed **200 customers** from the sheet. In MongoDB, renaming a brand copied into 53,334 order documents is one `updateMany` but not one atomic change: stopped by a 150 ms time limit it left 12,398–17,981 documents renamed and the rest not. The 3NF tables had none of these problems, because each fact had one place to live.
+</Tldr>
+
+## The three anomalies
+
+| Term | Meaning | In the sheet |
+|---|---|---|
+| Update anomaly | Changing one fact needs many rows changed; missing one leaves the copies disagreeing | phone on 24 rows, product name on 533, brand on 53,334 |
+| Stale copy | A writer copied a value, someone changed the original, the copy is written afterwards | checkout copies `product_name` from an existing row |
+| Insert anomaly | A fact cannot be recorded until an unrelated fact exists | a product without an order, a customer without an order |
+| Delete anomaly | Deleting one fact deletes another that happened to live only in the same row | the only order of a one-time buyer |
+| **✓ / ✗** | Consistent / inconsistent or lost | |
+
+| Anomaly (1M-line sheet) | PostgreSQL | MySQL | MongoDB (`order_docs`) | 3NF tables |
+|---|---|---|---|---|
+| Phone changed on the latest order only | 4 rows new, 20 old | 4 rows new, 20 old | (same shape: `updateOne` on one order) | `customers`: 1 row |
+| Checkout copies a name during a rename | 533 renamed + 1 stale; with `FOR SHARE` too | 533 + 1 stale; with `FOR SHARE`: 534 renamed, 0 stale | (copy taken by the application) | no copy exists |
+| Rename interrupted | rolled back whole | rolled back whole | **12,398–17,981 of 53,334** documents renamed | 1 row |
+| New product, no order | `ERROR: null value in column "order_id"` | `ERROR 1364: Field 'order_id' doesn't have a default value` | allowed (no schema), but no order document to hold it | `products`: 1 row |
+| Delete cancelled orders | 200 customers vanish | 200 customers vanish | (same shape) | `customers` keeps 50,000 |
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: anomalies on order_sheet"
+  height={380}
+  nodes={[
+    { id: 'w1', label: 'Writer A', sub: 'support / rename', x: 20, y: 20, w: 200 },
+    { id: 'w2', label: 'Writer B', sub: 'checkout', x: 20, y: 180, w: 200 },
+    { id: 'sheet', label: 'order_sheet', sub: '1,000,000 rows', x: 300, y: 100, w: 200 },
+    { id: 'old', label: 'Rows with old value', sub: 'count', x: 580, y: 20, w: 200 },
+    { id: 'new', label: 'Rows with new value', sub: 'count', x: 580, y: 180, w: 200 },
+    { id: 'gone', label: 'Customers in sheet', sub: '48,001', x: 300, y: 300, w: 200 },
+  ]}
+  edges={[
+    { id: 'w1-sheet', from: 'w1', to: 'sheet', label: 'UPDATE' },
+    { id: 'w2-sheet', from: 'w2', to: 'sheet', label: 'INSERT' },
+    { id: 'sheet-old', from: 'sheet', to: 'old' },
+    { id: 'sheet-new', from: 'sheet', to: 'new' },
+    { id: 'sheet-gone', from: 'sheet', to: 'gone' },
+  ]}
+  cases={[
+    {
+      title: 'Partial update: one phone, two values',
+      path: 'Writer A ✓ updates the latest order (4 rows) → 20 rows ✗ keep the old phone',
+      summary: 'Nothing tells the writer how many copies exist.',
+      steps: [
+        {
+          title: 'Change the phone on the latest order',
+          note: 'Customer 7 has 24 lines in the sheet. The support tool updates the order the customer called about: UPDATE 4.',
+          code: "UPDATE order_sheet SET customer_phone = '0912345678'\nWHERE order_id = (SELECT max(order_id) FROM order_sheet WHERE customer_id = 7);",
+          active: ['w1', 'sheet'],
+          edges: ['w1-sheet'],
+          subs: { sheet: '✓ 4 rows updated' },
+        },
+        {
+          title: 'Which phone does customer 7 have?',
+          note: 'SELECT customer_phone, count(*) … GROUP BY 1: 0900055433 on 20 rows, 0912345678 on 4. Delivery calls use whichever row the query happens to pick. In 3NF: UPDATE customers SET phone = … WHERE id = 7 changes the only copy.',
+          active: ['sheet', 'old', 'new'],
+          edges: ['sheet-old', 'sheet-new'],
+          subs: { old: '✗ 20 rows old phone', new: '✓ 4 rows new phone' },
+        },
+      ],
+    },
+    {
+      title: 'Two writers: a stale copy',
+      path: 'Writer B reads name → Writer A ✓ renames 533 rows → Writer B ✓ inserts with the old name → 1 row ✗ stale forever',
+      summary: 'READ COMMITTED does what it promises; the copy is the problem.',
+      steps: [
+        {
+          title: 't0: checkout copies the product attributes',
+          note: 'Writer B (READ COMMITTED) reads product 17\'s name, category and brand from an existing sheet row and spends 2 s on payment.',
+          code: "BEGIN;\nSELECT product_name, category, brand_name, brand_country\nFROM order_sheet WHERE product_id = 17 LIMIT 1;   -- 'Haircare item 17'",
+          active: ['w2', 'sheet'],
+          edges: ['w2-sheet'],
+          subs: { sheet: 'B read the old name' },
+        },
+        {
+          title: 't0 + 0.5 s: the rename commits',
+          note: 'Writer A: UPDATE 533. Every existing row of product 17 now says Rice crackers 200g.',
+          code: "UPDATE order_sheet SET product_name = 'Rice crackers 200g' WHERE product_id = 17;",
+          active: ['w1', 'sheet', 'new'],
+          edges: ['w1-sheet', 'sheet-new'],
+          subs: { new: '✓ 533 rows renamed' },
+        },
+        {
+          title: 't0 + 2 s: checkout inserts the line',
+          note: 'Writer B inserts order 400001 with the name it read: INSERT 0 1, COMMIT. Result: Rice crackers 200g on 533 rows, Haircare item 17 on 1 row. No error anywhere; the sheet now contradicts product_id → product_name.',
+          code: "INSERT INTO order_sheet (..., product_id, product_name, ...) VALUES (..., 17, 'Haircare item 17', ...);\nCOMMIT;",
+          active: ['w2', 'sheet', 'old'],
+          edges: ['w2-sheet', 'sheet-old'],
+          subs: { old: '✗ 1 row stale' },
+        },
+        {
+          title: 'Same with SELECT … FOR SHARE',
+          note: 'Writer B locked the row it copied from. Writer A\'s UPDATE waited for that lock (1.67 s) and then ran, but its snapshot was taken before B\'s new row existed, so it updated 533 rows and the stale row stayed: same result. Locking rows you copy from does not protect rows inserted later.',
+          code: "SELECT … FROM order_sheet WHERE product_id = 17 LIMIT 1 FOR SHARE;",
+          active: ['w1', 'w2', 'sheet', 'old'],
+          edges: ['w1-sheet', 'w2-sheet', 'sheet-old'],
+          subs: { old: '✗ still 1 row stale' },
+        },
+      ],
+    },
+    {
+      title: 'Insert and delete anomalies',
+      path: 'new product ✗ rejected (order_id NOT NULL) → DELETE cancelled ✓ 20,000 rows → customers in sheet 48,001 → 47,801 ✗',
+      summary: 'Facts about customers and products only exist as a side effect of orders.',
+      steps: [
+        {
+          title: 'Record a product that has not sold yet',
+          note: 'ERROR: null value in column "order_id" of relation "order_sheet" violates not-null constraint. Making order_id nullable would be worse: a fake line that every count of lines then includes. 1,999 customers who signed up but never ordered are not in the sheet at all (48,001 of 50,000).',
+          code: "INSERT INTO order_sheet (sku, size, product_id, product_name, category, brand_name, brand_country)\nVALUES ('SKU-006001', 'M', 2001, 'Skincare item 2001', 'Skincare', 'Lotus Leaf', 'Thailand');",
+          active: ['w1', 'sheet'],
+          edges: ['w1-sheet'],
+          subs: { sheet: '✗ insert rejected' },
+        },
+        {
+          title: 'Purge cancelled orders',
+          note: 'DELETE 20000 in 1.12 s. 200 one-time buyers had only a cancelled order; their name, phone and city were only on that row. Distinct customers in the sheet: 48,001 → 47,801. In 3NF the same purge deletes 20,000 orders and 20,000 lines and customers still has 50,000 rows (2,199 without orders).',
+          code: "DELETE FROM order_sheet WHERE status = 'cancelled';",
+          active: ['w1', 'sheet', 'gone'],
+          edges: ['w1-sheet', 'sheet-gone'],
+          subs: { gone: '✗ 47,801 (200 lost)' },
+        },
+      ],
+    },
+  ]}
+/>
+
+A reader running while a 53,334-row rename was in flight saw `Lotus Leaf | 53334` on both of its queries, and `Lotus Leaf Organics | 53334` after the commit: PostgreSQL never shows half of one statement. The sheet's problems are not concurrency bugs; they come from storing the fact many times.
+
+## MySQL InnoDB
+
+The same sheet in InnoDB (default isolation REPEATABLE READ) gives the same anomalies with one instructive difference: an `UPDATE` in InnoDB reads the **latest committed** rows (a "current read"), not its snapshot.
+
+<Flow
+  title="MySQL: the stale copy, with and without FOR SHARE"
+  height={360}
+  nodes={[
+    { id: 'a', label: 'Writer A', sub: 'rename product 17', x: 20, y: 20, w: 200 },
+    { id: 'b', label: 'Writer B', sub: 'checkout', x: 20, y: 180, w: 200 },
+    { id: 'sheet', label: 'order_sheet', sub: 'InnoDB, 1,000,000 rows', x: 300, y: 100, w: 220 },
+    { id: 'lock', label: 'Row lock', sub: 'product 17, first row', x: 300, y: 260, w: 220 },
+    { id: 'res', label: 'Product 17 names', sub: 'count', x: 580, y: 100, w: 200 },
+  ]}
+  edges={[
+    { id: 'a-sheet', from: 'a', to: 'sheet', label: 'UPDATE' },
+    { id: 'b-sheet', from: 'b', to: 'sheet', label: 'SELECT' },
+    { id: 'b-lock', from: 'b', to: 'lock', label: 'FOR SHARE' },
+    { id: 'sheet-res', from: 'sheet', to: 'res' },
+  ]}
+  cases={[
+    {
+      title: 'Plain SELECT: stale copy',
+      path: 'Writer B reads (snapshot) → Writer A ✓ 533 rows in 29 ms → Writer B ✓ inserts old name → 1 row ✗ stale',
+      summary: 'Same as PostgreSQL: a consistent read takes no locks.',
+      steps: [
+        {
+          title: 'B copies, A renames, B inserts',
+          note: 'B: SELECT … INTO @pn … LIMIT 1, then 2 s of payment. A: UPDATE 533 rows in 28.8 ms, autocommit. B: INSERT with @pn = Haircare item 17, COMMIT. Result: Rice crackers 200g on 533 rows, Haircare item 17 on 1.',
+          code: "-- B\nBEGIN;\nSELECT product_name, category, brand_name, brand_country INTO @pn, @cat, @bn, @bc\nFROM order_sheet WHERE product_id = 17 LIMIT 1;\n-- A\nUPDATE order_sheet SET product_name = 'Rice crackers 200g' WHERE product_id = 17;\n-- B\nINSERT INTO order_sheet VALUES (400001, 1, …, 17, @pn, @cat, @bn, @bc, 1, 205000); COMMIT;",
+          active: ['a', 'b', 'sheet', 'res'],
+          edges: ['b-sheet', 'a-sheet', 'sheet-res'],
+          subs: { res: '✗ 533 new + 1 stale' },
+        },
+      ],
+    },
+    {
+      title: 'SELECT … FOR SHARE: no stale copy',
+      path: 'Writer B locks 1 row → Writer A ✗ waits 1.52 s → B commits → A current read ✓ 534 rows incl. B\'s',
+      summary: 'Different from PostgreSQL: the waiting UPDATE re-reads the latest rows.',
+      steps: [
+        {
+          title: 'B locks the row it copies from',
+          note: 'A shared next-key lock on the first product-17 entry of the product_id index. A\'s UPDATE needs an exclusive lock on that entry and waits.',
+          code: 'SELECT … FROM order_sheet WHERE product_id = 17 LIMIT 1 FOR SHARE;',
+          active: ['b', 'lock', 'a'],
+          edges: ['b-lock'],
+          subs: { lock: 'S lock held by B', a: '✗ waiting' },
+        },
+        {
+          title: 'B commits, A finishes',
+          note: 'A ran for 1,524.9 ms and reported 534 rows: the 533 old rows plus the one B inserted, because InnoDB locking reads and UPDATEs read the latest committed version. Every row of product 17 says Rice crackers 200g. In PostgreSQL the same sequence still left 1 stale row.',
+          active: ['a', 'sheet', 'res'],
+          edges: ['a-sheet', 'sheet-res'],
+          subs: { res: '✓ 534 renamed, 0 stale' },
+        },
+      ],
+    },
+    {
+      title: 'Insert and delete anomalies',
+      path: 'new product ✗ ERROR 1364 → DELETE cancelled ✓ 20,000 rows in 6.4 s → customers 48,001 → 47,801 ✗',
+      summary: 'Identical to PostgreSQL apart from the error text.',
+      steps: [
+        {
+          title: 'Insert and purge',
+          note: "INSERT without the order columns: ERROR 1364 (HY000): Field 'order_id' doesn't have a default value (strict mode). DELETE FROM order_sheet WHERE status = 'cancelled': 20,000 rows, 6,422 ms (full scan of 347 MB, no index on status); distinct customers 48,001 → 47,801. The phone changed on the latest order only: 4 rows new, 20 old, as in PostgreSQL.",
+          active: ['a', 'sheet', 'res'],
+          edges: ['a-sheet', 'sheet-res'],
+          subs: { res: '✗ 200 customers lost' },
+        },
+      ],
+    },
+  ]}
+/>
+
+Do not read the `FOR SHARE` result as "MySQL prevents stale copies". It worked because the checkout locked a row of the same product before the rename started and wrote its copy in the same transaction. A copy taken from a cache, from another table, or in an earlier transaction is stale in InnoDB too.
+
+## MongoDB
+
+`order_docs` is the document version of the sheet: each order embeds its customer (`name`, `phone`, `city`) and, on each line, `product_name` and `brand_name` (675-byte average document, against 397 bytes for `orders`, which embeds only ids). Each document is updated atomically; a set of documents is not.
+
+<Flow
+  title="MongoDB: renaming a brand copied into 53,334 documents"
+  height={340}
+  nodes={[
+    { id: 'app', label: 'Admin request', sub: 'rename Lotus Leaf', x: 20, y: 20, w: 200 },
+    { id: 'brands', label: 'brands', sub: '20 documents', x: 20, y: 180, w: 200 },
+    { id: 'docs', label: 'order_docs', sub: '400,000 documents', x: 300, y: 100, w: 200 },
+    { id: 'done', label: 'Renamed documents', sub: 'count', x: 580, y: 20, w: 200 },
+    { id: 'left', label: 'Old-name documents', sub: 'count', x: 580, y: 180, w: 200 },
+  ]}
+  edges={[
+    { id: 'app-brands', from: 'app', to: 'brands', label: 'updateOne' },
+    { id: 'app-docs', from: 'app', to: 'docs', label: 'updateMany' },
+    { id: 'docs-done', from: 'docs', to: 'done' },
+    { id: 'docs-left', from: 'docs', to: 'left' },
+  ]}
+  cases={[
+    {
+      title: 'updateMany stopped part-way',
+      path: 'order_docs ✓ 12,398–17,981 renamed → MaxTimeMSExpired → 35,353–40,936 ✗ old name → retry ✓ finishes',
+      summary: 'Each document changes atomically; the statement as a whole does not.',
+      steps: [
+        {
+          title: 'Rename with a 150 ms limit',
+          note: 'The limit stands in for anything that stops a long multi-document write: a timeout, a failover, a killed client. Error: MongoServerError: MaxTimeMSExpired - operation exceeded time limit.',
+          code: "db.order_docs.updateMany({ 'lines.brand_name': 'Lotus Leaf' },\n  { $set: { 'lines.$[l].brand_name': 'Lotus Leaf Organics' } },\n  { arrayFilters: [{ 'l.brand_name': 'Lotus Leaf' }], maxTimeMS: 150 })",
+          active: ['app', 'docs'],
+          edges: ['app-docs'],
+          subs: { docs: '✗ stopped part-way' },
+        },
+        {
+          title: 'What is left behind',
+          note: 'Three runs: 12,493 / 17,981 / 12,398 documents renamed, 40,841 / 35,353 / 40,936 still old. Nothing was undone. A report run now shows both brand names.',
+          active: ['docs', 'done', 'left'],
+          edges: ['docs-done', 'docs-left'],
+          subs: { done: '✓ 12,398–17,981', left: '✗ 35,353–40,936' },
+        },
+        {
+          title: 'Retry until nothing matches',
+          note: 'The same updateMany again: modifiedCount 40,841 / 35,353 / 40,936. The statement is idempotent (it matches only old names), so retrying is safe; a statement like $inc would not be.',
+          active: ['app', 'docs', 'done'],
+          edges: ['app-docs', 'docs-done'],
+          subs: { done: '✓ 53,334', left: '✓ 0' },
+        },
+      ],
+    },
+    {
+      title: 'Uninterrupted rename and a reader',
+      path: 'updateMany ✓ 53,334 docs in 505–1,510 ms → a count during it ✗ saw 2,597 still old',
+      summary: 'Readers see documents as they are changed, one at a time.',
+      steps: [
+        {
+          title: 'The rename and a concurrent count',
+          note: 'matched 53334, modified 53334 in 515 ms (six runs: 505–1,510 ms). A reporting script counting documents per brand name during it got 2,597 for the old name; its next count, after the update, got 0. In PostgreSQL the same reader saw all-old or all-new.',
+          active: ['app', 'docs', 'left'],
+          edges: ['app-docs', 'docs-left'],
+          subs: { left: '✗ 2,597 mid-update' },
+        },
+        {
+          title: 'The normalized version',
+          note: 'brands holds the name once: updateOne on _id 1, 9 ms including the first round trip. Orders that store brand_id show the new name on their next read, at the cost of a $lookup (Concept 3 and Session 2).',
+          code: "db.brands.updateOne({ _id: 1 }, { $set: { name: 'Lotus Leaf Organics' } })",
+          active: ['app', 'brands'],
+          edges: ['app-brands'],
+          subs: { brands: '✓ 1 document' },
+        },
+      ],
+    },
+  ]}
+/>
+
+On this standalone server a multi-document transaction is not available: the driver refuses with `This MongoDB deployment does not support retryable writes. Please add retryWrites=false to your connection string.`, and with retryable writes off the server answers `IllegalOperation - Transaction numbers are only allowed on a replica set member or mongos`. On a replica set a transaction could make the rename atomic, at the cost of one transaction touching 53,334 documents ([Transactions Session 8](/blogs/databases/transactions/session-8-when-transactions-hurt/concept-3-big-transactions)).
+
+<Pitfall>
+Fixing anomalies with locks or isolation levels instead of with the schema. In PostgreSQL, `FOR SHARE` on the copied row made the rename wait 1.67 s and still left a stale row, because the stale row did not exist yet when the rename took its snapshot. With both transactions at SERIALIZABLE the checkout did fail (`ERROR: could not serialize access due to read/write dependencies among transactions`, to be retried), but only because the copy was read and written inside one transaction. A name cached by the application, or copied by a job minutes later, is invisible to any isolation level. The fix is to not copy the fact (store `product_id`) or to copy it deliberately with a rule for keeping it correct (Concepts 4 and 5).
+</Pitfall>
+
+## Real-world scenario: the delivery call to the old number
+
+A customer changes their phone in the app; the app updates `customers`, but the courier integration reads `orders.shipping_phone`, a copy written at checkout, and the next three deliveries call the old number. Two different decisions are hiding here. The shipping phone **at the time of the order** is a legitimate snapshot (the parcel label was printed with it). Calls about **future** deliveries should use the current phone. Name the two columns differently (`ordered_with_phone` vs a join to `customers.phone`) and the anomaly becomes a design choice.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 3 | The update anomalies are also update cost: 53,334 rows instead of 1 |
+| Concept 5 | Keeping deliberate copies correct |
+| [Transactions Session 2, Concept 4](/blogs/databases/transactions/session-2-anomalies/concept-4-lost-updates) | Lost updates: a concurrency anomaly, different from these schema anomalies |
+
+## Key takeaways
+
+1. An update anomaly needs only one forgetful writer: 4 of 24 rows changed and the customer had two phones.
+2. A copy taken before a change and written after it stays stale; neither READ COMMITTED nor `FOR SHARE` prevented it in PostgreSQL.
+3. Insert and delete anomalies come from facts with no table of their own: products without sales, customers whose only order was cancelled (200 lost).
+4. MongoDB updates each document atomically; an interrupted `updateMany` left 12,398–17,981 of 53,334 documents renamed. Make such statements idempotent and retry them.
+
+## Check questions
+
+1. Name the anomaly: the sheet cannot store a customer who has not ordered yet.
+2. Why did the checkout's stale row survive the rename in PostgreSQL even with `FOR SHARE`?
+3. Why did the purge of cancelled orders remove exactly the one-time buyers whose order was cancelled, and no regular customers?
+4. A MongoDB `updateMany` failed after renaming 12,493 documents. What should the application do?
+5. Is an order's shipping phone, copied at checkout, an update anomaly?
+6. Which of these anomalies would `SERIALIZABLE` isolation prevent?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-1-normalization/concept-2-anomalies/answers">Worked answers to Q1–Q6</DeepDive>

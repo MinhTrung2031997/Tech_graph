@@ -1,0 +1,318 @@
+---
+title: "Concept 3: What joins cost and what duplication costs"
+description: "Read and update cost measured on 1,000,000 order lines. An order page joined across six tables touched 46 buffers against 4 in the sheet and took 61–95 µs instead of 15–50 µs in PostgreSQL; a full-year revenue report ran 620 ms with joins and 301 ms on the sheet. Updates went the other way: renaming a brand changed 1 row (234 bytes of WAL) instead of 53,334 rows (29.9 MB of WAL, 1–4.4 s). MySQL and MongoDB show the same trade."
+type: "concept"
+tags: ["schema-design", "normalization", "joins", "denormalization", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/using-explain.html#USING-EXPLAIN-ANALYZE"
+  - "https://dev.mysql.com/doc/refman/8.4/en/explain.html#explain-analyze"
+  - "https://www.mongodb.com/docs/manual/reference/operator/aggregation/lookup/"
+---
+
+<Tldr>
+Joins cost reads; copies cost writes. On the order page, the 3NF query joined `orders`, `customers`, `order_lines`, `variants`, `products` and `brands` with nested-loop index lookups: **46 buffer accesses** against **4** for the sheet, **61–95 µs** against **15–50 µs** per order in PostgreSQL (20,000 orders, 5 runs). Both are far below a network round trip. A full-year revenue-by-brand report over 1M lines took **620 ms** with four hash joins (spilling to disk at the default `work_mem`) and **301 ms** on the sheet, even though the sheet read 2.4 times more pages (27,262 vs 11,535). Updates are the mirror image: renaming a brand changed **1 row, 234 bytes of WAL, under 1 ms** in 3NF and **53,334 rows, 29.9 MB of WAL, 0.98–4.4 s** in the sheet; a product rename 1 row vs 533; a phone 1 row vs 24. MySQL shows the same shape with a smaller read gap (order page median 39 vs 35 µs) and a larger report gap (1,291 vs 390 ms, because it joined 880,000 lines with nested-loop index lookups); the brand rename wrote 354 bytes of binlog vs 20.0 MB. In MongoDB the embedded order read took 0.13–0.17 ms vs 0.36 ms with three `$lookup` stages, and the brand rename touched 53,334 documents (0.5–1.5 s) vs 1. Normalize first; copy only data that is read far more often than it changes, and only after measuring the join.
+</Tldr>
+
+## How to compare
+
+| Term | Meaning |
+|---|---|
+| Read cost | Pages (buffers) touched and time per query; for point reads, per 20,000 queries run inside the server |
+| Update cost | Rows changed, WAL / binlog bytes written, time |
+| Fan-out | How many copies one fact has: 24 for a customer, about 500 for a product, 53,334 for a brand |
+| Buffer hit / read | Page found in shared buffers / fetched from the OS |
+| **✓ / ✗** | Table touched / not touched |
+
+All timings below are from a shared server and were repeated: point reads 5 runs, reports median of 5, updates 3 runs (each inside `BEGIN … ROLLBACK`). Parallel query was off (`max_parallel_workers_per_gather = 0`) so that plans did not depend on free workers.
+
+| Request | PostgreSQL 3NF | PostgreSQL sheet | MySQL 3NF | MySQL sheet |
+|---|---|---|---|---|
+| Order page (1 order, 4 lines) | 46 buffers, **61–95 µs** | 4 buffers, **15–50 µs** | **29–74 µs** (median 39) | **19–49 µs** (median 35) |
+| Revenue by brand, whole year (1M lines) | **620 ms** (468–667) | **301 ms** (279–947) | **1,291 ms** (1,225–1,330) | **390 ms** (345–589) |
+| Rename product 17 | 1 row, 292 B WAL, 0.26–2.1 ms | 533 rows, 408 KB WAL, 22–124 ms | 1 row, 372 B binlog, 0.21–1.30 ms | 533 rows, 183 KB binlog, 5.6–23 ms |
+| Change customer 7's phone | 1 row, 224 B WAL, 0.13–8.7 ms | 24 rows, 17 KB WAL, 1.0–15.5 ms | 1 row, 367 B binlog, 0.22–0.71 ms | 24 rows, 8.7 KB binlog, 0.75–9.6 ms |
+| Rename brand Lotus Leaf | 1 row, 234 B WAL, 0.07–0.73 ms | 53,334 rows, 29.9 MB WAL, 978–4,366 ms | 1 row, 354 B binlog, 0.40–2.7 ms | 53,334 rows, 20.0 MB binlog, 1,327–1,909 ms |
+
+WAL figures are from the run without full-page images; the first run after a checkpoint wrote 293 MB for the brand rename, because every page it touched was logged in full once.
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: the order page and the brand rename"
+  height={400}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'request', x: 20, y: 20, w: 200 },
+    { id: 'orders', label: 'orders', sub: 'PK lookup', x: 300, y: 20, w: 180 },
+    { id: 'cust', label: 'customers', sub: 'PK lookup', x: 560, y: 20, w: 200 },
+    { id: 'lines', label: 'order_lines', sub: 'PK range', x: 300, y: 150, w: 180 },
+    { id: 'prod', label: 'variants, products', sub: 'PK lookup × 4', x: 560, y: 150, w: 200 },
+    { id: 'brand', label: 'brands', sub: '20 rows', x: 300, y: 280, w: 180 },
+    { id: 'sheet', label: 'order_sheet', sub: '1,000,000 wide rows', x: 20, y: 280, w: 220 },
+  ]}
+  edges={[
+    { id: 'app-orders', from: 'app', to: 'orders', label: 'join' },
+    { id: 'orders-cust', from: 'orders', to: 'cust', label: 'join' },
+    { id: 'orders-lines', from: 'orders', to: 'lines' },
+    { id: 'lines-prod', from: 'lines', to: 'prod', label: 'join' },
+    { id: 'prod-brand', from: 'prod', to: 'brand' },
+    { id: 'app-sheet', from: 'app', to: 'sheet' },
+    { id: 'app-brand', from: 'app', to: 'brand', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Order page, 3NF',
+      path: 'orders ✓ 7 buffers → customers ✓ 3 → order_lines ✓ 4 → variants ✓ 12 → products ✓ 12 → brands ✓ 8 = 46 buffers, 61–95 µs',
+      summary: 'Six index lookups chained by nested loops; most buffers are the small tables, re-read once per line.',
+      steps: [
+        {
+          title: 'Header and customer',
+          note: 'Index Scan on orders_pkey (7 buffers: 3 hit, 4 read from the OS) and on customers_pkey (3 buffers). One row each.',
+          code: "SELECT o.external_order_id, c.name, ol.line_no, v.sku, p.name, b.name, ol.qty, ol.unit_price\nFROM orders o JOIN customers c ON c.id = o.customer_id\nJOIN order_lines ol ON ol.order_id = o.id JOIN variants v ON v.id = ol.variant_id\nJOIN products p ON p.id = v.product_id JOIN brands b ON b.id = p.brand_id\nWHERE o.id = 123459;",
+          active: ['app', 'orders', 'cust'],
+          edges: ['app-orders', 'orders-cust'],
+          subs: { orders: '✓ 1 row, 7 buffers', cust: '✓ 1 row, 3 buffers' },
+        },
+        {
+          title: 'Lines, then one lookup per line',
+          note: 'order_lines_pkey range for order_id = 123459: 4 rows, 4 buffers. Then variants, products and brands are each probed 4 times (loops=4): 12 + 12 + 8 buffers. Total 46 buffer accesses, 4 rows returned.',
+          active: ['orders', 'lines', 'prod', 'brand'],
+          edges: ['orders-lines', 'lines-prod', 'prod-brand'],
+          subs: { lines: '✓ 4 rows, 4 buffers', prod: '✓ 4 + 4 rows, 24 buffers', brand: '✓ 4 probes, 8 buffers' },
+        },
+        {
+          title: 'Repeated 20,000 times',
+          note: 'A PL/pgSQL loop ran the query for 20,000 pseudo-random orders, 5 times: 60.6, 62.2, 63.6, 67.4, 95.3 µs per order. Measured inside the server, so no network time is included; a client round trip adds 100 µs or more.',
+          active: ['app', 'orders', 'lines'],
+          edges: ['app-orders', 'orders-lines'],
+          subs: { app: '61–95 µs per order' },
+        },
+      ],
+    },
+    {
+      title: 'Order page, sheet',
+      path: 'order_sheet ✓ PK range, 4 buffers → 4 rows, 15–50 µs → no other table ✗',
+      summary: 'One index range; the 4 rows sit next to each other because they were inserted together.',
+      steps: [
+        {
+          title: 'One index range',
+          note: 'Index Scan on order_sheet_pkey: 4 buffers (3 index pages, 1 heap page). Same loop of 20,000 orders: 14.6, 17.4, 19.1, 34.2, 49.6 µs. About 45 µs saved per page view.',
+          code: "SELECT * FROM order_sheet WHERE order_id = 123459;",
+          active: ['app', 'sheet'],
+          edges: ['app-sheet'],
+          subs: { sheet: '✓ 4 rows, 4 buffers', app: '15–50 µs per order' },
+        },
+      ],
+    },
+    {
+      title: 'Rename a brand',
+      path: '3NF: brands ✓ 1 row, 234 B WAL → sheet: order_sheet ✓ 53,334 rows, 29.9 MB WAL, 0.98–4.4 s',
+      summary: 'The write cost is proportional to the number of copies.',
+      steps: [
+        {
+          title: '3NF: one row',
+          note: 'Update on brands: 0.07–0.73 ms, WAL records=3 bytes=234. Every order page shows the new name on its next read, because it joins to brands.',
+          code: "UPDATE brands SET name = 'Lotus Leaf Organics' WHERE id = 1;",
+          active: ['app', 'brand'],
+          edges: ['app-brand'],
+          subs: { brand: '✓ 1 row, 234 B WAL' },
+        },
+        {
+          title: 'Sheet: every copy',
+          note: '53,334 rows, found by a sequential scan of 1M rows (no index on brand_name). WAL records=270,131, 29.9 MB; 978–4,366 ms in 3 runs. Each updated row is a new row version: the sheet keeps 53,334 dead versions until VACUUM, and every index gets a new entry because the new versions did not fit on the same page.',
+          code: "UPDATE order_sheet SET brand_name = 'Lotus Leaf Organics' WHERE brand_name = 'Lotus Leaf';",
+          active: ['app', 'sheet'],
+          edges: ['app-sheet'],
+          subs: { sheet: '✓ 53,334 rows, 29.9 MB WAL' },
+        },
+      ],
+    },
+  ]}
+/>
+
+The report is where the sheet's lack of joins pays. `SELECT b.name, sum(ol.qty * ol.unit_price) … GROUP BY b.name` over the year hashed 360,000 orders (4 batches, spilling 5,323 temp pages at `work_mem = 4MB`), then joined 880,000 VND lines to variants, products and brands: 11,535 pages read, median 620 ms. The sheet version read 27,262 pages, 2.4 times more, and still took a median of 301 ms, because a sequential scan is cheap per page and there was nothing to join. Summary tables (Concept 4) beat both.
+
+## MySQL InnoDB
+
+InnoDB stores each table in its primary key order, so `order_lines` rows of one order sit together, and the optimizer reads `orders` and `customers` by primary key once, at planning time ("const" tables). Timings use the same method as in PostgreSQL (a stored procedure fetching every row through a cursor, 20,000 orders per run); the binlog bytes are the size of each committed transaction in the binary log (`binlog_format = ROW`, `binlog_row_image = FULL`).
+
+<Flow
+  title="MySQL: the order page, the report and the brand rename"
+  height={380}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'request', x: 20, y: 20, w: 200 },
+    { id: 'const', label: 'orders, customers', sub: 'const: read at plan time', x: 300, y: 20, w: 240 },
+    { id: 'lines', label: 'order_lines', sub: 'clustered PK range', x: 300, y: 160, w: 180 },
+    { id: 'dims', label: 'variants, products, brands', sub: 'PK lookups', x: 560, y: 160, w: 230 },
+    { id: 'sheet', label: 'order_sheet', sub: '347 MB, clustered PK', x: 20, y: 290, w: 220 },
+    { id: 'brand', label: 'brands', sub: '20 rows', x: 300, y: 290, w: 180 },
+  ]}
+  edges={[
+    { id: 'app-const', from: 'app', to: 'const', label: 'PK' },
+    { id: 'const-lines', from: 'const', to: 'lines' },
+    { id: 'lines-dims', from: 'lines', to: 'dims', label: 'join' },
+    { id: 'app-sheet', from: 'app', to: 'sheet' },
+    { id: 'app-brand', from: 'app', to: 'brand', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Order page',
+      path: '3NF: orders ✓ const + customers ✓ const → order_lines ✓ 4 rows → dims ✓ 12 lookups: 29–74 µs → sheet ✓ 4 rows: 19–49 µs',
+      summary: 'The gap is smaller than in PostgreSQL: a few µs per order.',
+      steps: [
+        {
+          title: '3NF plan',
+          note: 'EXPLAIN shows only order_lines (Index lookup using PRIMARY, 4 rows) and single-row PRIMARY lookups on variants, products and brands; orders and customers were read as constants before execution. 10 runs of 20,000 orders: 28.5–74.0 µs, median 39 µs.',
+          code: "SELECT o.external_order_id, c.name, v.sku, pr.name, b.name, o.status, ol.qty, ol.unit_price\nFROM orders o JOIN customers c ON c.id = o.customer_id\nJOIN order_lines ol ON ol.order_id = o.id JOIN variants v ON v.id = ol.variant_id\nJOIN products pr ON pr.id = v.product_id JOIN brands b ON b.id = pr.brand_id\nWHERE o.id = 123459;",
+          active: ['app', 'const', 'lines', 'dims'],
+          edges: ['app-const', 'const-lines', 'lines-dims'],
+          subs: { const: '✓ 2 rows, plan time', lines: '✓ 4 rows', dims: '✓ 12 lookups' },
+        },
+        {
+          title: 'Sheet',
+          note: 'One clustered-index range: the 4 rows are adjacent in the primary key. 10 runs: 19.0–48.5 µs, median 35 µs (plus one cold first run at 373 µs, while the 347 MB table was not yet in the 128 MB buffer pool).',
+          code: 'SELECT … FROM order_sheet WHERE order_id = 123459;',
+          active: ['app', 'sheet'],
+          edges: ['app-sheet'],
+          subs: { sheet: '✓ 4 rows, 19–49 µs' },
+        },
+      ],
+    },
+    {
+      title: 'Full-year report',
+      path: '3NF: orders ✓ scan 400k → order_lines ✓ 360k PK lookups → dims ✓ 880k × 3 lookups: 1,291 ms → sheet ✓ scan: 390 ms',
+      summary: 'MySQL joined with index lookups, not hash joins, so the gap is 3.3×.',
+      steps: [
+        {
+          title: 'Nested loops over 880,000 lines',
+          note: 'EXPLAIN ANALYZE: table scan on orders (400,000 rows, 360,000 VND), index lookup on order_lines PRIMARY (loops=360000), then single-row lookups on variants, products, brands (loops=880000 each). MySQL uses hash join only when no index fits the join condition. Median of 5: 1,291 ms; the sheet scan: 390 ms. (During heavy load from other databases on the server the same pair took 2.5–14.7 s vs 0.37–3.2 s.)',
+          active: ['app', 'const', 'lines', 'dims', 'sheet'],
+          edges: ['app-const', 'const-lines', 'lines-dims', 'app-sheet'],
+          subs: { dims: '✓ 2.6M lookups', sheet: '✓ 390 ms vs 1,291 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Rename a brand',
+      path: 'brands ✓ 1 row, 354 B binlog → order_sheet ✓ 53,334 rows, 20.0 MB binlog, 1.3–1.9 s',
+      summary: 'With full row images, every copy is logged twice: before and after.',
+      steps: [
+        {
+          title: '1 row vs 53,334',
+          note: 'brands: 0.40–2.71 ms, one Update_rows event, 354 bytes. order_sheet: 1,327–1,909 ms, 2,514 Update_rows events, 19,976,987 bytes: about 375 bytes per row, because binlog_row_image = FULL logs the before and the after image of every 327-byte row. Replicas apply all of it.',
+          code: "UPDATE brands SET name = 'Lotus Leaf Organics' WHERE id = 1;\nUPDATE order_sheet SET brand_name = 'Lotus Leaf Organics' WHERE brand_name = 'Lotus Leaf';",
+          active: ['app', 'brand', 'sheet'],
+          edges: ['app-brand', 'app-sheet'],
+          subs: { brand: '✓ 1 row, 354 B', sheet: '✓ 53,334 rows, 20.0 MB' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB
+
+The same trade with documents: `order_docs` (customer and product names copied in) against `orders` (ids only) joined with `$lookup`. Session 2 measures this in depth.
+
+<Flow
+  title="MongoDB: one order, one brand"
+  height={330}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'request', x: 20, y: 20, w: 200 },
+    { id: 'docs', label: 'order_docs', sub: 'names copied in', x: 20, y: 200, w: 200 },
+    { id: 'orders', label: 'orders', sub: 'ids only', x: 300, y: 20, w: 180 },
+    { id: 'cust', label: 'customers', sub: '$lookup', x: 560, y: 20, w: 200 },
+    { id: 'prod', label: 'products, brands', sub: '$lookup × 2', x: 560, y: 200, w: 200 },
+    { id: 'brands', label: 'brands rename', sub: '1 document', x: 300, y: 200, w: 180 },
+  ]}
+  edges={[
+    { id: 'app-docs', from: 'app', to: 'docs' },
+    { id: 'app-orders', from: 'app', to: 'orders', label: 'aggregate' },
+    { id: 'orders-cust', from: 'orders', to: 'cust', label: '$lookup' },
+    { id: 'orders-prod', from: 'orders', to: 'prod' },
+    { id: 'app-brands', from: 'app', to: 'brands', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Read one order',
+      path: 'order_docs ✓ 1 document, 0.13–0.17 ms → orders ✓ + customers ✓ + products ✓ + brands ✓ via $lookup, 0.36 ms',
+      summary: 'Embedding saves the lookups, about 0.2 ms per order here.',
+      steps: [
+        {
+          title: 'Embedded: findOne',
+          note: '2,000 orders, 3 rounds from one mongosh client: 0.996 ms (cold first round), 0.173, 0.129 ms per order.',
+          code: "db.order_docs.findOne({ _id: 123459 })",
+          active: ['app', 'docs'],
+          edges: ['app-docs'],
+          subs: { docs: '✓ 1 doc, 0.13–0.17 ms' },
+        },
+        {
+          title: 'Referenced: $lookup × 3',
+          note: '$match on _id, $lookup customers, $unwind lines, $lookup products on variants.variant_id (indexed), $lookup brands, $group: 0.780 ms cold, then 0.362 and 0.362 ms per order.',
+          code: "db.orders.aggregate([{ $match: { _id: 123459 } },\n  { $lookup: { from: 'customers', localField: 'customer_id', foreignField: '_id', as: 'customer' } },\n  { $unwind: '$lines' },\n  { $lookup: { from: 'products', localField: 'lines.variant_id', foreignField: 'variants.variant_id', as: 'p' } },\n  { $lookup: { from: 'brands', localField: 'p.brand_id', foreignField: '_id', as: 'b' } }, ...])",
+          active: ['app', 'orders', 'cust', 'prod'],
+          edges: ['app-orders', 'orders-cust', 'orders-prod'],
+          subs: { orders: '✓ 1 doc', cust: '✓ 1 doc', prod: '✓ 4 + 4 docs', app: '0.36 ms per order' },
+        },
+      ],
+    },
+    {
+      title: 'Rename a brand',
+      path: 'brands ✓ 1 document → order_docs ✓ 53,334 documents, 505–1,510 ms',
+      summary: 'Same fan-out as the sheet.',
+      steps: [
+        {
+          title: 'Normalized and embedded',
+          note: 'db.brands.updateOne: 1 document. db.order_docs.updateMany with arrayFilters: matched and modified 53,334 documents in 505, 516, 524, 533, 638 and 1,510 ms (6 runs), with a collection scan because lines.brand_name has no index. Concept 2 shows what happens when it stops half-way.',
+          code: "db.order_docs.updateMany({ 'lines.brand_name': 'Lotus Leaf' },\n  { $set: { 'lines.$[l].brand_name': 'Lotus Leaf Organics' } }, { arrayFilters: [{ 'l.brand_name': 'Lotus Leaf' }] })",
+          active: ['app', 'brands', 'docs'],
+          edges: ['app-brands', 'app-docs'],
+          subs: { brands: '✓ 1 document', docs: '✓ 53,334 documents' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Comparison
+
+| Request | Winner | By how much (PostgreSQL) | Depends on |
+|---|---|---|---|
+| Order page | sheet | 45 µs per page view | number of joined tables and lines; not on table size, since each lookup is an index descent |
+| Full-year report | sheet | 2× | `work_mem` (hash spills), row width; a summary table beats both |
+| Rename a product | 3NF | 533 rows vs 1 | copies per product |
+| Rename a brand | 3NF | 53,334 rows, 29.9 MB WAL vs 1 row | copies per brand; replicas replay the same WAL |
+
+<Pitfall>
+Comparing the two designs on reads only. The 45 µs the sheet saves per order page is real, but the bill arrives elsewhere: a brand rename writing 29.9 MB of WAL (293 MB with full-page images), shipped to every replica and archive; 53,334 dead row versions for VACUUM; an `UPDATE` that holds row locks on 53,334 order lines while checkout tries to insert more. Measure the write side, including the rare bulk renames, before deciding that joins are too expensive.
+</Pitfall>
+
+## Real-world scenario: "joins are slow, let's flatten"
+
+A dashboard page shows the last 50 orders with customer and product names and takes 900 ms. The team proposes copying names into `orders`. Before doing it, run `EXPLAIN (ANALYZE, BUFFERS)`: in this lab the six-table order page costs 46 buffers and under 0.1 ms, so a 900 ms page is almost always something else: a missing index on a foreign key ([Indexing Session 9, Concept 3](/blogs/databases/indexing/session-9-indexes-for-joins/concept-3-foreign-keys)), a hash join over the whole table because of a bad estimate, or 50 separate queries from an ORM. Fix that first; denormalize when the join is proven to be the cost and the copied data rarely changes.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 4 | Denormalizing on purpose: counters, snapshots, summaries |
+| [Query execution Session 4, Concept 3](/blogs/databases/query-execution/session-4-join-planning/concept-3-join-methods) | Nested loop vs hash join, which these plans used |
+| [Session 2](/blogs/databases/schema-design/session-2-embed-or-reference/concept-2-read-cost) | The MongoDB read and update costs in depth |
+
+## Key takeaways
+
+1. A six-table order page cost 46 buffers and 61–95 µs; the sheet cost 4 buffers and 15–50 µs. Point-read joins over indexed keys are cheap.
+2. Full scans favour the sheet (301 vs 620 ms for a year of revenue by brand) even with 2.4 times more pages, because it skips hashing and spills.
+3. Write cost scales with copies: 1 vs 24 (phone), 1 vs 533 (product), 1 vs 53,334 rows and 234 B vs 29.9 MB of WAL (brand).
+4. MongoDB shows the same trade: 0.13–0.17 ms embedded vs 0.36 ms with `$lookup`, and 53,334 documents to rename.
+
+## Check questions
+
+1. The 3NF order page touched 46 buffers, 24 of them in `variants` and `products`. Why so many for 4 lines?
+2. Why did the full-year report run faster on the sheet although it read 2.4 times more pages?
+3. Why did the brand rename write 29.9 MB of WAL on one run and 293 MB on another?
+4. Would the order page get slower if the tables grew from 1M to 100M lines? Which part would grow?
+5. Your page shows 50 orders and takes 900 ms. What do you check before denormalizing?
+6. Which of the five requests in the table would you optimize with a copy, and which with a summary table?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-1-normalization/concept-3-joins-vs-duplication/answers">Worked answers to Q1–Q6</DeepDive>

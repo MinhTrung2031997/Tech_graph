@@ -1,0 +1,66 @@
+---
+title: "Answers: Triggers, application code or a scheduled rebuild"
+description: "Worked answers to the Session 1 Concept 5 check questions."
+companion: "answers"
+tags: ["schema-design", "triggers", "denormalization", "answers"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/trigger-definition.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/implicit-commit.html"
+  - "https://www.mongodb.com/docs/manual/reference/operator/update/inc/"
+---
+
+<Tldr>
+Pick the rule from the staleness budget, keep hot keys out of per-row counters, and always run a reconciliation query.
+</Tldr>
+
+## Q1. A free statement trigger
+
+**Question:** why was the statement-level trigger as fast as no trigger at all?
+
+It ran once per `INSERT` instead of once per row. The 100,000 inserted rows were available as the transition table `new_rows`; one `GROUP BY variant_id` produced 6,000 totals and one `UPDATE … FROM` applied them, each counter row updated once. The row trigger executed 100,000 separate `UPDATE` statements, updated each of the 6,000 rows about 17 times and left 100,000 dead row versions. 341 ms vs 2,144 ms; without a trigger, 364 ms (the difference between 341 and 364 is noise on a shared server).
+
+> **Common mistake:** concluding "triggers are slow". Row triggers on bulk loads are; statement triggers with transition tables (PostgreSQL 10+) are not. MySQL only has row triggers.
+
+## Q2. What the hot-SKU clients waited for
+
+**Question:** with a trigger, 8 clients reached 2,395 TPS on random SKUs but 621 TPS on one SKU. What were they waiting for?
+
+The row lock on `sku_sales` row 49. The trigger's `UPDATE` takes it and holds it until the transaction commits, which includes flushing the WAL to disk. The next client's `UPDATE` on the same row waits for that commit. With random SKUs, 8 clients almost never want the same of 6,000 rows, so they proceed in parallel.
+
+> **Common mistake:** adding hardware. A single-row lock is a serial section; more cores do not help.
+
+## Q3. Application slower than trigger
+
+**Question:** why did the application version of the hot counter (295 TPS) do worse than the trigger (621 TPS)?
+
+Lock hold time. With the trigger, the client sends one `INSERT`, and the counter update happens inside the server, immediately before commit. With application code, the client sends `BEGIN`, `INSERT`, `UPDATE`, `COMMIT` as separate round trips; the row lock is taken at the `UPDATE` and held until the `COMMIT` arrives, one network round trip later. Everyone else waits for that round trip too. MySQL showed the same order with smaller numbers (277 trigger, 317 app; within noise of each other there).
+
+> **Common mistake:** doing the counter update first in the transaction "to get it out of the way", which holds the lock for the whole transaction.
+
+## Q4. Fixing the read-modify-write counter
+
+**Question:** the read-modify-write counter ended at 506 instead of 4,000. Give two fixes.
+
+1. Let the database do the arithmetic: `UPDATE sku_sales SET units = units + 1 WHERE variant_id = 49` (4,000 of 4,000 in the lab). The second writer waits for the row lock and then re-reads the latest value.
+2. Lock before reading: `SELECT units … FOR UPDATE`, then update; or run at REPEATABLE READ / SERIALIZABLE in PostgreSQL and retry serialization failures.
+
+In MongoDB the equivalent is `$inc` (120,030 of 120,030), never `findOne` followed by `$set`.
+
+> **Common mistake:** relying on an ORM that loads the object, increments a field in memory and saves it: that is read-modify-write.
+
+## Q5. The empty summary in MySQL
+
+**Question:** why did MySQL readers see an empty summary during `TRUNCATE` + `INSERT`, and what should the rebuild do instead?
+
+`TRUNCATE TABLE` is DDL in MySQL and causes an implicit commit; it cannot be part of the transaction that refills the table. From that commit until the `INSERT … SELECT` commits, the table is visibly empty (all six reader queries returned 0). Instead, build the new contents in a separate table and swap with `RENAME TABLE a TO a_old, a_new TO a` (atomic, 913–1,249 ms total), or `DELETE` + `INSERT` in one transaction (consistent, but slower: 1,088–2,364 ms, and it generates undo).
+
+> **Common mistake:** testing the rebuild with no concurrent readers, where both methods look identical.
+
+## Q6. Standalone MongoDB
+
+**Question:** on a standalone MongoDB server, how would you keep `sku_sales` correct, and how would you detect drift?
+
+Keep it with `$inc` in the application immediately after each order write (atomic per document, so concurrent increments are never lost). Accept that the two writes are not atomic: there are no multi-document transactions and no change streams on a standalone server (`Location40573 - The $changeStream stage is only supported on replica sets`). Detect drift with a scheduled aggregation over `orders` (`$unwind` lines, `$group` by `variant_id`) compared with `sku_sales`, or rebuild `sku_sales` from that aggregation with `$merge` on a schedule. For values that must never be wrong, run a replica set and use a transaction, or derive the value at read time.
+
+> **Common mistake:** writing the order and the counter from two different services, so a failure in either leaves them permanently out of step with no reconciliation.

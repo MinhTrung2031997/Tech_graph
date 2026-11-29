@@ -1,0 +1,306 @@
+---
+title: "Concept 4: Counters, snapshots and summary tables"
+description: "Three deliberate copies, measured. A units-sold counter answered 'top 10 SKUs' in 0.58 ms instead of 78 ms; a 60,000-row monthly summary answered 'top 10 in March' in 4 ms instead of 222 ms; and the price snapshot on order lines kept 67 past lines from changing by 4,221,000 VND when a listing price rose 10%. Each copy needs a source of truth, a maintenance rule and a staleness budget."
+type: "concept"
+tags: ["schema-design", "denormalization", "materialized-view", "summary-table", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/rules-materializedviews.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/create-table-select.html"
+  - "https://www.mongodb.com/docs/manual/core/materialized-views/"
+---
+
+<Tldr>
+Denormalization is fine when it is a decision with an owner, not an accident. Three kinds are worth knowing. A **counter** keeps an aggregate next to its key: `sku_sales.units` answered "top 10 SKUs of all time" in **0.58 ms** (index scan of 10 rows) instead of **78 ms** (aggregating 1M lines) in PostgreSQL. A **summary table** pre-aggregates at a coarser grain: `monthly_sku_sales`, 60,000 rows and 4.4 MB built from 1M lines, answered "top 10 in March" in **4 ms** instead of **222 ms**. In MySQL the same pair was **0.3 ms vs 1,436 ms** and **1.3 ms vs 82 ms**. MongoDB: 13 ms from a `$out` summary vs 141 ms aggregating `orders`. A **snapshot** copies a value at a moment and is never updated: `order_lines.unit_price` is the price at sale; joining to the current listing price instead would have changed the revenue of 67 past lines by **4,221,000 VND** after a 10% price rise. Counters and summaries are caches that must be kept correct (Concept 5); snapshots must **not** be kept in sync.
+</Tldr>
+
+## Three kinds of copies
+
+| Kind | Example in the schema | Source of truth | Updated when the source changes? | Typical staleness budget |
+|---|---|---|---|---|
+| Counter | `sku_sales.units`, `customers.order_count` | `order_lines`, `orders` | yes, on every write | 0 (same transaction) or seconds |
+| Summary table | `monthly_sku_sales (month, variant_id, units, lines)` | `order_lines` + `orders` | yes, in batches | minutes to a day |
+| Snapshot | `order_lines.unit_price`, product name on an invoice | none after the moment it was taken | **no**, by definition | not applicable |
+| Accidental copy | `order_sheet.brand_name` | `brands.name` | should be, usually is not | undefined: that is the problem |
+
+Before adding any copy, write down four things: what it is copied from, what keeps it correct (Concept 5), how stale it may be, and the query that checks it against the source. A copy without the fourth will drift without anyone noticing.
+
+| Question (PostgreSQL, 1M lines) | From the base tables | From the copy |
+|---|---|---|
+| Top 10 SKUs, all time | `GROUP BY variant_id` over `order_lines`: **78 ms** (75–232, median of 5) | `sku_sales ORDER BY units DESC LIMIT 10` with an index: **0.58 ms** |
+| Top 10 SKUs in March 2026 (Vietnam time) | join `orders`, filter, aggregate: **222 ms** (165–568) | `monthly_sku_sales WHERE month = '2026-03-01'`: **4 ms** (3.2–10.4) |
+| Units of one SKU | `sum(qty) WHERE variant_id = 49` with an index: 0.28 ms | not worth a copy |
+
+The last row matters: an aggregate over an indexed key that touches a few hundred rows is already fast. Counters pay off for rankings and dashboards that would otherwise aggregate everything.
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: a counter, a summary and a snapshot"
+  height={380}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'request', x: 20, y: 20, w: 200 },
+    { id: 'lines', label: 'order_lines + orders', sub: '1M + 400k rows', x: 300, y: 20, w: 220 },
+    { id: 'ctr', label: 'sku_sales', sub: '6,000 counters', x: 20, y: 180, w: 200 },
+    { id: 'mv', label: 'monthly_sku_sales', sub: '60,000 rows, 4.4 MB', x: 300, y: 180, w: 220 },
+    { id: 'list', label: 'listings', sub: 'current prices', x: 580, y: 20, w: 200 },
+    { id: 'snap', label: 'order_lines.unit_price', sub: 'price at sale', x: 580, y: 180, w: 200 },
+    { id: 'res', label: 'Answer', sub: 'time', x: 300, y: 310, w: 220 },
+  ]}
+  edges={[
+    { id: 'app-lines', from: 'app', to: 'lines', label: 'GROUP BY' },
+    { id: 'app-ctr', from: 'app', to: 'ctr', label: 'LIMIT 10' },
+    { id: 'lines-mv', from: 'lines', to: 'mv', label: 'REFRESH' },
+    { id: 'mv-res', from: 'mv', to: 'res' },
+    { id: 'lines-list', from: 'lines', to: 'list', label: 'join?' },
+    { id: 'list-snap', from: 'list', to: 'snap', label: 'copied once' },
+    { id: 'ctr-res', from: 'ctr', to: 'res' },
+  ]}
+  cases={[
+    {
+      title: 'Counter: top 10 of all time',
+      path: 'order_lines ✓ 1M rows aggregated: 78 ms → sku_sales ✓ 10 index entries: 0.58 ms',
+      summary: 'Pay on every write so that the ranking costs nothing to read.',
+      steps: [
+        {
+          title: 'Without the counter',
+          note: 'HashAggregate over 1,000,000 lines into 6,000 groups, then a top-N sort: 75–232 ms, median 78 ms.',
+          code: 'SELECT variant_id, sum(qty) FROM order_lines GROUP BY 1 ORDER BY 2 DESC LIMIT 10;',
+          active: ['app', 'lines'],
+          edges: ['app-lines'],
+          subs: { lines: '✓ 1M rows read' },
+        },
+        {
+          title: 'With the counter',
+          note: 'sku_sales(variant_id PK, units) with an index on units DESC: an index scan that stops after 10 entries, 0.54–0.87 ms including the round trip. The 6,000 counters must change on every order line (Concept 5).',
+          code: 'SELECT variant_id, units FROM sku_sales ORDER BY units DESC LIMIT 10;',
+          active: ['app', 'ctr', 'res'],
+          edges: ['app-ctr', 'ctr-res'],
+          subs: { ctr: '✓ 10 index entries', res: '0.58 ms vs 78 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Summary: top 10 in March',
+      path: 'orders + order_lines ✓ joined and aggregated: 222 ms → monthly_sku_sales ✓ 6,000 rows for March: 4 ms',
+      summary: 'Aggregate once per refresh instead of once per page view.',
+      steps: [
+        {
+          title: 'Build the summary',
+          note: 'A materialized view at month × SKU grain: 60,000 rows, 4.4 MB, built in 1.25 s; refreshed in 458–471 ms. The grain matters: a day × SKU summary had 905,940 rows, almost as many as the 1M lines it summarizes.',
+          code: "CREATE MATERIALIZED VIEW monthly_sku_sales AS\nSELECT date_trunc('month', o.ordered_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date AS month, ol.variant_id,\n       sum(ol.qty) AS units, count(*) AS lines\nFROM order_lines ol JOIN orders o ON o.id = ol.order_id\nWHERE o.status <> 'cancelled' GROUP BY 1, 2;\nCREATE UNIQUE INDEX ON monthly_sku_sales (month, variant_id);",
+          active: ['lines', 'mv'],
+          edges: ['lines-mv'],
+          subs: { mv: '✓ 60,000 rows' },
+        },
+        {
+          title: 'Read it',
+          note: 'Same answer as the join (variants 10, 22, 34 with 63 units each); 3.2–10.4 ms, median 4 ms, against 165–568 ms, median 222 ms, for the join over the base tables. The answer is as old as the last REFRESH.',
+          code: "SELECT variant_id, units FROM monthly_sku_sales\nWHERE month = '2026-03-01' ORDER BY units DESC LIMIT 10;",
+          active: ['mv', 'res'],
+          edges: ['mv-res'],
+          subs: { res: '4 ms vs 222 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Snapshot: the price at sale',
+      path: 'listings ✓ price +10% → order_lines.unit_price ✗ not updated (by design) → past revenue unchanged',
+      summary: 'A snapshot that followed its source would rewrite history.',
+      steps: [
+        {
+          title: 'Raise variant 207\'s price by 10%',
+          note: 'UPDATE 3 (one listing per marketplace). Order 123459 still says unit_price 315000.00; the current Shopee listing price is now 346500.00.',
+          code: 'UPDATE listings SET price = price * 1.10 WHERE variant_id = 207;',
+          active: ['lines', 'list', 'snap'],
+          edges: ['list-snap'],
+          subs: { list: '✓ 346,500 VND now', snap: '✓ 315,000 VND kept' },
+        },
+        {
+          title: 'What a join to the current price would report',
+          note: 'Joining the 67 past VND lines of variant 207 to listings instead of using unit_price adds 4,221,000 VND of revenue that never happened. The copy is correct precisely because nothing keeps it in sync. Session 5 extends this to whole order snapshots.',
+          code: 'SELECT sum(ol.qty * li.price) - sum(ol.qty * ol.unit_price) …   -- 4221000.00',
+          active: ['lines', 'list', 'res'],
+          edges: ['lines-list'],
+          subs: { res: '✗ +4,221,000 VND if joined' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MySQL InnoDB
+
+MySQL has no materialized views: a summary is an ordinary table filled by `CREATE TABLE … SELECT` or `INSERT … SELECT`, and refreshing it is your job (Concept 5). Times here are measured inside the server (`SYSDATE(6)` before and after), median of 5.
+
+<Flow
+  title="MySQL: counter and summary tables"
+  height={340}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'request', x: 20, y: 20, w: 200 },
+    { id: 'lines', label: 'order_lines', sub: 'clustered by (order_id, line_no)', x: 300, y: 20, w: 240 },
+    { id: 'idx', label: 'index variant_id', sub: 'secondary, no qty', x: 600, y: 20, w: 180 },
+    { id: 'ctr', label: 'sku_sales', sub: 'KEY (units)', x: 20, y: 200, w: 200 },
+    { id: 'sum', label: 'monthly_sku_sales', sub: 'PK (month, variant_id)', x: 300, y: 200, w: 240 },
+    { id: 'res', label: 'Answer', sub: 'time', x: 600, y: 200, w: 180 },
+  ]}
+  edges={[
+    { id: 'app-lines', from: 'app', to: 'lines', label: 'GROUP BY' },
+    { id: 'lines-idx', from: 'lines', to: 'idx', label: 'scan' },
+    { id: 'app-ctr', from: 'app', to: 'ctr', label: 'LIMIT 10' },
+    { id: 'lines-sum', from: 'lines', to: 'sum', label: 'CREATE … SELECT' },
+    { id: 'sum-res', from: 'sum', to: 'res' },
+  ]}
+  cases={[
+    {
+      title: 'Counter: top 10 of all time',
+      path: 'order_lines ✓ index scan on variant_id + 1M clustered lookups: 1,436 ms → sku_sales ✓ 10 entries of KEY (units): 0.3 ms',
+      summary: 'The base query is slower in InnoDB than in PostgreSQL, so the counter saves more.',
+      steps: [
+        {
+          title: 'Without the counter',
+          note: 'The optimizer streams the variant_id index in order for a group aggregate, but qty is not in that index, so each of 1M entries costs a lookup in the clustered primary key: 1,025–2,710 ms, median 1,436 ms.',
+          code: 'SELECT variant_id, SUM(qty) s FROM order_lines GROUP BY variant_id ORDER BY s DESC LIMIT 10;',
+          active: ['app', 'lines', 'idx'],
+          edges: ['app-lines', 'lines-idx'],
+          subs: { idx: '✓ 1M entries + lookups' },
+        },
+        {
+          title: 'With the counter',
+          note: 'Covering index scan on sku_sales using units (reverse), 10 rows: 0.2–4.3 ms, median 0.3 ms.',
+          code: 'SELECT variant_id, units FROM sku_sales ORDER BY units DESC LIMIT 10;',
+          active: ['app', 'ctr', 'res'],
+          edges: ['app-ctr'],
+          subs: { ctr: '✓ 10 index entries', res: '0.3 ms vs 1,436 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Summary: top 10 in March',
+      path: 'orders ✓ scan + order_lines ✓ PK lookups: 82 ms → monthly_sku_sales ✓ PK range: 1.3 ms',
+      summary: 'A plain table built by one statement; nothing refreshes it automatically.',
+      steps: [
+        {
+          title: 'Build',
+          note: '60,000 rows in 1,204 ms. CONVERT_TZ with numeric offsets does not need the time zone tables; Vietnam has no daylight saving time, so +07:00 is always right.',
+          code: "CREATE TABLE monthly_sku_sales (month date, variant_id int, units bigint NOT NULL, line_count int NOT NULL,\n  PRIMARY KEY (month, variant_id))\nSELECT DATE_FORMAT(CONVERT_TZ(o.ordered_at, '+00:00', '+07:00'), '%Y-%m-01') AS month, ol.variant_id,\n       SUM(ol.qty) AS units, COUNT(*) AS line_count\nFROM order_lines ol JOIN orders o ON o.id = ol.order_id\nWHERE o.status <> 'cancelled' GROUP BY 1, 2;",
+          active: ['lines', 'sum'],
+          edges: ['lines-sum'],
+          subs: { sum: '✓ 60,000 rows' },
+        },
+        {
+          title: 'Read',
+          note: 'Same top 3 as PostgreSQL (variants 10, 22, 34, 63 units). From the base tables: table scan of orders, PK lookups into order_lines, 74–246 ms, median 82 ms. From the summary: 0.7–3.3 ms, median 1.3 ms.',
+          code: "SELECT variant_id, units FROM monthly_sku_sales WHERE month = '2026-03-01' ORDER BY units DESC LIMIT 10;",
+          active: ['sum', 'res'],
+          edges: ['sum-res'],
+          subs: { res: '1.3 ms vs 82 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB
+
+MongoDB has no materialized views that refresh themselves; a summary is a normal collection written by an aggregation ending in `$out` (replace the whole collection) or `$merge` (upsert into it), which the documentation calls an on-demand materialized view.
+
+<Flow
+  title="MongoDB: summary collection and counters"
+  height={330}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'request', x: 20, y: 20, w: 200 },
+    { id: 'orders', label: 'orders', sub: '400k docs, lines embedded', x: 300, y: 20, w: 240 },
+    { id: 'sum', label: 'monthly_sku_sales', sub: 'summary collection', x: 300, y: 200, w: 240 },
+    { id: 'ctr', label: 'sku_sales', sub: '6,000 counter docs', x: 20, y: 200, w: 200 },
+    { id: 'res', label: 'Answer', sub: 'time', x: 600, y: 200, w: 180 },
+  ]}
+  edges={[
+    { id: 'app-orders', from: 'app', to: 'orders', label: 'aggregate' },
+    { id: 'orders-sum', from: 'orders', to: 'sum', label: '$out / $merge' },
+    { id: 'sum-res', from: 'sum', to: 'res' },
+    { id: 'app-ctr', from: 'app', to: 'ctr', label: '$inc' },
+  ]}
+  cases={[
+    {
+      title: 'Summary via $out and $merge',
+      path: 'orders ✓ unwind + group: 141 ms per question → $out ✓ 60,000 docs in 2.1–2.5 s → summary read ✓ 13 ms',
+      summary: 'Rebuild all of it, or merge one month.',
+      steps: [
+        {
+          title: 'Answer from orders',
+          note: 'Top 10 SKUs in March: $match on status and ordered_at (no index on ordered_at: collection scan), $unwind lines, $group, $sort: 141 ms.',
+          active: ['app', 'orders'],
+          edges: ['app-orders'],
+          subs: { orders: '✓ 141 ms' },
+        },
+        {
+          title: 'Rebuild with $out, refresh a month with $merge',
+          note: '$out of the whole summary: 2,495, 2,160, 2,100 ms, 60,000 documents. Recomputing only March and merging it (whenMatched: replace): 279–320 ms.',
+          code: "db.orders.aggregate([{ $match: { status: { $ne: 'cancelled' } } }, { $unwind: '$lines' },\n  { $group: { _id: { month: { $dateTrunc: { date: '$ordered_at', unit: 'month', timezone: 'Asia/Ho_Chi_Minh' } },\n                     variant_id: '$lines.variant_id' }, units: { $sum: '$lines.qty' } } },\n  { $out: 'monthly_sku_sales' }])",
+          active: ['orders', 'sum'],
+          edges: ['orders-sum'],
+          subs: { sum: '✓ 60,000 docs' },
+        },
+        {
+          title: 'Read the summary',
+          note: "find({ '_id.month': … }).sort({ units: -1 }).limit(3): 13 ms without an index on units. Ties at 63 units come back in a different order than from the aggregation; add a tiebreaker to the sort if the order matters.",
+          active: ['sum', 'res'],
+          edges: ['sum-res'],
+          subs: { res: '13 ms vs 141 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Counter document',
+      path: 'order insert ✓ → sku_sales ✓ $inc, a second write, not atomic with the first on a standalone',
+      summary: 'Atomic per document, so concurrent $inc never loses an update.',
+      steps: [
+        {
+          title: '$inc after each order',
+          note: '4 clients × 5,000 orders all incrementing variant 49, six rounds: the counter ended at 120,030, exactly the number of increments sent. Each insert + $inc pair is two operations: 5,000 of them took 1.9–2.2 s vs 0.8–1.2 s for the inserts alone (Concept 5).',
+          code: 'db.sku_sales.updateOne({ _id: 49 }, { $inc: { units: 1 } })',
+          active: ['app', 'ctr'],
+          edges: ['app-ctr'],
+          subs: { ctr: '✓ no lost increments' },
+        },
+      ],
+    },
+  ]}
+/>
+
+In MongoDB the line items embedded in `orders` already carry `sku` and `unit_price`, which are snapshots in the same sense as in SQL: the price at sale, not a copy of the product document.
+
+<Pitfall>
+Choosing the summary grain by the first dashboard. A day × SKU summary of these 1M lines had **905,940 rows**: nearly one row per line, so it saved almost nothing. Month × SKU had 60,000. Pick the grain from the questions (rankings per month, totals per day per brand), check the row count before building it, and add a second, coarser summary rather than one that is too fine.
+</Pitfall>
+
+## Real-world scenario: the seller dashboard
+
+The seller's dashboard shows today's GMV per marketplace, the top 20 SKUs this month and each SKU's stock cover. Reading these from the base tables costs an aggregate over every order on each page load, and the dashboard is open on ten screens all day. A practical split: GMV per marketplace per hour in a summary refreshed every five minutes (staleness budget: 5 minutes, said on the page); month × SKU units in a summary refreshed hourly; stock on hand as a counter updated in the same transaction as the stock movement, because overselling costs real money. Each copy has a different maintenance rule because each has a different staleness budget.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 5 | Keeping counters and summaries correct, measured |
+| [Session 5, Concept 4](/blogs/databases/schema-design/session-5-orders-and-money/concept-4-order-snapshots) | Snapshots of the whole order: product name, price, tax at the time of sale |
+| [Indexing Session 10, Concept 2](/blogs/databases/indexing/session-10-pagination-aggregation/concept-2-counting) | Why `count(*)` and aggregates over large tables are slow in the first place |
+
+## Key takeaways
+
+1. A counter turned a 78 ms ranking into a 0.58 ms index scan; a month × SKU summary turned 222 ms into 4 ms.
+2. Grain decides whether a summary helps: 60,000 rows at month × SKU, 905,940 at day × SKU.
+3. A snapshot is a copy that must not follow its source: following the current price would have added 4,221,000 VND to past revenue.
+4. Every deliberate copy needs a source, a maintenance rule, a staleness budget and a reconciliation query.
+
+## Check questions
+
+1. Why is `order_lines.unit_price` not a candidate for "keep in sync with `listings.price`"?
+2. The units of one SKU take 0.28 ms from the base table. When does a counter still make sense?
+3. Why did the day × SKU summary save almost nothing?
+4. What are the four things to write down before adding a copy?
+5. A MongoDB summary built with `$out` and one built with `$merge`: when would you use each?
+6. Classify each as counter, summary, snapshot or accidental copy: `customers.order_count`, `orders.shipping_phone`, `order_sheet.brand_country`, hourly GMV per marketplace.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-1-normalization/concept-4-deliberate-denormalization/answers">Worked answers to Q1–Q6</DeepDive>
