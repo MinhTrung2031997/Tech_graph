@@ -1,0 +1,93 @@
+---
+title: "Answers: Retries, backoff and deduplication session quiz"
+description: "Worked answers to the Session 3 quiz, with the lab's measured values."
+companion: "answers"
+tags: ["bullmq", "retries", "deduplication", "idempotency", "lab", "answers"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/retrying-failing-jobs"
+  - "https://docs.bullmq.io/guide/jobs/deduplication"
+---
+
+<Tldr>
+Retry what can succeed later, stop what never will, collapse duplicate events at the door, and make every side effect safe to repeat, because BullMQ will sometimes repeat it.
+</Tldr>
+
+## Q1. No options
+
+**Question:** a job is added without options and its processor throws. What happens, and what single option changes that?
+
+It goes straight to the `failed` set after one try, with `failedReason`, `stacktrace` and `atm 1` (Session 1 measured this with `Shopee API 500`). `attempts: N` allows N − 1 retries; without a `backoff` they happen immediately.
+
+> **Common mistake:** assuming the queue redelivers failed work by default, as a broker redelivers an unacknowledged message.
+
+## Q2. Exponential 2,000 ms, attempts 4
+
+**Question:** compute the delays for `attempts: 4`, exponential 2,000 ms, and explain where the job is in Redis during each delay.
+
+Delays before tries 2, 3, 4: 2, 4 and 8 s (2,000 × 2^(n−1)), 14 s in total. During each delay the id is in `bull:<queue>:delayed` with score (due time in ms) × 4096 and the hash holds `delay`, `failedReason` and the stack traces so far. When due, the next `moveToActive` promotes it to wait and takes it. After try 4 fails, it is in `failed`.
+
+> **Common mistake:** looking for retrying jobs in `failed` or `active` and concluding they were lost.
+
+## Q3. Retry without backoff
+
+**Question:** when is a retry without backoff acceptable, and where does such a retry go in the wait list?
+
+When the failure is local and random, not caused by an overloaded dependency: a lost race, an optimistic-lock conflict in your database. The retry is `LPUSH`ed to the left end of the wait list, behind every waiting job (workers take from the right), so on a busy queue it naturally waits its turn; on an empty queue it runs within a millisecond (gaps 1, 1, 1 ms measured).
+
+> **Common mistake:** no backoff for HTTP 503s: four calls in 3 ms to a service that is down.
+
+## Q4. A complete strategy
+
+**Question:** write a backoff strategy that waits for `Retry-After` on 429, stops on other 4xx and uses exponential backoff with jitter otherwise.
+
+```js
+// Jobs are added with: { attempts: 6, backoff: { type: 'marketplace' } }
+const worker = new Worker('orders', processor, {
+  connection,
+  settings: {
+    backoffStrategy: (attemptsMade, type, err) => {
+      if (err.status === 429) return err.retryAfterMs ?? 5000;          // the server's delay, in ms
+      if (err.status >= 400 && err.status < 500) return -1;             // will never succeed: no retry
+      const base = 1000 * 2 ** (attemptsMade - 1);                       // 1 s, 2 s, 4 s ...
+      return Math.round(base * (0.5 + Math.random() / 2));               // jitter: 50-100% of base
+    },
+  },
+});
+```
+
+The lab's version returned 1,500 for a 429 (gaps 1,530 and 1,521 ms) and -1 for a 403 (1 run).
+
+> **Common mistake:** returning seconds instead of milliseconds for `Retry-After`.
+
+## Q5. attemptsMade after retry()
+
+**Question:** why did `job.retry()` leave `attemptsMade` at 2, and when should you reset it?
+
+`retry()` moves the job from `failed` to `wait` and clears `finishedOn`, `processedOn` and the result fields, but keeps the attempt counters unless you pass `{ resetAttemptsMade: true }`. The job had made 1 attempt; the retried run made the second. Reset when the cause is fixed (credentials, a bug) and the job deserves its full set of retries; keep the counters when you want a single extra try.
+
+> **Common mistake:** retrying a whole failed set without reset; every job then fails on its first error.
+
+## Q6. jobId = order id
+
+**Question:** your order webhooks use `jobId: order.id` with completed jobs kept. What goes wrong, and what do you change?
+
+Every webhook after the first job completes is dropped as a duplicate as long as the completed job is kept: status changes (ready to ship, shipped, cancelled) never reach the processor. The lab's sixth add returned the old id and nothing ran. Change to: deduplicate on the webhook's **event id** with the `deduplication` option (simple mode), or debounce on the order id; and have the processor read the order's current state from the marketplace API.
+
+> **Common mistake:** "fixing" it with `removeOnComplete: true`, which helps only for webhooks that arrive after completion; those that arrive while a job is pending are still discarded with their newer data.
+
+## Q7. Push stock after the burst
+
+**Question:** which deduplication mode would you use to push a SKU's stock only after a burst of updates ends, and how does it work in Redis?
+
+Debounce: `add(name, data, { delay: 1000, deduplication: { id: sku, ttl: 1000, extend: true, replace: true } })`. The first add puts a job in the delayed set and sets `bull:<queue>:de:<sku>` pointing to it with a 1 s TTL. Each further add while that job is still delayed removes it (`ZREM` plus its keys, `removed` and `deduplicated` events), adds a new delayed job with the newer data, and resets the key's TTL. When 1 s passes without an add, the last job runs. Measured: 5 adds 200 ms apart, only the fifth ran.
+
+> **Common mistake:** throttle instead of debounce: it runs the **first** add of each window, with stale data.
+
+## Q8. Booking twice
+
+**Question:** a job books a shipment and then uploads a label. List the BullMQ situations that can book the shipment twice, and the change that makes all of them harmless.
+
+A retry after the label upload throws (`attempts` > 1); a worker killed during the upload (stalled job rerun, measured: 2 shipments); a lock lost to a blocked event loop (two workers at once); `close(true)` during a deploy; a duplicate webhook after completion. The change: make the booking idempotent: record the booking under a unique key (job id or order id) atomically with the booking itself, or pass an idempotency key the carrier honours. Measured with an atomic record: the second run skipped the booking, 1 shipment.
+
+> **Common mistake:** trying to prevent each cause separately (more attempts, longer locks, stricter dedup). Each helps a little; only idempotency covers all of them.

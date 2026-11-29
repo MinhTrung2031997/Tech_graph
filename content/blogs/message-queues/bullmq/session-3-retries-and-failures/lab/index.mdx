@@ -1,0 +1,278 @@
+---
+title: "Lab and session quiz: Retries, backoff and deduplication"
+description: "Measure the gaps between attempts for no backoff, fixed, exponential and jittered backoff; stop retries with UnrecoverableError and a custom strategy that honours Retry-After; retry a failed job by hand; compare custom jobId with the deduplication option's simple, throttle and debounce modes on a burst of webhooks; and crash a worker after a side effect to see a shipment booked twice, then once with an idempotent processor."
+type: "how-to"
+tags: ["bullmq", "retries", "backoff", "deduplication", "idempotency", "lab"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/retrying-failing-jobs"
+  - "https://docs.bullmq.io/guide/jobs/deduplication"
+  - "https://docs.bullmq.io/patterns/idempotent-jobs"
+---
+
+<Tldr>
+This lab uses the Redis container and Node project from [Session 1's lab](/blogs/message-queues/bullmq/session-1-jobs-in-redis/lab). The processors simulate marketplace APIs by throwing errors with an HTTP status; the "shipment" side effect is a Redis list standing in for a carrier API or a database table.
+</Tldr>
+
+## Setup
+
+```bash
+docker start mq-redis 2>/dev/null || echo "create it with the script in Session 1's lab"
+docker exec mq-redis redis-cli FLUSHALL
+```
+
+## Exercise 1: attempts and backoff (Concept 1)
+
+**Predict** the gaps between attempts for: no backoff; fixed 1,000 ms; exponential 500 ms; exponential 500 ms with `jitter: 0.5`. Which events does a job with `attempts: 3` produce if every try fails?
+
+Save as `s3-backoff.mjs` (about 30 s):
+
+```js
+// Session 3: measured gaps between attempts for each backoff setting, and where the job waits in Redis.
+import { Queue, Worker, QueueEvents, UnrecoverableError } from 'bullmq';
+import { connection, redis, order, sleep } from './common.mjs';
+const q = new Queue('orders', { connection });
+async function trial(label, opts, failTimes = 99, errorFactory = () => new Error('Lazada API 503')) {
+  await q.obliterate({ force: true });
+  const starts = []; let delayedSeen = null;
+  const w = new Worker('orders', async (job) => {
+    starts.push(Date.now());
+    if (job.attemptsMade < failTimes) throw errorFactory(job);
+    return 'synced';
+  }, { connection });
+  const job = await q.add('sync-stock', order(1), opts);
+  const t0 = Date.now();
+  for (;;) {
+    const state = await (await q.getJob(job.id)).getState();
+    if (!delayedSeen && state === 'delayed') delayedSeen = await redis.zrange('bull:orders:delayed', 0, -1, 'WITHSCORES');
+    if (state === 'completed' || state === 'failed') break;
+    if (Date.now() - t0 > 30000) break;
+    await sleep(10);
+  }
+  const j = await q.getJob(job.id);
+  const gaps = starts.slice(1).map((s, i) => s - starts[i]);
+  console.log(`${label}: attempts run ${starts.length}, gaps ${gaps.join(', ')} ms -> ${await j.getState()} (atm ${j.attemptsMade}, ats ${j.attemptsStarted})${j.failedReason ? ' reason: ' + j.failedReason : ''}`);
+  if (delayedSeen) console.log('   while waiting for a retry: bull:orders:delayed =', delayedSeen);
+  await w.close();
+  return j;
+}
+await trial('no backoff, attempts 4', { attempts: 4 });
+await trial('fixed 1000, attempts 4', { attempts: 4, backoff: { type: 'fixed', delay: 1000 } });
+await trial('exponential 500, attempts 5', { attempts: 5, backoff: { type: 'exponential', delay: 500 } });
+await trial('exponential 500 jitter 0.5, attempts 5', { attempts: 5, backoff: { type: 'exponential', delay: 500, jitter: 0.5 } });
+await trial('exponential 500, attempts 5, succeeds on attempt 3', { attempts: 5, backoff: { type: 'exponential', delay: 500 } }, 2);
+await trial('UnrecoverableError, attempts 5', { attempts: 5, backoff: { type: 'fixed', delay: 500 } }, 99, () => new UnrecoverableError('Shopee 400: order SHP-240001 does not exist'));
+// Events for one failing job with retries
+await q.obliterate({ force: true });
+const qe = new QueueEvents('orders', { connection }); await qe.waitUntilReady();
+const ev = []; for (const e of ['waiting', 'active', 'delayed', 'failed', 'retries-exhausted', 'completed']) qe.on(e, (a) => ev.push(`${e}${a.attemptsMade ? '(atm ' + a.attemptsMade + ')' : ''}`));
+const w = new Worker('orders', async () => { throw new Error('Lazada API 503'); }, { connection });
+await q.add('sync-stock', order(1), { attempts: 3, backoff: { type: 'fixed', delay: 300 } });
+await sleep(1500);
+console.log('events:', ev.join(' -> '));
+const failed = (await q.getJobs(['failed']))[0];
+console.log('stacktrace entries kept:', failed.stacktrace.length);
+await w.close(); await qe.close(); await q.close(); redis.disconnect();
+```
+
+**Compare:**
+
+```text
+no backoff, attempts 4: attempts run 4, gaps 1, 1, 1 ms -> failed (atm 4, ats 4) reason: Lazada API 503
+fixed 1000, attempts 4: attempts run 4, gaps 1005, 1006, 1010 ms -> failed (atm 4, ats 4) reason: Lazada API 503
+   while waiting for a retry: bull:orders:delayed = [ '1', '7356061695778816' ]
+exponential 500, attempts 5: attempts run 5, gaps 512, 1006, 2012, 4007 ms -> failed (atm 5, ats 5) reason: Lazada API 503
+exponential 500 jitter 0.5, attempts 5: attempts run 5, gaps 354, 554, 1945, 3147 ms -> failed (atm 5, ats 5) reason: Lazada API 503
+exponential 500, attempts 5, succeeds on attempt 3: attempts run 3, gaps 504, 1003 ms -> completed (atm 3, ats 3) reason: Lazada API 503
+UnrecoverableError, attempts 5: attempts run 1, gaps  ms -> failed (atm 1, ats 1) reason: Shopee 400: order SHP-240001 does not exist
+events: active -> delayed -> waiting -> active -> delayed -> waiting -> active -> failed -> retries-exhausted(atm 3)
+stacktrace entries kept: 3
+```
+
+Jittered gaps change on every run. The completed job still shows `reason: Lazada API 503` from its second try.
+
+## Exercise 2: a custom backoff, -1, and a manual retry (Concept 2)
+
+**Predict:** the gaps for a 429 that asks for 1.5 s; how many runs a 403 gets with `attempts: 5`; what `attemptsMade` is after `job.retry()`.
+
+Save as `s3-custom.mjs`:
+
+```js
+// Session 3: a custom backoff that honours a marketplace's Retry-After, and stops on -1; then retrying a failed job by hand.
+import { Queue, Worker } from 'bullmq';
+import { connection, order, sleep } from './common.mjs';
+const q = new Queue('orders', { connection });
+await q.obliterate({ force: true });
+class HttpError extends Error { constructor(status, retryAfterMs) { super(`TikTok Shop API ${status}`); this.status = status; this.retryAfterMs = retryAfterMs; } }
+const starts = [];
+const w = new Worker('orders', async (job) => {
+  starts.push(Date.now());
+  if (job.data.orderId === 'SHP-240001') throw new HttpError(429, 1500);   // rate limited: retry after 1.5 s
+  if (job.data.orderId === 'SHP-240002') throw new HttpError(403);         // permission error: never retry
+  return 'ok';
+}, {
+  connection,
+  settings: {
+    backoffStrategy: (attemptsMade, type, err) => {
+      if (err.status === 429) return err.retryAfterMs;   // wait exactly what the API asked for
+      if (err.status >= 400 && err.status < 500) return -1;  // -1 = do not retry
+      return 1000 * attemptsMade;
+    },
+  },
+});
+await q.add('sync-order', order(1), { attempts: 3, backoff: { type: 'marketplace' } });
+await sleep(4000);
+console.log('429 job gaps:', starts.slice(1).map((s, i) => s - starts[i]).join(', '), 'ms');
+starts.length = 0;
+const j2 = await q.add('sync-order', order(2), { attempts: 5, backoff: { type: 'marketplace' } });
+await sleep(1000);
+const f = await q.getJob(j2.id);
+console.log('403 job: runs', starts.length, 'state', await f.getState(), 'atm', f.attemptsMade);
+// Manual retry from the failed set (e.g. after fixing the permission).
+await f.retry('failed');
+await sleep(500);
+const f2 = await q.getJob(j2.id);
+console.log('after job.retry(): runs', starts.length, 'state', await f2.getState(), 'atm', f2.attemptsMade, 'ats', f2.attemptsStarted);
+await w.close(); await q.close(); process.exit(0);
+```
+
+**Compare:**
+
+```text
+429 job gaps: 1530, 1521 ms
+403 job: runs 1 state failed atm 1
+after job.retry(): runs 2 state failed atm 2 ats 2
+```
+
+## Exercise 3: duplicate webhooks (Concept 3)
+
+**Predict** which data versions run in each mode: 5 adds 200 ms apart for the same order, each job taking 300 ms, then one more add after it finished.
+
+Save as `s3-dedup.mjs` (about 15 s):
+
+```js
+// Session 3: duplicate webhooks for one order. Custom jobId vs the deduplication option (simple, throttle, debounce).
+import { Queue, Worker } from 'bullmq';
+import { connection, redis, order, sleep } from './common.mjs';
+const q = new Queue('orders', { connection });
+let runs = []; let w;
+const startWorker = (ms = 300) => { w = new Worker('orders', async (job) => { runs.push(`${job.id}:${job.data.v}`); await sleep(ms); }, { connection }); };
+async function reset() { if (w) await w.close(); await q.obliterate({ force: true }); runs = []; }
+const add = (v, opts) => q.add('sync-order', { ...order(1), v }, opts);
+// 1) Custom jobId, 5 webhooks within 1 s, then 1 more after the job completed (kept in the completed set).
+await reset(); startWorker();
+const ids = []; for (let v = 1; v <= 5; v++) { ids.push((await add(v, { jobId: 'SHP-240001' })).id); await sleep(200); }
+await sleep(800); ids.push((await add(6, { jobId: 'SHP-240001' })).id); await sleep(500);
+console.log('jobId, kept on complete: returned ids', ids.join(','), '| runs', runs.join(' '), '| keys', (await redis.keys('bull:orders:SHP*')).join(','));
+// 1b) Same, but removeOnComplete: true
+await reset(); startWorker();
+for (let v = 1; v <= 5; v++) { await add(v, { jobId: 'SHP-240001', removeOnComplete: true }); await sleep(200); }
+await sleep(800); await add(6, { jobId: 'SHP-240001', removeOnComplete: true }); await sleep(500);
+console.log('jobId, removeOnComplete: runs', runs.join(' '));
+// 2) Simple deduplication: deduplicated while the job exists in wait/active, free again once it finishes.
+await reset(); startWorker();
+for (let v = 1; v <= 5; v++) { await add(v, { deduplication: { id: 'SHP-240001' } }); if (v === 1) console.log('   dedup key while queued:', await redis.get('bull:orders:de:SHP-240001'), 'ttl', await redis.pttl('bull:orders:de:SHP-240001')); await sleep(200); }
+await sleep(800); console.log('   dedup key after completion:', await redis.get('bull:orders:de:SHP-240001')); await add(6, { deduplication: { id: 'SHP-240001' } }); await sleep(500);
+console.log('simple dedup: runs', runs.join(' '));
+// 3) Throttle: ttl 2000 ms, adds every 200 ms for 3 s.
+await reset(); startWorker(50);
+for (let v = 1; v <= 15; v++) { await add(v, { deduplication: { id: 'SHP-240001', ttl: 2000 } }); await sleep(200); }
+await sleep(500);
+console.log('throttle ttl 2000, 15 adds over 3 s: runs', runs.join(' '));
+// 4) Debounce: delay 1000 + ttl 1000 + extend + replace: only the last update in a burst runs.
+await reset(); startWorker(50);
+for (let v = 1; v <= 5; v++) { await add(v, { delay: 1000, deduplication: { id: 'SHP-240001', ttl: 1000, extend: true, replace: true } }); await sleep(200); }
+await sleep(1600);
+console.log('debounce, 5 adds 200 ms apart: runs', runs.join(' '));
+// Events
+await w.close(); await q.close(); redis.disconnect();
+```
+
+**Compare:**
+
+```text
+jobId, kept on complete: returned ids SHP-240001,SHP-240001,SHP-240001,SHP-240001,SHP-240001,SHP-240001 | runs SHP-240001:1 | keys bull:orders:SHP-240001
+jobId, removeOnComplete: runs SHP-240001:1 SHP-240001:3 SHP-240001:5 SHP-240001:6
+   dedup key while queued: 1 ttl -1
+   dedup key after completion: null
+simple dedup: runs 1:1 3:3 5:5 6:6
+throttle ttl 2000, 15 adds over 3 s: runs 1:1 11:11
+debounce, 5 adds 200 ms apart: runs 5:5
+```
+
+Each run is shown as `jobId:v`.
+
+## Exercise 4: a crash after the side effect (Concept 4)
+
+The worker books a shipment, then "uploads a label" for `AFTER_MS`; it is killed during the upload. `MODE=naive` books every time; `MODE=idempotent` books and records the job id in one Lua script. Save as `s3-effect-worker.mjs`:
+
+```js
+// Session 3 helper: a worker whose job has a side effect (book a shipment), then more work before it completes.
+// MODE=naive appends to the ledger every time; MODE=idempotent records the job id and the effect in one atomic step.
+import { Worker } from 'bullmq';
+import { connection, redis, sleep } from './common.mjs';
+const MODE = process.env.MODE, AFTER = Number(process.env.AFTER_MS ?? 0);
+// Stand-in for a database transaction with a unique key on job_id: both writes happen or neither does.
+const bookOnce = `if redis.call('SET', KEYS[1], '1', 'NX') then redis.call('RPUSH', KEYS[2], ARGV[1]) return 1 end return 0`;
+new Worker('orders', async (job) => {
+  let booked = 1;
+  if (MODE === 'naive') await redis.rpush('ledger:shipments', job.data.orderId);
+  else booked = await redis.eval(bookOnce, 2, `ledger:done:${job.id}`, 'ledger:shipments', job.data.orderId);
+  console.log(`job ${job.id} attempt ${job.attemptsStarted}: ${booked ? 'shipment booked' : 'already booked, side effect skipped'}`);
+  await sleep(AFTER);   // e.g. uploading the label PDF: the crash happens here
+}, { connection, lockDuration: 2000, stalledInterval: 1000 });
+```
+
+**Predict** the number of shipments booked in each mode. Save the test as `s3-crash.mjs`:
+
+```js
+// Session 3: the worker crashes after the side effect but before the job completes. Count shipments booked.
+import { Queue } from 'bullmq';
+import { spawn } from 'node:child_process';
+import { connection, redis, order, sleep } from './common.mjs';
+const q = new Queue('orders', { connection });
+const run = (env) => { const p = spawn('node', ['s3-effect-worker.mjs'], { env: { ...process.env, ...env } }); p.stdout.on('data', (d) => process.stdout.write('   ' + d)); return p; };
+for (const MODE of ['naive', 'idempotent']) {
+  await q.obliterate({ force: true }); await redis.del('ledger:shipments', ...(await redis.keys('ledger:done:*')));
+  const victim = run({ MODE, AFTER_MS: '60000' });
+  await sleep(1500); await q.add('book-shipment', order(1)); await sleep(1000);
+  victim.kill('SIGKILL'); console.log(`${MODE}: worker killed after booking`);
+  const rescuer = run({ MODE, AFTER_MS: '100' });
+  for (;;) { if (await (await q.getJob('1')).getState() === 'completed') break; await sleep(100); }
+  console.log(`${MODE}: job completed; shipments booked for SHP-240001: ${(await redis.lrange('ledger:shipments', 0, -1)).length}`);
+  rescuer.kill();
+}
+await q.close(); redis.disconnect(); process.exit(0);
+```
+
+**Compare:**
+
+```text
+   job 1 attempt 1: shipment booked
+naive: worker killed after booking
+   job 1 attempt 2: shipment booked
+naive: job completed; shipments booked for SHP-240001: 2
+   job 1 attempt 1: shipment booked
+idempotent: worker killed after booking
+   job 1 attempt 2: already booked, side effect skipped
+idempotent: job completed; shipments booked for SHP-240001: 1
+```
+
+## Reset
+
+```bash
+docker exec mq-redis redis-cli FLUSHALL
+```
+
+## Session quiz
+
+1. A job is added without options and its processor throws. What happens, and what single option changes that?
+2. Compute the delays for `attempts: 4`, exponential 2,000 ms, and explain where the job is in Redis during each delay.
+3. When is a retry without backoff acceptable, and where does such a retry go in the wait list?
+4. Write a backoff strategy that waits for `Retry-After` on 429, stops on other 4xx and uses exponential backoff with jitter otherwise.
+5. Why did `job.retry()` leave `attemptsMade` at 2, and when should you reset it?
+6. Your order webhooks use `jobId: order.id` with completed jobs kept. What goes wrong, and what do you change?
+7. Which deduplication mode would you use to push a SKU's stock only after a burst of updates ends, and how does it work in Redis?
+8. A job books a shipment and then uploads a label. List the BullMQ situations that can book the shipment twice, and the change that makes all of them harmless.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-3-retries-and-failures/lab/answers">Answers to the session quiz</DeepDive>

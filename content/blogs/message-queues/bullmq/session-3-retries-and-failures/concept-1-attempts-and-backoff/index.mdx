@@ -1,0 +1,229 @@
+---
+title: "Concept 1: Attempts and backoff"
+description: "BullMQ retries a job only if it was added with attempts, and waits between attempts in the delayed sorted set. Measured gaps between attempts: no backoff 1 ms; fixed 1,000 ms 1,005 to 1,010 ms; exponential 500 ms 512, 1,006, 2,012 and 4,007 ms; exponential with jitter 0.5 354, 554, 1,945 and 3,147 ms. After the last attempt the job went to the failed set with a retries-exhausted event and three stack traces."
+type: "concept"
+tags: ["bullmq", "retries", "backoff", "exponential-backoff", "jitter"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/guide/retrying-failing-jobs"
+  - "https://docs.bullmq.io/guide/jobs/delayed"
+  - "https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/"
+---
+
+<Tldr>
+In BullMQ a thrown error is final unless the job was added with **`attempts`**. With attempts left, the worker either puts the job straight back on the wait list (no `backoff`) or parks it in the **`delayed` sorted set** for the backoff delay, from where it is promoted to wait when due. Measured gaps between attempts, `attempts: 4` or `5`: **no backoff 1 ms**; **fixed 1,000 ms: 1,005–1,010 ms**; **exponential 500 ms: 512, 1,006, 2,012, 4,007 ms** (delay × 2^(n−1)); **exponential 500 ms with `jitter: 0.5`: 354, 554, 1,945, 3,147 ms**. A job that succeeded on its third attempt was completed with `attemptsMade 3`; a job that never succeeded went to `failed` after its last attempt, with a `retries-exhausted` event and **one stack trace per attempt**.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `attempts` | Total number of tries, including the first. Default: none (one try) |
+| `backoff` | Delay between tries: a number (fixed ms), `{ type: 'fixed', delay }`, `{ type: 'exponential', delay }`, optional `jitter` (0–1), or a custom type |
+| Exponential | Delay before try n+1 = `delay × 2^(n−1)`: 500, 1,000, 2,000, 4,000 ms … |
+| Jitter | Randomizes each delay between `(1 − jitter) × d` and `d`, so that many failed jobs do not retry at the same moment |
+| `moveToDelayed` | Script used for a retry with a backoff: `LREM active`, `HINCRBY atm`, `ZADD delayed (now + delay) × 4096` |
+| `retryJob` | Script used for a retry without backoff: `LREM active`, `LPUSH wait` (back of the line), `HINCRBY atm` |
+| `retries-exhausted` | Event written when a job fails its last attempt |
+| **✓ / ✗** | Attempt succeeded or retry scheduled / attempt failed or no retry left |
+
+Measured (5 trials, each a job that throws `Lazada API 503` until told otherwise):
+
+| Options | Attempts run | Gaps between attempts | Result |
+|---|---|---|---|
+| `attempts: 4`, no backoff | 4 | 1, 1, 1 ms | failed, `atm 4` |
+| `attempts: 4`, fixed 1,000 | 4 | 1,005, 1,006, 1,010 ms | failed, `atm 4` |
+| `attempts: 5`, exponential 500 | 5 | 512, 1,006, 2,012, 4,007 ms | failed, `atm 5` |
+| `attempts: 5`, exponential 500, `jitter: 0.5` | 5 | 354, 554, 1,945, 3,147 ms | failed, `atm 5` |
+| `attempts: 5`, exponential 500, succeeds on try 3 | 3 | 504, 1,003 ms | **completed**, `atm 3` |
+
+The delays are 4–12 ms longer than configured: the time to fail, run `moveToDelayed`, notice the due time and fetch again. While a job waits for its retry, it sits in the delayed set: `bull:orders:delayed = [ '1', '7356061706207232' ]`, and 7356061706207232 / 4096 is the due time in ms.
+
+## One failing job, retried
+
+<Flow
+  title="BullMQ: what happens when the processor throws"
+  height={360}
+  nodes={[
+    { id: "active", label: "active list", sub: "bull:orders:active", x: 20, y: 20, w: 170 },
+    { id: "proc", label: "processor", sub: "calls Lazada API", x: 315, y: 20, w: 170 },
+    { id: "decide", label: "retry decision", sub: "atm + 1 < attempts?", x: 610, y: 20, w: 170 },
+    { id: "wait", label: "wait list", sub: "bull:orders:wait", x: 20, y: 160, w: 170 },
+    { id: "delayed", label: "delayed zset", sub: "score = due × 4096", x: 315, y: 160, w: 170 },
+    { id: "failed", label: "failed zset", sub: "bull:orders:failed", x: 610, y: 160, w: 170 },
+    { id: "completed", label: "completed zset", sub: "bull:orders:completed", x: 20, y: 300, w: 170 },
+    { id: "backoff", label: "backoff delay", sub: "fixed / exponential", x: 315, y: 300, w: 170 },
+    { id: "events", label: "events stream", sub: "bull:orders:events", x: 610, y: 300, w: 170 },
+  ]}
+  edges={[
+    { id: "a-p", from: "active", to: "proc", label: "run" },
+    { id: "p-d", from: "proc", to: "decide", label: "throws" },
+    { id: "d-b", from: "decide", to: "backoff", quiet: true },
+    { id: "b-dl", from: "backoff", to: "delayed", label: "ZADD" },
+    { id: "dl-w", from: "delayed", to: "wait", label: "due" },
+    { id: "w-a", from: "wait", to: "active", label: "fetch" },
+    { id: "d-w", from: "decide", to: "wait", quiet: true },
+    { id: "d-f", from: "decide", to: "failed", label: "no" },
+    { id: "f-e", from: "failed", to: "events", label: "XADD" },
+    { id: "p-c", from: "proc", to: "completed", quiet: true },
+  ]}
+  cases={[
+    {
+      title: "Succeeds on attempt 3 (exponential 500)",
+      path: "try 1 ✗ → retry ✓ 1 + 1 < 5 → delayed 500 ms → try 2 ✗ → delayed 1,000 ms → try 3 ✓ → completed, atm 3",
+      summary: "Transient errors are absorbed; the caller never sees them.",
+      subs: { active: "[\"1\"]", delayed: "(empty)", decide: "attempts: 5" },
+      steps: [
+        {
+          title: "Try 1 fails",
+          note: "The processor throws Error('Lazada API 503'). The worker calls job.moveToFailed, which first asks shouldRetryJob: attemptsMade (0) + 1 < attempts (5) ✓, error is not Unrecoverable ✓.",
+          active: ["active", "proc", "decide"],
+          edges: ["a-p", "p-d"],
+          subs: { proc: "✗ Lazada API 503", decide: "✓ 1 < 5: retry" },
+        },
+        {
+          title: "Backoff: 500 ms",
+          note: "Exponential with delay 500: 500 × 2^(1−1) = 500 ms. moveToDelayed: LREM active, HINCRBY atm → 1, HSET delay 500, ZADD bull:orders:delayed (now + 500) × 4096, XADD delayed. The failedReason and stack trace are saved on the hash.",
+          active: ["decide", "backoff", "delayed"],
+          edges: ["d-b", "b-dl"],
+          subs: { backoff: "500 ms", delayed: "\"1\" due +500 ms", active: "[ ]" },
+        },
+        {
+          title: "Due, back to wait, try 2",
+          note: "When due, the next moveToActive promotes it to wait and takes it: 504 ms after try 1 started. Try 2 fails too; the backoff is now 500 × 2^(2−1) = 1,000 ms.",
+          active: ["delayed", "wait", "active", "proc", "decide", "backoff"],
+          edges: ["dl-w", "w-a", "a-p", "p-d", "d-b", "b-dl"],
+          subs: { delayed: "\"1\" due +1,000 ms", backoff: "1,000 ms", proc: "✗ again" },
+        },
+        {
+          title: "Try 3 succeeds",
+          note: "Promoted and fetched 1,003 ms later, try 3 returns 'synced'. moveToFinished: completed, atm 3, ats 3. The hash still holds failedReason 'Lazada API 503' from try 2: a completed job can carry the error of an earlier attempt.",
+          active: ["delayed", "wait", "active", "proc", "completed"],
+          edges: ["dl-w", "w-a", "a-p", "p-c"],
+          subs: { delayed: "(empty)", proc: "✓ synced", completed: "\"1\", atm 3" },
+        },
+      ],
+    },
+    {
+      title: "Attempts exhausted (exponential 500, attempts 5)",
+      path: "tries 1–4 ✗ → delayed 500 / 1,000 / 2,000 / 4,000 ms → try 5 ✗ → retry ✗ 4 + 1 not < 5 → failed ✓ → retries-exhausted",
+      summary: "After the last attempt the job stays in the failed set for you to inspect.",
+      subs: { active: "[\"1\"]", decide: "attempts: 5" },
+      steps: [
+        {
+          title: "Four retries",
+          note: "Measured gaps 512, 1,006, 2,012 and 4,007 ms: 500 × 1, 2, 4, 8 plus a few ms of overhead each. Total about 7.5 s from first to last try.",
+          active: ["active", "proc", "decide", "backoff", "delayed", "wait"],
+          edges: ["a-p", "p-d", "d-b", "b-dl", "dl-w", "w-a"],
+          subs: { backoff: "500 → 4,000 ms", decide: "✓ retry × 4" },
+        },
+        {
+          title: "Try 5 fails: no retry left",
+          note: "shouldRetryJob: attemptsMade 4 + 1 < 5 ✗. The worker calls moveToFinished with target failed: ZADD bull:orders:failed, HSET failedReason, stacktrace, finishedOn; atm 5.",
+          active: ["proc", "decide", "failed"],
+          edges: ["p-d", "d-f"],
+          subs: { decide: "✗ 5 is not < 5", failed: "\"1\", atm 5" },
+        },
+        {
+          title: "Events",
+          note: "XADD failed, then XADD retries-exhausted with attemptsMade. For a 3-attempt run the event sequence was: active → delayed → waiting → active → delayed → waiting → active → failed → retries-exhausted (atm 3). The job keeps 3 stack traces, one per attempt.",
+          active: ["failed", "events"],
+          edges: ["f-e"],
+          subs: { events: "failed + exhausted" },
+        },
+      ],
+    },
+    {
+      title: "No backoff: immediate retry",
+      path: "try ✗ → retry ✓ → retryJob: LPUSH wait (back of the line) → delayed ✗ not used → next try 1 ms later on an empty queue",
+      summary: "Without a backoff, a retry goes to the back of the wait list at once.",
+      subs: { active: "[\"1\"]", decide: "attempts: 4", wait: "[ ]" },
+      steps: [
+        {
+          title: "retryJob instead of moveToDelayed",
+          note: "No backoff means a delay of 0, so the worker calls retryJob: LREM active, LPUSH bull:orders:wait 1 (the left end: behind every job already waiting), HINCRBY atm, XADD waiting.",
+          active: ["proc", "decide", "wait"],
+          edges: ["p-d", "d-w"],
+          subs: { wait: "[\"1\"] at the back", delayed: "✗ not used" },
+        },
+        {
+          title: "Hammering",
+          note: "On an empty queue the retry is fetched at once: gaps 1, 1, 1 ms, four calls to the failing API within 3 ms. On a busy queue it runs after the jobs already waiting. Either way, nothing gives the failing service time to recover.",
+          active: ["wait", "active", "proc", "decide", "failed"],
+          edges: ["w-a", "a-p", "p-d", "d-f"],
+          subs: { proc: "✗ × 4 in 3 ms", failed: "\"1\", atm 4" },
+        },
+      ],
+    },
+    {
+      title: "Exponential with jitter 0.5",
+      path: "try ✗ → backoff = random between 50% and 100% of 500 × 2^(n−1) → delayed ✓ → gaps 354, 554, 1,945, 3,147 ms",
+      summary: "Jitter spreads retries of many jobs that failed at the same moment.",
+      subs: { active: "[\"1\"]", decide: "attempts: 5" },
+      steps: [
+        {
+          title: "Randomized delay",
+          note: "With jitter 0.5 the delay before try n+1 is random in [0.5 × d, d] with d = 500 × 2^(n−1): [250, 500], [500, 1,000], [1,000, 2,000], [2,000, 4,000]. Measured 354, 554, 1,945, 3,147 ms (each including a few ms of overhead).",
+          active: ["proc", "decide", "backoff", "delayed"],
+          edges: ["p-d", "d-b", "b-dl"],
+          subs: { backoff: "random in [d/2, d]" },
+        },
+        {
+          title: "Why it matters",
+          note: "If 5,000 stock-sync jobs fail together because the marketplace API went down for a second, plain exponential backoff retries all 5,000 at exactly +500 ms, +1 s, +2 s… and knocks the API over again. Jitter turns each spike into a spread.",
+          active: ["delayed", "wait", "active"],
+          edges: ["dl-w", "w-a"],
+          subs: { delayed: "retries spread out" },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Pitfall>
+Retries re-run the **whole processor**. If the job charged a card, booked a shipment or sent an email before it threw, the retry does it again. `attempts` is only safe for processors that are idempotent or that fail before any side effect (Concept 4).
+</Pitfall>
+
+## Choosing attempts and backoff
+
+| Failure | Example | Setting |
+|---|---|---|
+| Brief, from a busy API | HTTP 503, timeout, connection reset | `attempts: 5`, exponential 1,000 ms, `jitter: 0.5`: tries over about 15 s |
+| Rate limited | HTTP 429 with `Retry-After` | custom backoff that returns the server's delay (Concept 2) |
+| Permanent | HTTP 400/403/404, invalid data | no retry: throw `UnrecoverableError` (Concept 2) |
+| Long outage | marketplace down for an hour | attempts alone will not cover it; let jobs fail and retry the failed set later, or pause the queue |
+
+Exponential delays grow fast: with 1,000 ms, try 10 waits 2^8 s ≈ 4.3 minutes and try 15 more than 4.5 hours. Count the total time your attempts cover before picking the number.
+
+## Real-world scenario: the 11.11 midnight retry storm
+
+At 00:00 on 11.11, a brand's stock-sync service pushed stock levels to TikTok Shop for 8,000 SKUs at once. The API answered 503 for about two seconds. Every job was configured with `attempts: 5, backoff: 2000` (fixed): all 8,000 retried exactly 2 s later, the API returned 503 again, and the same 8,000 hit it at +4 s, +6 s, +8 s. After 10 s every job had failed, and stock on TikTok Shop stayed wrong until someone retried the failed set by hand at 00:20, after overselling 140 orders. With exponential backoff and jitter, the retries would have spread over seconds and most would have succeeded on the second or third try.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | Stopping retries for errors that will never succeed, and honouring Retry-After |
+| Concept 4 | Retries plus side effects: idempotency |
+| [Session 1, Concept 1](/blogs/message-queues/bullmq/session-1-jobs-in-redis/concept-1-the-keys-of-a-queue) | The delayed sorted set and its packed score |
+| [Session 4 lab](/blogs/message-queues/bullmq/session-4-delays-priorities-schedules/lab) | The rate limiter, for limits you know in advance |
+
+## Key takeaways
+
+1. Without `attempts`, the first error is final.
+2. With a backoff, a failed try waits in the delayed set; without one, it goes straight to the back of the wait list.
+3. Exponential backoff doubles the delay each try: 500, 1,000, 2,000, 4,000 ms measured within about 12 ms.
+4. Jitter randomizes each delay between half and all of it, spreading synchronized retries.
+5. After the last attempt the job lands in `failed` with a `retries-exhausted` event and one stack trace per attempt.
+6. Every retry re-runs the whole processor, side effects included.
+
+## Check questions
+
+1. A job has `attempts: 3` and no backoff. How many times can the processor run, and where does each retry go in Redis?
+2. Compute the delays before tries 2 to 6 for `{ type: 'exponential', delay: 1000 }`, and the total time from first to last try.
+3. Why were measured gaps a few milliseconds longer than the configured delays?
+4. A job completed on its third try. Why does `job.failedReason` still contain an error?
+5. Why does jitter help when many jobs fail at the same moment, but not for a single failing job?
+6. Which events, in order, does a job with `attempts: 2` and a fixed backoff produce if both tries fail?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-3-retries-and-failures/concept-1-attempts-and-backoff/answers">Worked answers to Q1–Q6</DeepDive>

@@ -1,0 +1,191 @@
+---
+title: "Concept 4: At least once: make the side effect idempotent"
+description: "BullMQ delivers each job at least once: a job can run again after a crash, a lost lock or a retry. A worker booked a shipment and was killed before the job completed; the stalled job was run again and the shipment was booked twice. With the side effect and an idempotency record written in one atomic step keyed by job id, the second run found the record and skipped the booking: one shipment."
+type: "concept"
+tags: ["bullmq", "at-least-once", "idempotency", "exactly-once", "side-effects"]
+status: "draft"
+sources:
+  - "https://docs.bullmq.io/patterns/idempotent-jobs"
+  - "https://docs.bullmq.io/guide/workers/stalled-jobs"
+  - "https://docs.bullmq.io/guide/retrying-failing-jobs"
+---
+
+<Tldr>
+No queue can know whether your processor's side effect happened when the processor did not report back. BullMQ's answer is **at least once**: if a job may not have finished, run it again. That is the right default for not losing orders, but it means a job's **side effects can happen twice**. Measured: a worker booked a shipment (appended to a ledger), then was killed with `kill -9` during the label upload; the stalled check returned the job and a second worker ran it from the start: **2 shipments** for one order. With the booking and an idempotency record (`ledger:done:<jobId>`) written in **one atomic step**, the second run found the record and skipped the side effect: **1 shipment**. Retries (Concept 1), stalled jobs and lost locks (Session 2) and duplicates arriving after completion (Concept 3) all lead to the same place, so idempotency belongs in the processor, not in queue settings.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| At least once | Every job runs one or more times; never zero times while Redis keeps it |
+| At most once | Every job runs zero or one time: duplicates impossible, losses possible |
+| Exactly once (effect) | The **effect** happens once even if the job runs several times; achieved with idempotency, not by the queue |
+| Side effect | Anything outside Redis: a shipment booked, an e-invoice issued, a stock level pushed, an email sent |
+| Idempotent | Doing it twice has the same result as doing it once |
+| Idempotency key | A unique id for the effect (the job id, the order id + action) stored with it, or sent to the external API |
+| Crash window | Time between the side effect and `moveToFinished`: a crash there makes the job run again |
+| **✓ / ✗** | Effect performed / skipped or not reached |
+
+Measured (`lockDuration` 2,000, `stalledInterval` 1,000; worker killed 1 s after taking the job, while "uploading the label"):
+
+| Processor | Runs of job 1 | Shipments booked for SHP-240001 |
+|---|---|---|
+| naive: `RPUSH ledger:shipments` | 2 | **2** |
+| idempotent: Lua `SET ledger:done:1 NX` + `RPUSH` in one script | 2 | **1** (second run: `already booked, side effect skipped`) |
+
+## A crash after the side effect
+
+<Flow
+  title="BullMQ: a job that runs twice and the effect it repeats"
+  height={360}
+  nodes={[
+    { id: "victim", label: "worker A", sub: "takes job 1", x: 20, y: 20, w: 170 },
+    { id: "effect", label: "book shipment", sub: "the side effect", x: 315, y: 20, w: 170 },
+    { id: "ledger", label: "shipments ledger", sub: "ledger:shipments", x: 610, y: 20, w: 170 },
+    { id: "active", label: "active list", sub: "bull:orders:active", x: 20, y: 160, w: 170 },
+    { id: "check", label: "already booked?", sub: "idempotency record", x: 315, y: 160, w: 170 },
+    { id: "done", label: "done record", sub: "ledger:done:1", x: 610, y: 160, w: 170 },
+    { id: "wait", label: "wait list", sub: "after the stall", x: 20, y: 300, w: 170 },
+    { id: "rescuer", label: "worker B", sub: "runs job 1 again", x: 315, y: 300, w: 170 },
+    { id: "completed", label: "completed zset", sub: "job 1, attempt 2", x: 610, y: 300, w: 170 },
+  ]}
+  edges={[
+    { id: "v-e", from: "victim", to: "effect", label: "book" },
+    { id: "e-l", from: "effect", to: "ledger", label: "append" },
+    { id: "v-a", from: "victim", to: "active", label: "owns" },
+    { id: "a-w", from: "active", to: "wait", label: "stalled" },
+    { id: "w-r", from: "wait", to: "rescuer", label: "fetch" },
+    { id: "r-c", from: "rescuer", to: "check", label: "ask" },
+    { id: "c-e", from: "check", to: "effect", label: "if new" },
+    { id: "c-d", from: "check", to: "done", label: "SET NX" },
+    { id: "r-done", from: "rescuer", to: "completed", label: "finish" },
+  ]}
+  cases={[
+    {
+      title: "Naive processor",
+      path: "A: book ✓ → crash ✗ before finish → stalled ✓ back to wait → B: no check ✗ → book ✓ again → completed → 2 shipments",
+      summary: "The queue did its job: the job was not lost. The effect happened twice.",
+      subs: { ledger: "[ ]", active: "[ ]", done: "(not used)" },
+      steps: [
+        {
+          title: "Worker A books the shipment",
+          note: "A takes job 1 (attempt 1) and runs RPUSH ledger:shipments SHP-240001: 'job 1 attempt 1: shipment booked'. The processor goes on to upload the label PDF.",
+          active: ["victim", "active", "effect", "ledger"],
+          edges: ["v-a", "v-e", "e-l"],
+          subs: { ledger: "[SHP-240001]", active: "[\"1\"]" },
+        },
+        {
+          title: "kill -9 in the crash window",
+          note: "A is killed 1 s later, before moveToFinished. Redis still shows job 1 active, with a lock that expires within 2 s. Nothing records that the booking happened.",
+          active: ["victim", "active"],
+          subs: { victim: "✗ killed", active: "[\"1\"] (no lock soon)" },
+        },
+        {
+          title: "Stalled, back to wait",
+          note: "Worker B's stalled check finds the lock gone and moves job 1 back to wait (Session 2, Concept 4).",
+          active: ["active", "wait"],
+          edges: ["a-w"],
+          subs: { active: "[ ]", wait: "[\"1\"]" },
+        },
+        {
+          title: "Worker B books again",
+          note: "B runs the same processor from the start: there is no check, so it books again: 'job 1 attempt 2: shipment booked'. The job completes. Measured: 2 shipments for SHP-240001.",
+          active: ["wait", "rescuer", "check", "effect", "ledger", "completed"],
+          edges: ["w-r", "r-c", "c-e", "e-l", "r-done"],
+          subs: { check: "✗ no check", ledger: "[SHP-240001, SHP-240001]", completed: "job 1 ✓" },
+        },
+      ],
+    },
+    {
+      title: "Idempotent processor",
+      path: "A: SET done:1 NX ✓ + book ✓ (one atomic step) → crash ✗ → stalled → B: SET done:1 NX ✗ exists → book ✗ skipped → completed → 1 shipment",
+      summary: "The job still runs twice; the effect happens once.",
+      subs: { ledger: "[ ]", done: "(absent)", active: "[ ]" },
+      steps: [
+        {
+          title: "Record and effect together",
+          note: "A's processor runs one Lua script: if SET ledger:done:1 1 NX succeeds, RPUSH ledger:shipments. Both writes happen or neither does: the stand-in for a database transaction that inserts the shipment with a unique key on job_id.",
+          code: "if redis.call('SET', KEYS[1], '1', 'NX') then redis.call('RPUSH', KEYS[2], ARGV[1]) return 1 end return 0",
+          active: ["victim", "active", "check", "done", "effect", "ledger"],
+          edges: ["v-a", "c-d", "c-e", "e-l"],
+          subs: { done: "✓ set", ledger: "[SHP-240001]", active: "[\"1\"]" },
+        },
+        {
+          title: "Same crash, same recovery",
+          note: "A is killed during the label upload; the stalled check moves job 1 back to wait. The queue behaves exactly as in the naive case.",
+          active: ["victim", "active", "wait"],
+          edges: ["a-w"],
+          subs: { victim: "✗ killed", wait: "[\"1\"]", active: "[ ]" },
+        },
+        {
+          title: "Second run skips the effect",
+          note: "B runs the script: SET NX fails because ledger:done:1 exists, so it returns 0 and does not append: 'job 1 attempt 2: already booked, side effect skipped'. B continues with the rest (the label upload) and completes. Measured: 1 shipment.",
+          active: ["wait", "rescuer", "check", "done", "completed"],
+          edges: ["w-r", "r-c", "c-d", "r-done"],
+          subs: { check: "✗ exists: skip", effect: "✗ not repeated", completed: "job 1 ✓" },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Pitfall>
+Checking "already booked?" and booking as **two separate steps** is not idempotent under concurrency: Session 2 showed a lost lock letting two workers run the same job **at the same time**, so both can pass the check before either books. The record and the effect must be one atomic operation (a database transaction with a unique key, or a Lua script), or the external API must accept your idempotency key and deduplicate itself.
+</Pitfall>
+
+## Where duplicates and losses come from in BullMQ
+
+| Cause | Duplicate run? | Lost job? | Where measured |
+|---|---|---|---|
+| Processor throws after a side effect, `attempts` > 1 | yes | no | Concept 1 |
+| Worker killed mid-job (stalled check returns it) | yes | no | Session 2, Concept 4 and this concept |
+| Lock lost to a blocked event loop | yes, concurrently | no | Session 2, Concept 3 |
+| `close(true)` during a deploy | yes | no | Session 2, Concept 4 |
+| Webhook duplicate arriving after completion | yes (simple dedup) | no | Concept 3 |
+| Job stalled more than `maxStalledCount` | no | ends in `failed` | Session 2, Concept 4 |
+| Redis crash or failover losing recent writes | yes or no | yes, possible | [Session 6 lab](/blogs/message-queues/bullmq/session-6-redis-underneath/lab) |
+| `add()` failing (OOM, network) and the producer not retrying | no | yes | Session 1, Concept 4 |
+
+## Making effects idempotent
+
+| Effect | Idempotency approach |
+|---|---|
+| Insert into your database | Unique constraint on `(job_id)` or `(order_id, action)`; `INSERT … ON CONFLICT DO NOTHING` in the same transaction as the business write |
+| Call an external API that supports keys | Send an idempotency key (order id + action); the provider returns the first result for repeats |
+| Call an API without keys (many marketplace APIs) | Read before write: fetch current state and only act if needed; record the attempt in your DB first, reconcile unknown outcomes |
+| Push stock levels | Send absolute values ("stock = 12"), never deltas ("−1"): repeating an absolute set is harmless |
+| Send a notification | Record "sent" with a unique key before or atomically with sending; accept a rare duplicate if the channel cannot deduplicate |
+
+## Real-world scenario: double stock deduction
+
+A brand's inventory service consumed order jobs and called the warehouse system's "reserve −1 unit" endpoint for each item. During a Redis maintenance window, workers lost their connection mid-job; their jobs stalled and were rerun after the reconnect. 1.8% of orders reserved stock twice, and the shop showed items as sold out that were still on the shelf, during a flash sale. The fix was to change the effect, not the queue: the job now sends "set reservation for order SHP-… to N units", an absolute and idempotent command keyed by order id, so a second run changes nothing.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Retries re-run the processor, side effects included |
+| Concept 3 | Deduplication at `add()` reduces duplicate jobs, not duplicate runs |
+| [Session 2, Concept 3](/blogs/message-queues/bullmq/session-2-workers/concept-3-locks-and-renewal) | The concurrent double run caused by a lost lock |
+| [Replication Session 7, Concept 5](/blogs/databases/replication/session-7-logical-replication-cdc/concept-5-delivery-and-outbox) | The outbox pattern: getting the job into the queue reliably from a database transaction |
+
+## Key takeaways
+
+1. BullMQ is at least once: when it cannot know whether a job finished, it runs it again.
+2. A crash between the side effect and `moveToFinished` repeated the booking: 2 shipments.
+3. Writing the effect and an idempotency record in one atomic step made the second run harmless: 1 shipment.
+4. The check and the effect must be atomic; a separate check fails when two workers run concurrently.
+5. Retries, stalls, lost locks, forced closes and late duplicates all cause repeat runs; Redis failures can also lose jobs.
+6. Exactly-once is a property of your effects, built with idempotency keys, unique constraints and absolute values.
+
+## Check questions
+
+1. Why can no queue guarantee that a side effect happens exactly once?
+2. In the naive run, at which moment would a crash have been harmless, and why?
+3. Why must the `SET NX` and the `RPUSH` be in one script rather than two commands?
+4. A marketplace API has no idempotency keys. How do you make "confirm shipment" safe to repeat?
+5. Why is "set stock to 12" safer than "decrease stock by 1" in a job?
+6. List three BullMQ situations that run a job twice and one that can lose it.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/bullmq/session-3-retries-and-failures/concept-4-at-least-once/answers">Worked answers to Q1–Q6</DeepDive>
