@@ -1,0 +1,173 @@
+---
+title: "Concept 3: MySQL prepared statements are optimized on every execution"
+description: "MySQL 8.4 has no plan cache. A server-side prepared statement is parsed once, but the optimizer runs again on every EXECUTE with the actual values. Measured on the same skewed orders: one prepared statement used the status index for 'refunded' (100 index reads, 0.19 ms) and the created_at index backwards for 'paid' (25 reads, 0.03 ms), and back again; each EXECUTE produced a fresh optimizer trace. Forcing PostgreSQL's generic plan shape on 'refunded' took 54.9 ms. A CREATE INDEX made the next EXECUTE re-prepare (Com_stmt_reprepare 0 → 1)."
+type: "concept"
+tags: ["query-execution", "planner", "plan-cache", "prepared-statements", "mysql"]
+status: "draft"
+sources:
+  - "https://dev.mysql.com/doc/refman/8.4/en/sql-prepared-statements.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/statement-caching.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-tracing.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/server-status-variables.html#statvar_Com_xxx"
+---
+
+<Tldr>
+MySQL does not cache execution plans. `PREPARE` parses the statement and does some value-independent rewriting once; **every `EXECUTE` runs the cost-based optimizer again** with the actual values. So the generic-plan trap of Concept 2 does not exist: in the lab the same prepared statement read **100** rows through the status index for `refunded` (0.19 ms) and **25** rows backwards through the `created_at` index for `paid` (0.03 ms), then went back to the status index for the next `refunded`. Each execution wrote its own optimizer trace (8,823 and 7,439 bytes). The plan PostgreSQL's generic plan would have run for `refunded`, forced with `FORCE INDEX`, took **54.9 ms**. The price is optimization on every call; what `PREPARE` saves is parsing and network round-trips. DDL on the table makes the next `EXECUTE` re-prepare automatically (`Com_stmt_reprepare` 0 → 1).
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Server-side prepared statement | `PREPARE stmt FROM '…?…'` (or the binary protocol's COM_STMT_PREPARE); `EXECUTE stmt USING @v` |
+| Optimizer trace | `SET optimizer_trace = 'enabled=on'`: a JSON record of what the optimizer considered for the last statement, in `information_schema.OPTIMIZER_TRACE` |
+| `Handler_read_next` / `Handler_read_prev` | Session counters: rows read forward / backward through an index |
+| Re-prepare | MySQL notices the table's metadata changed and prepares the statement again before executing (`Com_stmt_reprepare`) |
+| **✓ / ✗** | Plan chosen for this value / plan rejected for this value |
+
+## One statement, two plans
+
+Same `orders_m` as PostgreSQL in database `qe56` (built in the [lab](/blogs/databases/query-execution/session-5-plan-caching/lab)), with indexes on `status`, `created_at` and `merchant_id`. The handler counters below are session deltas around each `EXECUTE`.
+
+```sql
+PREPARE by_status FROM
+  'SELECT id, amount, created_at FROM orders_m WHERE status = ? ORDER BY created_at DESC LIMIT 10';
+SET @s = 'refunded'; EXECUTE by_status USING @s;
+SET @s = 'paid';     EXECUTE by_status USING @s;
+SET @s = 'refunded'; EXECUTE by_status USING @s;
+```
+
+<Flow
+  title="MySQL: the optimizer runs on every EXECUTE"
+  height={300}
+  nodes={[
+    { id: 'cli', label: 'EXECUTE by_status', sub: 'USING @s', x: 20, y: 20, w: 200 },
+    { id: 'ps', label: 'Prepared statement', sub: 'parsed once, no plan kept', x: 300, y: 20, w: 200 },
+    { id: 'opt', label: 'Optimizer', sub: 'runs with the value', x: 580, y: 20, w: 200 },
+    { id: 'sidx', label: 'status index', sub: 'ref + filesort', x: 20, y: 200, w: 200 },
+    { id: 'cidx', label: 'created_at index', sub: 'backward, stop at 10', x: 580, y: 200, w: 200 },
+    { id: 'res', label: 'Ten rows', sub: 'time and rows read', x: 300, y: 200, w: 200 },
+  ]}
+  edges={[
+    { id: 'cli-ps', from: 'cli', to: 'ps' },
+    { id: 'ps-opt', from: 'ps', to: 'opt' },
+    { id: 'opt-sidx', from: 'opt', to: 'sidx' },
+    { id: 'opt-cidx', from: 'opt', to: 'cidx' },
+    { id: 'sidx-res', from: 'sidx', to: 'res' },
+    { id: 'cidx-res', from: 'cidx', to: 'res' },
+  ]}
+  cases={[
+    {
+      title: "EXECUTE with 'refunded'",
+      path: 'optimizer estimates 100 rows → status index ✓ → 100 reads + sort → 0.19 ms',
+      summary: 'The rare value gets the plan that suits it.',
+      steps: [
+        {
+          title: 'Optimize with the value',
+          note: 'Optimizer trace (8,823 bytes): range analysis chose orders_m_status_idx; the ORDER BY check kept it ("plan_changed": false, "index_provides_order": false). EXPLAIN: ref, rows 100, Using filesort.',
+          code: "SET @s = 'refunded'; EXECUTE by_status USING @s;",
+          active: ['cli', 'ps', 'opt'],
+          edges: ['cli-ps', 'ps-opt'],
+          subs: { opt: 'estimate: 100 rows' },
+        },
+        {
+          title: 'Run it',
+          note: 'Handler_read_next +100: every refunded row read once, then sorted. EXPLAIN ANALYZE of the same query: 0.19 ms (0.18–0.38 over 3 runs).',
+          active: ['opt', 'sidx', 'res', 'cidx'],
+          edges: ['opt-sidx', 'sidx-res'],
+          subs: { sidx: '✓ 100 reads', cidx: '✗ not chosen', res: '✓ 0.19 ms' },
+        },
+      ],
+    },
+    {
+      title: "EXECUTE with 'paid'",
+      path: 'optimizer → created_at backward ✓ (plan_changed: true) → 25 reads → 0.03 ms',
+      summary: 'Same prepared statement, a different plan, chosen again from scratch.',
+      steps: [
+        {
+          title: 'Optimize again',
+          note: 'A new trace (7,439 bytes): "plan_changed": true, index orders_m_created_idx, "order_direction": "desc", "index_provides_order": true. EXPLAIN: index, Backward index scan, filtered 50%.',
+          code: "SET @s = 'paid'; EXECUTE by_status USING @s;",
+          active: ['cli', 'ps', 'opt'],
+          edges: ['cli-ps', 'ps-opt'],
+          subs: { opt: 'estimate: ~35% match' },
+        },
+        {
+          title: 'Run it, then refunded again',
+          note: 'Handler_read_prev +25 and no sort: 0.03 ms. The next EXECUTE with refunded went back to the status index (Handler_read_next +100). Nothing was cached between calls.',
+          active: ['opt', 'cidx', 'res', 'sidx'],
+          edges: ['opt-cidx', 'cidx-res'],
+          subs: { cidx: '✓ 25 reads', sidx: '✗ not chosen', res: '✓ 0.03 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Value | Plan chosen at this `EXECUTE` | Index rows read | Time (EXPLAIN ANALYZE, 3 runs) |
+|---|---|---|---|
+| refunded | status index, filesort | 100 (`Handler_read_next`) | 0.18–0.38 ms |
+| paid | created_at index backward | 25 (`Handler_read_prev`) | 0.03–0.05 ms |
+| refunded, forced to the created_at plan | `FORCE INDEX (orders_m_created_idx)` | 99,994 | **54.9 ms** |
+
+The last row is what a PostgreSQL generic plan does for this value (Concept 2). In MySQL you only get it if you force it.
+
+## What PREPARE does save, and what invalidates it
+
+| Step | Text query | Prepared statement |
+|---|---|---|
+| Send SQL text | every call | once, then only the values (binary protocol) |
+| Parse, resolve names | every call | once |
+| Value-independent rewrites (from the documentation) | every call | once |
+| Cost-based optimization (index choice, join order) | every call | **every call** |
+| Execute | every call | every call |
+
+Changing the table makes MySQL prepare the statement again on its own:
+
+```sql
+SHOW SESSION STATUS LIKE 'Com_stmt_reprepare';   -- 0
+CREATE INDEX orders_m_amount_idx ON orders_m (amount);
+EXECUTE by_status USING @s;
+SHOW SESSION STATUS LIKE 'Com_stmt_reprepare';   -- 1
+```
+
+<Pitfall>
+Many MySQL drivers do not use server-side prepared statements at all by default: they substitute the values into the SQL text on the client and send an ordinary query (Connector/J has `useServerPrepStmts=false` by default, from its documentation). Then "prepared statements" in the code save nothing on the server. This is harmless for plans, since MySQL optimizes every query anyway, but do not expect a throughput gain from them without checking the driver's setting.
+</Pitfall>
+
+## Real-world scenario: moving a query from PostgreSQL to MySQL
+
+A team runs the same seller-dashboard query on both engines. On PostgreSQL the brand store's dashboard is sometimes slow (Concept 2); on MySQL it never is. The difference is not the engine's speed but the plan policy:
+
+| | PostgreSQL | MySQL |
+|---|---|---|
+| Plans reused between executions | yes, generic plan after 5 calls if it looks cheap | no |
+| Risk with skewed values | a plan estimated for the average value | none from caching |
+| Cost per execution | low (plan reused) | optimizer every time |
+| Where to look | `pg_prepared_statements`, `EXPLAIN (GENERIC_PLAN)` | optimizer trace per execution |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | The PostgreSQL problem that MySQL's policy avoids |
+| Concept 5 | Which MySQL drivers really prepare on the server |
+| Session 1 | Reading `EXPLAIN ANALYZE` and the optimizer trace |
+
+## Key takeaways
+
+1. MySQL 8.4 keeps no execution plans; every `EXECUTE` of a prepared statement is optimized with its values.
+2. Measured: one statement used the status index for `refunded` (100 reads) and the `created_at` index for `paid` (25 reads), alternating per call.
+3. The plan a cached generic plan would run for `refunded` took 54.9 ms against 0.19 ms.
+4. `PREPARE` saves parsing and SQL text on the wire, not optimization.
+5. DDL triggers an automatic re-prepare (`Com_stmt_reprepare`).
+
+## Check questions
+
+1. How did you prove that MySQL chose a plan again for each `EXECUTE`?
+2. Why is the generic-plan problem from Concept 2 impossible in MySQL, and what does MySQL pay instead?
+3. What did forcing the `created_at` index on `refunded` show?
+4. What does a prepared statement save in MySQL? List the steps.
+5. After `CREATE INDEX`, what happens to an existing prepared statement, and which counter shows it?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-5-plan-caching/concept-3-mysql-prepared-statements/answers">Worked answers to Q1–Q5</DeepDive>

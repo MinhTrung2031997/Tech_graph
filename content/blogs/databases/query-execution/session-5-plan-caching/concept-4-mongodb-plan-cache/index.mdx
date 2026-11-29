@@ -1,0 +1,199 @@
+---
+title: "Concept 4: MongoDB's plan cache: shapes, works and replanning"
+description: "MongoDB caches the winning plan per query shape (filter fields, sort, projection; not the values, not the limit). An entry starts inactive, becomes active when a second run confirms it, and is evicted when the cached plan needs more than 10× the work it was cached with. Measured: 'paid' cached the created_at plan at 26 works; 'refunded' blew through 260 works and was replanned onto the status index; alternating the two values made every query plan from scratch, 0.35 ms per query instead of 0.20 ms."
+type: "concept"
+tags: ["query-execution", "planner", "plan-cache", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.mongodb.com/docs/manual/core/query-plans/"
+  - "https://www.mongodb.com/docs/manual/reference/operator/aggregation/planCacheStats/"
+  - "https://www.mongodb.com/docs/manual/reference/method/PlanCache.clear/"
+  - "https://www.mongodb.com/docs/manual/reference/database-profiler/"
+  - "https://www.mongodb.com/docs/manual/reference/command/setQuerySettings/"
+---
+
+<Tldr>
+MongoDB has no statistics: it picks a plan by **racing** the candidate plans for a short trial and keeping the one that produced results with the least work (Session 1). Racing on every query would be slow, so the winner is **cached per query shape**: the filter's fields and operators, the sort and the projection, but not the values and not the limit. In the lab, `find({status}).sort({created_at: -1}).limit(10)` cached the `created_at` plan after `'paid'` (**26 works**, inactive after the first run, active after the second). Then `'refunded'` ran the cached plan, which needed more than **260 works** (10 × 26), so MongoDB stopped it, **replanned** and chose the status index (100 keys). Unlike a PostgreSQL generic plan, the bad plan never ran to completion. The price shows up when values alternate: with `'paid'` and `'refunded'` interleaved, no query came from the cache and the average went from **0.20 ms to 0.35 ms**.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Query shape | Filter fields and operators, sort and projection; values are ignored (`planCacheShapeHash`) |
+| Multi-planner (trial) | Runs every candidate plan in round-robin until one returns a batch of results or finishes; the winner has the best "productivity" |
+| Works | Units of work one plan stage did (one index key, one document, one sort step) |
+| Inactive / active entry | An entry is created inactive with the winner's works; a later run that needs no more works makes it active, and only active entries are used |
+| Replanning | Running a cached plan with a budget of 10 × its works; if exceeded, the entry is evicted and the query is planned again |
+| **✓ / ✗** | Plan used / plan abandoned |
+
+## The lab
+
+Collection `qe56.orders_m` (see the [lab](/blogs/databases/query-execution/session-5-plan-caching/lab)): the 1,000,000 orders with 100 `refunded`, indexes `{status: 1}`, `{created_at: 1}`, `{merchant_id: 1}`. Entries are read with `$planCacheStats`, executions with the profiler on database `qe56` only:
+
+```js
+db.orders_m.find({ status: 'paid' }).sort({ created_at: -1 }).limit(10)
+db.orders_m.aggregate([{ $planCacheStats: {} }])        // isActive, works, cachedPlan
+db.setProfilingLevel(2)                                  // then read db.system.profile
+```
+
+<Flow
+  title="MongoDB: one query shape, the cache entry over six queries"
+  height={330}
+  nodes={[
+    { id: 'q', label: 'find(status = ?)', sub: 'sort created_at -1, limit 10', x: 20, y: 20, w: 200 },
+    { id: 'pc', label: 'Plan cache entry', sub: 'shape 13EA9FEB', x: 300, y: 20, w: 200 },
+    { id: 'mp', label: 'Multi-planner', sub: 'race the candidates', x: 580, y: 20, w: 200 },
+    { id: 'cr', label: 'created_at plan', sub: 'IXSCAN created_at, backward', x: 20, y: 230, w: 200 },
+    { id: 'st', label: 'status plan', sub: 'IXSCAN status + SORT', x: 300, y: 230, w: 200 },
+    { id: 'prof', label: 'Profiler record', sub: 'keys, replanned?', x: 580, y: 230, w: 200 },
+  ]}
+  edges={[
+    { id: 'q-pc', from: 'q', to: 'pc' },
+    { id: 'pc-mp', from: 'pc', to: 'mp' },
+    { id: 'pc-cr', from: 'pc', to: 'cr' },
+    { id: 'pc-st', from: 'pc', to: 'st' },
+    { id: 'mp-prof', from: 'mp', to: 'prof' },
+    { id: 'cr-st', from: 'cr', to: 'st', label: 'replan' },
+  ]}
+  cases={[
+    {
+      title: "'paid' three times: cache, activate, reuse",
+      path: 'no entry → race → created_at ✓ (26 works, inactive) → again: active → delivered: fromPlanCache',
+      summary: 'A plan is trusted only after a second run confirms it.',
+      steps: [
+        {
+          title: "Run 1: 'paid'",
+          note: 'No entry: the multi-planner races the created_at plan and the status plan. created_at returns 10 matches after 26 keys and wins. Entry created: isActive false, works 26.',
+          active: ['q', 'pc', 'mp', 'cr', 'prof'],
+          edges: ['q-pc', 'pc-mp', 'mp-prof'],
+          subs: { pc: 'inactive, works 26', cr: '✓ 26 keys' },
+        },
+        {
+          title: "Run 2: 'paid' again",
+          note: 'The entry is inactive, so the query is raced again; the winner needs no more than 26 works, so the entry becomes active.',
+          active: ['q', 'pc', 'mp', 'cr'],
+          edges: ['q-pc', 'pc-mp'],
+          subs: { pc: '✓ active, works 26' },
+        },
+        {
+          title: "Run 3: 'delivered'",
+          note: 'Same shape, different value: profiler shows fromPlanCache: true, IXSCAN created_at, 27 keys. No race.',
+          active: ['q', 'pc', 'cr', 'prof'],
+          edges: ['q-pc', 'pc-cr'],
+          subs: { prof: 'fromPlanCache, 27 keys' },
+        },
+      ],
+    },
+    {
+      title: "'refunded': the cached plan is stopped",
+      path: 'cached created_at plan ✗ (> 260 works) → replanned → status ✓ 100 keys → entry inactive',
+      summary: 'MongoDB runs the cached plan on a budget, so a plan that is wrong for this value is abandoned early.',
+      steps: [
+        {
+          title: 'Run the cached plan with a budget',
+          note: 'Budget 10 × 26 = 260 works. Walking created_at backwards for refunded finds nothing in the first 260 keys.',
+          active: ['q', 'pc', 'cr'],
+          edges: ['q-pc', 'pc-cr'],
+          subs: { cr: '✗ > 260 works' },
+        },
+        {
+          title: 'Replan',
+          note: 'Profiler: replanned: true, replanReason "cached plan was less efficient than expected: expected trial execution to take 26 works but it took at least 260 works". New winner: IXSCAN status, 100 keys, 100 documents. Under 1 ms.',
+          active: ['cr', 'st', 'mp', 'prof'],
+          edges: ['cr-st', 'mp-prof'],
+          subs: { st: '✓ 100 keys', prof: 'replanned: true' },
+        },
+        {
+          title: 'The entry after it',
+          note: 'Entry replaced: status plan, isActive false, works 52. A second refunded left it inactive with works 104 (the works value doubles when a run cannot confirm it). The next paid raced again, created_at won with 26 works and became the active entry again.',
+          active: ['pc', 'st', 'cr'],
+          edges: ['pc-st'],
+          subs: { pc: 'inactive, works 52 → 104' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What is one shape?
+
+Each query below ran once after `PlanCache.clear()`; the count is the number of entries in `$planCacheStats` afterwards.
+
+| Query variation | Entries | Same shape as the first? |
+|---|---|---|
+| `{status: 'paid'}`, sort `created_at: -1`, limit 10 | 1 | — |
+| same with `'shipped'` | 1 | yes: values do not count |
+| same with limit 20 | 1 | yes: limit does not count |
+| sort `created_at: 1` | 2 | no |
+| with projection `{amount: 1}` | 3 | no |
+| `status: {$in: [2 values]}` | 4 | no |
+| `status: {$in: [3 values]}` | 4 | yes, shares the 2-value `$in` entry |
+| `{status, merchant_id}` | 5 | no |
+
+## When values alternate
+
+2,000 queries per pattern after 20 warm-up queries, profiler on (the capped `system.profile` kept the last 510–538 of them, which the counts refer to); the times are runs 2 and 3 of 3:
+
+| Pattern | Time per query | Replanned | From the cache |
+|---|---|---|---|
+| all `'paid'` | 0.195–0.213 ms | 0 | all |
+| all `'refunded'` | 0.281–0.285 ms | 0 | all |
+| alternate 1:1 | **0.351–0.352 ms** | 264 of 527 | **0** |
+| one `'refunded'` in ten | 0.226–0.240 ms | 53 of 535 | 429 of 535 |
+| alternate 1:1, with an index `{status: 1, created_at: -1}` | **0.174–0.201 ms** | 0 | 524 of 524 (10 keys each) |
+
+With 1:1 alternation every `'refunded'` replans, which leaves an inactive entry, so every `'paid'` races the plans again: nothing is ever served from the cache. Each query still gets the right plan; it just pays for choosing it every time. With a compound index `{status: 1, created_at: -1}` one plan is best for both values (10 keys for either), so it wins every race, the entry stays active and nothing is replanned (three runs).
+
+<Pitfall>
+`explain()` does not use the plan cache: it always races the candidates and shows the winner for that value. A query that is slow in production because of a cached plan can look perfect in `explain()`. Look at the profiler or the slow-query log (`planSummary`, `fromPlanCache`, `replanned`, `replanReason`) and at `$planCacheStats` for the shape.
+</Pitfall>
+
+## Controlling it
+
+| Tool | What it does | Scope |
+|---|---|---|
+| `db.coll.getPlanCache().clear()` | drop all entries for the collection | measured here |
+| `PlanCache.clearPlansByQuery(shape)` | drop one shape | from the documentation |
+| `hint()` | skip the race, use this index | per query (Session 8) |
+| `setQuerySettings` (MongoDB 8.0) | pin allowed indexes for a shape, cluster-wide | Session 8; replaces index filters, which 8.0 deprecates (from the documentation) |
+| Index changes, restart | clear the cache for the collection | from the documentation |
+
+`$planCacheStats` reported `version: "1"` for these entries: the classic engine's cache. Queries that the slot-based engine runs (some `$group` and `$lookup` pipelines in 8.0) use a separate SBE plan cache, `version: "2"` (from the documentation; not exercised here).
+
+## Real-world scenario: the order search that got slower after a campaign
+
+An order-search page filters by `status` and sorts by date. During a refund campaign, refund lookups become 50% of traffic. Latency rises for all searches although every individual plan in `explain()` is optimal.
+
+| Finding | Evidence to look for |
+|---|---|
+| Plans flip between the status and created_at indexes | profiler: `replanned: true` with "expected … works but it took at least …" |
+| Nothing served from the cache | `fromPlanCache` absent on most records |
+| Fix | a `{status: 1, created_at: -1}` index makes one plan best for every value: measured, 0 replans and every query from the cache, 0.17–0.20 ms with values alternating |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Session 1 | How the multi-planner races candidate plans |
+| Concept 2 | PostgreSQL's generic plan has no budget and runs to completion |
+| Session 8 | `hint()` and `setQuerySettings` to pin a plan |
+
+## Key takeaways
+
+1. MongoDB caches one plan per query shape: filter fields and operators, sort, projection. Values and limit are not part of the shape.
+2. A new entry is inactive; a second run that needs no more works activates it.
+3. A cached plan runs on a budget of 10 × its works; when exceeded, MongoDB replans (measured: expected 26 works, stopped at 260).
+4. The protection costs planning time when values alternate: 0.35 ms vs 0.20 ms per query, with nothing served from the cache.
+5. `explain()` ignores the cache; diagnose with the profiler and `$planCacheStats`.
+
+## Check questions
+
+1. Which parts of a `find()` make up its plan cache shape? Which do not?
+2. Why did the entry stay inactive after the first `'paid'`, and what made it active?
+3. What exactly happened when `'refunded'` arrived? Quote the numbers from the replan reason.
+4. Why did 1:1 alternation result in zero queries served from the cache?
+5. Why can `explain()` show a fast plan for a query that is slow in production?
+6. Name a change that makes one plan right for both values, and why it stops the flipping.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-5-plan-caching/concept-4-mongodb-plan-cache/answers">Worked answers to Q1–Q6</DeepDive>

@@ -1,0 +1,241 @@
+---
+title: "Lab and session quiz: Plan caching"
+description: "Build a skewed copy of the orders table in PostgreSQL, MySQL and MongoDB, then watch plan caching happen: PostgreSQL's five custom plans and the switch to a generic plan, the generic plan that is 200× slower for a rare value, MySQL re-optimizing every EXECUTE, MongoDB's plan cache entries, replanning and flipping, and the cost of planning measured with pgbench."
+type: "how-to"
+tags: ["query-execution", "plan-cache", "prepared-statements", "postgresql", "mysql", "mongodb", "lab"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/sql-prepare.html"
+  - "https://www.postgresql.org/docs/17/view-pg-prepared-statements.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/sql-prepared-statements.html"
+  - "https://www.mongodb.com/docs/manual/reference/operator/aggregation/planCacheStats/"
+---
+
+<Tldr>
+Uses the containers and the database `qe` from the [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) (`orders` with 1,000,000 rows in each engine). This lab adds one table or collection, `orders_m`: the same orders plus a skewed `merchant_id` (merchant 1 owns about half of all orders) and 100 orders with the rare status `refunded`. Quoted results come from database `qe56` on one laptop with other databases busy on the same servers; expect your times to differ, and compare ratios. Plan **costs** also differ slightly between runs because `ANALYZE` samples rows at random.
+</Tldr>
+
+## Setup
+
+```bash
+alias qpg='docker exec -it idx-pg psql -U postgres -d qe'
+alias qmy='docker exec -it idx-mysql mysql -uroot -plab qe'
+alias qmg='docker exec -it idx-mongo mongosh --quiet qe'
+```
+
+**PostgreSQL** (about 15 s):
+
+```sql
+-- Session 5: orders plus a skewed merchant_id and 100 'refunded' orders.
+DROP TABLE IF EXISTS orders_m;
+CREATE TABLE orders_m AS
+SELECT o.*,
+       CASE WHEN (hashint4(o.id::int * 11) & 1) = 0 THEN 1                -- merchant 1: about half of all orders
+            ELSE 2 + (hashint4(o.id::int * 13) & 2147483647) % 10000 END  -- merchants 2..10001: about 50 each
+         AS merchant_id
+FROM orders o;
+UPDATE orders_m SET status = 'refunded' WHERE id % 10000 = 7;   -- 100 rare rows, spread over time
+ALTER TABLE orders_m ADD PRIMARY KEY (id);
+CREATE INDEX orders_m_merchant_idx ON orders_m (merchant_id);
+CREATE INDEX orders_m_created_idx  ON orders_m (created_at);
+CREATE INDEX orders_m_status_idx   ON orders_m (status);
+VACUUM ANALYZE orders_m;
+```
+
+**MySQL**:
+
+```sql
+DROP TABLE IF EXISTS orders_m;
+CREATE TABLE orders_m (
+  id BIGINT NOT NULL PRIMARY KEY, customer_id INT NOT NULL, status VARCHAR(10) NOT NULL, channel VARCHAR(5) NOT NULL,
+  sku VARCHAR(10) NOT NULL, amount DECIMAL(10,2) NOT NULL, created_at DATETIME NOT NULL, merchant_id INT NOT NULL
+) ENGINE = InnoDB;
+INSERT INTO orders_m
+SELECT o.*, IF(CRC32(o.id * 11) % 2 = 0, 1, 2 + CRC32(o.id * 13) % 10000) FROM orders o;
+UPDATE orders_m SET status = 'refunded' WHERE id % 10000 = 7;
+CREATE INDEX orders_m_status_idx ON orders_m (status);
+CREATE INDEX orders_m_created_idx ON orders_m (created_at);
+CREATE INDEX orders_m_merchant_idx ON orders_m (merchant_id);
+ANALYZE TABLE orders_m;
+```
+
+**MongoDB**:
+
+```js
+// Session 5 collection: orders + skewed merchant_id (even _id → merchant 1) + 100 'refunded'.
+db.orders_m.drop();
+db.orders.aggregate([
+  { $set: {
+      merchant_id: { $cond: [ { $eq: [ { $mod: [ { $toLong: { $multiply: ['$_id', 7919] } }, 2 ] }, 0 ] }, 1,
+                              { $add: [ 2, { $mod: [ { $multiply: ['$_id', 104729] }, 10000 ] } ] } ] },
+      status: { $cond: [ { $eq: [ { $mod: ['$_id', 10000] }, 7 ] }, 'refunded', '$status' ] } } },
+  { $out: 'orders_m' }
+]);
+db.orders_m.createIndex({ status: 1 });
+db.orders_m.createIndex({ created_at: 1 });
+db.orders_m.createIndex({ merchant_id: 1 });
+```
+
+Check: merchant 1 owns 501,333 orders in PostgreSQL, 500,071 in MySQL and exactly 500,000 in MongoDB (each engine hashes the id differently), and each has 100 `refunded` orders.
+
+## Exercise 1: five custom plans, then the switch (Concept 1)
+
+```sql
+-- qpg
+PREPARE by_status(text) AS
+  SELECT id, amount, created_at FROM orders_m WHERE status = $1 ORDER BY created_at DESC LIMIT 10;
+EXPLAIN (ANALYZE) EXECUTE by_status('refunded');     -- custom 1
+EXECUTE by_status('paid');                            -- custom 2
+EXECUTE by_status('delivered');                       -- custom 3
+EXECUTE by_status('pending');                         -- custom 4
+EXECUTE by_status('paid');                            -- custom 5
+SELECT name, generic_plans, custom_plans FROM pg_prepared_statements;
+EXPLAIN (ANALYZE) EXECUTE by_status('paid');          -- 6th call
+SELECT name, generic_plans, custom_plans FROM pg_prepared_statements;
+EXPLAIN (GENERIC_PLAN) SELECT id, amount, created_at FROM orders_m WHERE status = $1 ORDER BY created_at DESC LIMIT 10;
+```
+
+Lab: call 1 used the status index (cost 497.74 in the first build, 253.51 in the second); calls 2–5 the `created_at` index backwards (1.57–2.35); after call 5 `0 | 5`; call 6 ran the generic plan (cost 2.80, 166,667 estimated rows) and the counters were `1 | 5`. Now compute the comparison: average of the five custom costs plus 5.0, against 2.80.
+
+Then repeat with the merchant query and five small merchants:
+
+```sql
+PREPARE latest(int) AS
+  SELECT id, amount, created_at FROM orders_m WHERE merchant_id = $1 ORDER BY created_at DESC LIMIT 10;
+EXECUTE latest(5); EXECUTE latest(6); EXECUTE latest(7); EXECUTE latest(8); EXECUTE latest(9); EXECUTE latest(10);
+SELECT name, generic_plans, custom_plans FROM pg_prepared_statements WHERE name = 'latest';
+```
+
+Lab: `0 | 6`: the generic plan (cost 434.20) never beat the custom ones (219.85).
+
+## Exercise 2: the generic plan for a rare and a huge value (Concept 2)
+
+```sql
+-- qpg, in the session from Exercise 1 (by_status is now generic)
+EXPLAIN (ANALYZE) EXECUTE by_status('refunded');
+SET plan_cache_mode = force_custom_plan;
+EXPLAIN (ANALYZE) EXECUTE by_status('refunded');
+SET plan_cache_mode = force_generic_plan;
+EXPLAIN (ANALYZE) EXECUTE latest(1);
+SET plan_cache_mode = force_custom_plan;
+EXPLAIN (ANALYZE) EXECUTE latest(1);
+RESET plan_cache_mode;
+```
+
+Run each `EXPLAIN` five times and keep the median. Lab: `refunded` generic 4.4 ms (Rows Removed by Filter: 99,984) vs custom 0.022 ms; merchant 1 generic 53 ms (bitmap scan of 501,333 rows, 11,112 heap blocks) vs custom 0.010 ms (24 rows read backwards through `created_at`).
+
+**b. The index that fixes it, and why it does not at first.**
+
+```sql
+CREATE INDEX orders_m_status_created_idx ON orders_m (status, created_at);
+EXPLAIN (GENERIC_PLAN) SELECT id, amount, created_at FROM orders_m WHERE status = $1 ORDER BY created_at DESC LIMIT 10;
+BEGIN;
+DROP INDEX orders_m_created_idx;
+EXPLAIN (GENERIC_PLAN) SELECT id, amount, created_at FROM orders_m WHERE status = $1 ORDER BY created_at DESC LIMIT 10;
+ROLLBACK;
+DROP INDEX orders_m_status_created_idx;
+```
+
+Lab: with both indexes the generic plan stays on `created_at` (2.80 < 3.32); with only the composite index it uses `Index Cond: (status = $1)` and every value runs in 0.008–0.034 ms.
+
+## Exercise 3: what planning costs (Concept 1, Concept 5)
+
+In a shell (`pgbench` is in the PostgreSQL image):
+
+```bash
+docker exec -it idx-pg sh
+cat > /tmp/pk.sql <<'EOF'
+\set id random(1, 1000000)
+SELECT id, amount, status FROM orders_m WHERE id = :id;
+EOF
+for m in simple extended prepared; do pgbench -n -U postgres -d qe -f /tmp/pk.sql -M $m -c 1 -T 5 | grep ^tps; done
+PGOPTIONS='-c plan_cache_mode=force_custom_plan' pgbench -n -U postgres -d qe -f /tmp/pk.sql -M prepared -c 1 -T 5 | grep ^tps
+```
+
+Repeat three times and take medians. Lab: simple 67,248, extended 57,438, prepared 113,738, prepared with forced custom plans 75,342 per second.
+
+**b. Invalidation.**
+
+```sql
+-- qpg
+SET plan_cache_mode = force_generic_plan;
+PREPARE by_cust(int) AS SELECT count(*) FROM orders_m WHERE customer_id = $1;
+EXPLAIN (ANALYZE) EXECUTE by_cust(42);
+CREATE INDEX orders_m_customer_idx ON orders_m (customer_id);
+EXPLAIN (ANALYZE) EXECUTE by_cust(42);
+DROP INDEX orders_m_customer_idx;
+RESET plan_cache_mode;
+```
+
+Lab: Parallel Seq Scan 78.9 ms, then Index Only Scan 0.032 ms with Planning Time 0.159 ms: re-planned without a new `PREPARE`.
+
+**c. Per-connection statements.** In a second `qpg` session run `EXECUTE by_status('paid');` and `PREPARE s1 AS SELECT 1;` twice. Lab: `prepared statement "by_status" does not exist`, then `prepared statement "s1" already exists`.
+
+## Exercise 4: MySQL optimizes every EXECUTE (Concept 3)
+
+```sql
+-- qmy
+PREPARE by_status FROM
+  'SELECT id, amount, created_at FROM orders_m WHERE status = ? ORDER BY created_at DESC LIMIT 10';
+SET optimizer_trace = 'enabled=on', optimizer_trace_max_mem_size = 1000000;
+SET @s = 'refunded'; EXECUTE by_status USING @s;
+SELECT JSON_EXTRACT(TRACE, '$**.reconsidering_access_paths_for_index_ordering.index_order_summary'), LENGTH(TRACE)
+FROM information_schema.OPTIMIZER_TRACE;
+SET @s = 'paid'; EXECUTE by_status USING @s;
+SELECT JSON_EXTRACT(TRACE, '$**.reconsidering_access_paths_for_index_ordering.index_order_summary'), LENGTH(TRACE)
+FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace = 'enabled=off';
+SHOW SESSION STATUS LIKE 'Com_stmt_reprepare';
+CREATE INDEX orders_m_amount_idx ON orders_m (amount);
+EXECUTE by_status USING @s;
+SHOW SESSION STATUS LIKE 'Com_stmt_reprepare';
+DROP INDEX orders_m_amount_idx ON orders_m;
+```
+
+Lab: `refunded` kept `orders_m_status_idx` ("plan_changed": false, trace 8,823 bytes); `paid` switched to `orders_m_created_idx`, "order_direction": "desc" ("plan_changed": true, 7,439 bytes); `Com_stmt_reprepare` went 0 → 1. Optional: compare `SHOW SESSION STATUS LIKE 'Handler_read%'` before and after each `EXECUTE` (lab: `Handler_read_next` +100 for refunded, `Handler_read_prev` +25 for paid), and run `EXPLAIN ANALYZE … FORCE INDEX (orders_m_created_idx) WHERE status = 'refunded' …` (lab: 54.9 ms, 99,994 rows).
+
+## Exercise 5: MongoDB's plan cache (Concept 4)
+
+```js
+// qmg
+const c = db.orders_m;
+c.getPlanCache().clear();
+const q = s => c.find({ status: s }).sort({ created_at: -1 }).limit(10).toArray();
+const show = () => c.aggregate([{ $planCacheStats: {} }]).toArray()
+  .forEach(e => print(e.planCacheShapeHash, 'active', e.isActive, 'works', e.works, JSON.stringify(e.cachedPlan).match(/"indexName":"[^"]+"/)[0]));
+db.setProfilingLevel(2);
+q('paid'); show(); q('paid'); show(); q('delivered'); show();
+q('refunded'); show(); q('refunded'); show(); q('paid'); show();
+db.setProfilingLevel(0);
+db.system.profile.find({ ns: 'qe.orders_m', op: 'query' },
+  { 'command.filter': 1, planSummary: 1, keysExamined: 1, fromPlanCache: 1, replanned: 1, replanReason: 1 }).sort({ ts: 1 });
+```
+
+Lab: inactive works 26 → active → `fromPlanCache` for delivered (27 keys) → `replanned: true`, "expected trial execution to take 26 works but it took at least 260 works", status index, 100 keys → inactive works 52, then 104 → created_at active again with 26.
+
+**b. Flipping.** Time 2,000 queries with only `'paid'` and with `'paid'`/`'refunded'` alternating (`q(i % 2 ? 'refunded' : 'paid')`), clearing the plan cache first. Lab: 0.20 ms vs 0.35 ms per query, 264 replans in 527 profiled queries, none from the cache. Then `c.createIndex({ status: 1, created_at: -1 })` and repeat the alternating run: 0.17–0.20 ms, 0 replans, every query from the cache. Drop the index after (`c.dropIndex({ status: 1, created_at: -1 })`) and `db.system.profile.drop()`.
+
+## Clean up
+
+```sql
+-- qpg and qmy
+DEALLOCATE ALL;            -- PostgreSQL
+DROP TABLE orders_m;       -- both, if you do not need it for later sessions
+```
+
+```js
+db.orders_m.drop()         // qmg
+```
+
+## Session quiz
+
+1. A PostgreSQL prepared statement has run four times. What will the fifth and the sixth execution do?
+2. Why can one expensive value among the first five executions make PostgreSQL choose a generic plan?
+3. A dashboard query is fast for every seller except the biggest one, and only on long-lived connections. What is your first hypothesis and how do you confirm it?
+4. Why did adding `(status, created_at)` not change the PostgreSQL generic plan until `(created_at)` was gone?
+5. What does a MySQL prepared statement save, and why can't it suffer from a stale generic plan?
+6. What is a MongoDB query shape, and which differences in a `find()` create a new plan cache entry?
+7. Explain how MongoDB limited the damage of a cached plan that was wrong for `'refunded'`, and what that protection costs when values alternate.
+8. Your service moves behind a transaction pooler and fails with "prepared statement does not exist". Give two fixes and what each costs.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-5-plan-caching/lab/answers">Answers to the session quiz</DeepDive>

@@ -1,0 +1,145 @@
+---
+title: "Concept 5: Drivers, ORMs and poolers decide what gets cached"
+description: "Whether a query is planned every time or reuses a cached plan is usually decided by the driver, not by your SQL. Measured with pgbench: unnamed statements (what most drivers send by default) ran 57,438 lookups per second, named prepared statements 113,738. Prepared statements belong to one connection: on another one EXECUTE fails with 'prepared statement does not exist', and re-preparing on a pooled connection fails with 'already exists'. Driver thresholds, ORM defaults and pooler settings, from their documentation."
+type: "concept"
+tags: ["query-execution", "plan-cache", "drivers", "orm", "pgbouncer", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/protocol-flow.html#PROTOCOL-FLOW-EXT-QUERY"
+  - "https://jdbc.postgresql.org/documentation/server-prepare/"
+  - "https://www.psycopg.org/psycopg3/docs/advanced/prepare.html"
+  - "https://node-postgres.com/features/queries#prepared-statements"
+  - "https://www.pgbouncer.org/config.html#max_prepared_statements"
+  - "https://dev.mysql.com/doc/connector-j/en/connector-j-connp-props-prepared-statements.html"
+  - "https://hexdocs.pm/postgrex/Postgrex.html#start_link/1"
+---
+
+<Tldr>
+Your code says `query(sql, params)`; the driver decides whether the server sees a text query, an **unnamed** statement (parsed and planned every time) or a **named prepared** statement (parsed once, plan reusable after five calls, Concept 1). Measured with `pgbench` on a primary-key lookup: unnamed **57,438** per second, named **113,738**. Named statements live in **one connection**: on another connection `EXECUTE` failed with `prepared statement "by_status" does not exist`, and preparing the same name twice failed with `prepared statement "s1" already exists`. Those two errors are what a transaction-mode connection pooler produces when it hands a session's prepared statements to a different server connection. The defaults of common drivers and poolers, from their documentation, are in the table below; check yours before tuning plans.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Simple protocol | SQL text with values inlined; parsed and planned every time |
+| Extended protocol, unnamed statement | Parse/Bind/Execute with parameters, statement name `""`: replaced on the next Parse, so planned every time |
+| Named prepared statement | Parse with a name, then Bind/Execute many times; the plan can be reused (Concept 1) |
+| Prepare threshold | Driver setting: switch a statement to a named server-side statement after it was used N times |
+| Transaction pooling | A pooler (PgBouncer, RDS Proxy) gives each transaction any free server connection; session state does not follow the client |
+| **✓ / ✗** | Works / fails |
+
+## Three ways the same call reaches PostgreSQL
+
+<Flow
+  title="PostgreSQL: what the driver sends for query(sql, [42])"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Application', sub: "query(sql, [42])", x: 20, y: 20, w: 200 },
+    { id: 'drv', label: 'Driver', sub: 'chooses the protocol', x: 300, y: 20, w: 200 },
+    { id: 'srv', label: 'PostgreSQL backend', sub: 'one per connection', x: 580, y: 20, w: 200 },
+    { id: 'txt', label: 'Text query', sub: 'parse + plan each call', x: 20, y: 200, w: 200 },
+    { id: 'unn', label: 'Unnamed statement', sub: 'parse + plan each call', x: 300, y: 200, w: 200 },
+    { id: 'nam', label: 'Named statement', sub: 'parse once, plan reused', x: 580, y: 200, w: 200 },
+  ]}
+  edges={[
+    { id: 'app-drv', from: 'app', to: 'drv' },
+    { id: 'drv-txt', from: 'drv', to: 'txt' },
+    { id: 'drv-unn', from: 'drv', to: 'unn' },
+    { id: 'drv-nam', from: 'drv', to: 'nam' },
+    { id: 'nam-srv', from: 'nam', to: 'srv' },
+  ]}
+  cases={[
+    {
+      title: 'Default of most drivers: unnamed',
+      path: 'driver → unnamed statement ✓ safe everywhere → planned every call → 57,438 lookups/s',
+      summary: 'Correct, pooler-safe, and pays for planning on every call.',
+      steps: [
+        {
+          title: 'Parse, Bind, Execute with name ""',
+          note: 'pgbench -M extended sends exactly this. Measured: 57,438 primary-key lookups per second (median of 3, one client), a bit below simple text queries (67,248).',
+          active: ['app', 'drv', 'unn'],
+          edges: ['app-drv', 'drv-unn'],
+          subs: { unn: '✓ 57,438 / s' },
+        },
+      ],
+    },
+    {
+      title: 'Named statements',
+      path: 'driver → named statement ✓ plan reused → 113,738 lookups/s, but tied to one backend',
+      summary: 'About twice the rate for tiny queries; the statement exists only in that connection.',
+      steps: [
+        {
+          title: 'Prepared once per connection',
+          note: 'pgbench -M prepared: 113,738 per second. The statement and its cached plan live in that backend process.',
+          active: ['app', 'drv', 'nam', 'srv'],
+          edges: ['app-drv', 'drv-nam', 'nam-srv'],
+          subs: { nam: '✓ 113,738 / s' },
+        },
+        {
+          title: 'Executed on another connection',
+          note: "psql on a second connection: EXECUTE by_status('paid') → ERROR: prepared statement \"by_status\" does not exist. Preparing a name that already exists: ERROR: prepared statement \"s1\" already exists. DISCARD ALL removes them all (pg_prepared_statements count 0).",
+          active: ['drv', 'srv', 'nam', 'txt'],
+          edges: ['nam-srv', 'drv-txt'],
+          subs: { srv: '✗ elsewhere: does not exist', txt: 'always safe, never cached' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What common clients do, from their documentation
+
+| Client | Default | How plan reuse starts | Notes |
+|---|---|---|---|
+| PgJDBC (Java) | unnamed | `prepareThreshold = 5`: the same `PreparedStatement` object becomes a named server statement on its 5th execution | then PostgreSQL needs 5 more custom plans before considering a generic one |
+| psycopg 3 (Python) | unnamed | `prepare_threshold = 5` per connection; `prepare=True` per query | `prepare_threshold = None` disables it, for transaction poolers |
+| node-postgres | unnamed | only queries given a `name` are prepared, once per connection | |
+| Postgrex / Ecto (Elixir) | named, cached per connection | `prepare: :unnamed` turns it off | the usual setting behind PgBouncer before 1.21 |
+| Rails ActiveRecord (PostgreSQL) | `prepared_statements: true` | named statements per connection | set `false` behind transaction pooling without prepared-statement support |
+| MySQL Connector/J | `useServerPrepStmts=false` | client-side: values inlined into text | MySQL optimizes every execution anyway (Concept 3) |
+| MongoDB drivers | no client-side plan state | the server's plan cache is per shape, shared by all connections (Concept 4) | nothing to configure in the driver |
+
+## Poolers
+
+A **session** pooler gives a client one server connection for the whole session, so named statements work. A **transaction** pooler may run each transaction on a different server connection, which produces the two errors above. PgBouncer 1.21 and later track protocol-level prepared statements in transaction mode when `max_prepared_statements` is above 0 (from the PgBouncer documentation; PgBouncer was not part of this lab). SQL-level `PREPARE`/`EXECUTE` statements are not tracked, only the protocol messages drivers send.
+
+<Pitfall>
+Turning prepared statements off to fix pooler errors silently gives up the plan reuse that Concept 1 measured at nearly 2× for tiny queries. Turning them on to gain speed silently exposes skewed queries to generic plans (Concept 2). Make the choice per workload, and when statements are named, check the skewed ones with `EXPLAIN (GENERIC_PLAN)`.
+</Pitfall>
+
+## Real-world scenario: moving an Elixir service behind PgBouncer
+
+An order service built with Ecto moves from direct connections to PgBouncer in transaction mode to cut connection count. Within minutes, logs show `prepared statement "ecto_123" does not exist`.
+
+| Option | Effect |
+|---|---|
+| `prepare: :unnamed` in the Repo config | errors stop; every query planned every call (here: 57,438 vs 113,738 lookups per second) |
+| PgBouncer 1.21+ with `max_prepared_statements` | named statements keep working through the pooler (from the documentation) |
+| Session pooling for this service | statements work; fewer connections saved |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | What a named statement saves: 67,248 → 113,738 per second |
+| Concept 2 | What a named statement risks with skewed values |
+| Concept 3 | Why MySQL's driver default barely matters for plans |
+
+## Key takeaways
+
+1. The driver, not the SQL, decides between text queries, unnamed statements and named prepared statements.
+2. Measured: unnamed 57,438, named 113,738 primary-key lookups per second.
+3. Named statements belong to one connection; on another the error is "does not exist", re-preparing gives "already exists".
+4. Transaction poolers break per-connection statements unless they track them (PgBouncer 1.21+ with `max_prepared_statements`, from the documentation).
+5. MongoDB drivers hold no plan state; MySQL optimizes every execution whatever the driver does.
+
+## Check questions
+
+1. What does an unnamed statement save compared with a text query, and what does it not save?
+2. With PgJDBC defaults, on which execution can a statement first run a PostgreSQL generic plan?
+3. Explain both errors from the lab and when a pooler produces them.
+4. A team disables prepared statements to run behind a transaction pooler. What do they lose, by this page's numbers?
+5. Why is there nothing to configure for plan caching in a MongoDB driver?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-5-plan-caching/concept-5-drivers-and-orms/answers">Worked answers to Q1–Q5</DeepDive>
