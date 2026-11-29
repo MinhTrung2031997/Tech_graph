@@ -1,0 +1,294 @@
+---
+title: "Concept 4: MongoDB's 100 MB limit, allowDiskUse and $group spills"
+description: "MongoDB gives a blocking sort and a $group 100 MB of memory each (104,857,600 bytes, a server parameter, not a per-query setting). Sorting 1M whole orders needs 156,376,666 bytes: with allowDiskUse(false) it fails with error 292 'Sort exceeded memory limit of 104857600 bytes, but did not opt in to external sorting.'; with the 8.0 default (allowDiskUseByDefault true) it spills twice. Projecting three fields first brought it to 78,960,000 bytes, in memory, and made it work without disk use, but not faster (613 vs 609 ms, median of 5); limit(10) sorted 1,528 bytes in 128 ms. $group with $push of whole documents spilled 132,576,666 bytes (1,033 ms vs 244 ms for a $sum) and failed without allowDiskUse."
+type: "concept"
+tags: ["query-execution", "mongodb", "sort", "allowDiskUse", "aggregation", "memory"]
+status: "draft"
+sources:
+  - "https://www.mongodb.com/docs/manual/reference/method/cursor.allowDiskUse/"
+  - "https://www.mongodb.com/docs/manual/reference/parameters/#mongodb-parameter-param.allowDiskUseByDefault"
+  - "https://www.mongodb.com/docs/manual/reference/operator/aggregation/sort/#sort-memory-limit"
+  - "https://www.mongodb.com/docs/manual/reference/operator/aggregation/group/#-group-and-memory-restrictions"
+  - "https://www.mongodb.com/docs/manual/reference/explain-results/"
+---
+
+<Tldr>
+MongoDB has no `work_mem`. A **blocking sort** (a `SORT` stage that is not served by an index) and a **`$group`** may each use **100 MB** (104,857,600 bytes, server parameters `internalQueryMaxBlockingSortMemoryUsageBytes` and `internalDocumentSourceGroupMaxMemoryBytes`), and you cannot raise that per query. Beyond it the stage either **spills to disk**, if the operation is allowed to (`allowDiskUse`; `allowDiskUseByDefault` is `true` on this server, the default since the parameter appeared in MongoDB 6.0 according to the documentation), or fails with error **292**: `Sort exceeded memory limit of 104857600 bytes, but did not opt in to external sorting.` Sorting all 1,000,000 orders needs 156,376,666 bytes: it spilled twice, 613 ms (median of 5). Projecting three fields **before** the sort cut it to 78,960,000 bytes, in memory: it then works even with `allowDiskUse(false)`, but it was not faster (609 ms), so the spill itself cost nothing measurable. `limit(10)` sorted only 1,528 bytes. A `$group` that `$push`es whole documents spilled 132,576,666 bytes (1,033 ms, against 244 ms for a `$sum`) and failed with `allowDiskUse: false`.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Blocking sort | A `SORT` stage that must read all its input before returning the first document, because no index gives the order |
+| 100 MB limit | 104,857,600 bytes per blocking sort and per `$group`; server-wide parameters, read with `getParameter`, not changed in this lab |
+| `allowDiskUse` | Per-operation permission to spill: `find().allowDiskUse(true/false)`, `aggregate(p, { allowDiskUse })` |
+| `allowDiskUseByDefault` | Server parameter: the default when an operation does not say; `true` on this 8.0 server |
+| `usedDisk`, `spills` | Explain fields: whether a stage wrote to disk, and how many times |
+| `totalDataSizeSorted` | Bytes the SORT stage accounted for, the number compared with the limit |
+| `spilledBytes`, `spilledRecords` | `$group` explain fields (slot-based engine): bytes and records written to disk |
+| Top-k sort | `sort()` with `limit(k)`: the SORT stage keeps k documents (`limitAmount` in explain) |
+| **✓ / ✗** | Fits in 100 MB / over 100 MB (spills, or fails) |
+
+## The lab
+
+Database `qe56` in `idx-mongo` (setup in the [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab)): `orders` has 1,000,000 documents (124,376,666 bytes of BSON, 124 bytes on average) and only the `_id` index, so every sort on `amount` is a blocking sort. The server's settings, read-only:
+
+```js
+db.adminCommand({ getParameter: 1, allowDiskUseByDefault: 1,
+  internalQueryMaxBlockingSortMemoryUsageBytes: 1, internalDocumentSourceGroupMaxMemoryBytes: 1 })
+// { allowDiskUseByDefault: true, internalDocumentSourceGroupMaxMemoryBytes: Long('104857600'),
+//   internalQueryMaxBlockingSortMemoryUsageBytes: 104857600, ok: 1 }
+```
+
+Times are `executionStats.executionTimeMillis` from `explain("executionStats")`, which runs the query on the server without sending documents, median of 5.
+
+## The blocking sort
+
+<Flow
+  title="MongoDB: find().sort({ amount: 1 }) on 1,000,000 orders"
+  height={340}
+  nodes={[
+    { id: 'q', label: 'find().sort()', sub: 'sort on amount', x: 20, y: 20, w: 180 },
+    { id: 'plan', label: 'Query planner', sub: 'no index on amount', x: 290, y: 20, w: 220 },
+    { id: 'scan', label: 'COLLSCAN', sub: '1,000,000 documents', x: 580, y: 20, w: 200 },
+    { id: 'topk', label: 'Top-k sort', sub: 'with limit(k)', x: 20, y: 150, w: 180 },
+    { id: 'err', label: 'Error 292', sub: 'no disk use allowed', x: 290, y: 150, w: 220 },
+    { id: 'mem', label: 'SORT memory', sub: 'limit 104,857,600 bytes', x: 580, y: 150, w: 200 },
+    { id: 'out', label: 'Results', sub: 'sorted documents', x: 20, y: 280, w: 180 },
+    { id: 'merge', label: 'Merge from disk', sub: 'sorted spill runs', x: 290, y: 280, w: 220 },
+    { id: 'spill', label: 'Spill files', sub: 'dbPath/_tmp', x: 580, y: 280, w: 200 },
+  ]}
+  edges={[
+    { id: 'q-plan', from: 'q', to: 'plan' },
+    { id: 'plan-scan', from: 'plan', to: 'scan' },
+    { id: 'scan-mem', from: 'scan', to: 'mem' },
+    { id: 'scan-topk', from: 'scan', to: 'topk', quiet: true },
+    { id: 'topk-out', from: 'topk', to: 'out', quiet: true },
+    { id: 'mem-err', from: 'mem', to: 'err', label: 'limit' },
+    { id: 'mem-out', from: 'mem', to: 'out', quiet: true },
+    { id: 'mem-spill', from: 'mem', to: 'spill', label: 'spill' },
+    { id: 'spill-merge', from: 'spill', to: 'merge' },
+    { id: 'merge-out', from: 'merge', to: 'out' },
+  ]}
+  cases={[
+    {
+      title: 'Three fields projected: fits',
+      path: 'COLLSCAN → projection → SORT memory ✓ 78,960,000 bytes → no disk → 609 ms',
+      summary: 'The planner put the projection below the sort, so only three fields are sorted.',
+      steps: [
+        {
+          title: 'Plan',
+          note: 'Winning plan: SORT ← PROJECTION_SIMPLE ← COLLSCAN. The projection runs before the sort, so each sorted document holds _id, customer_id and amount only.',
+          code: "db.orders.find({}, { _id: 1, customer_id: 1, amount: 1 }).sort({ amount: 1 }).allowDiskUse(false)",
+          active: ['q', 'plan', 'scan'],
+          edges: ['q-plan', 'plan-scan'],
+          subs: { plan: 'SORT over projection' },
+        },
+        {
+          title: 'Sort in memory',
+          note: 'totalDataSizeSorted 78,960,000 bytes, under the limit: usedDisk false, spills 0, even with allowDiskUse(false). 609 ms (median of 5).',
+          active: ['scan', 'mem', 'out'],
+          edges: ['scan-mem', 'mem-out'],
+          subs: { mem: '✓ 78,960,000 bytes', out: '✓ 609 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Whole documents, default settings: spills',
+      path: 'SORT memory ✗ 156,376,666 bytes → allowDiskUse (default true) → 2 spills → merge → 613 ms',
+      summary: 'MongoDB 8.0 spills without being asked, because allowDiskUseByDefault is true.',
+      steps: [
+        {
+          title: 'Fill the 100 MB',
+          note: 'Whole documents are about 156 bytes each in the sort’s accounting: totalDataSizeSorted 156,376,666, over 104,857,600.',
+          code: 'db.orders.find().sort({ amount: 1 }).explain("executionStats")',
+          active: ['q', 'plan', 'scan', 'mem'],
+          edges: ['q-plan', 'plan-scan', 'scan-mem'],
+          subs: { mem: '✗ 156,376,666 bytes' },
+        },
+        {
+          title: 'Spill and merge',
+          note: 'usedDisk true, spills 2, spilledDataStorageSize 24,985,722 bytes on disk. 613 ms (median of 5): the same as the projected sort that never touched disk.',
+          active: ['mem', 'spill', 'merge', 'out'],
+          edges: ['mem-spill', 'spill-merge', 'merge-out'],
+          subs: { spill: '2 spills on disk', out: '✗ spilled, 613 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Whole documents, allowDiskUse(false): error',
+      path: 'SORT memory ✗ over 104,857,600 bytes → disk not allowed → error 292',
+      summary: 'What pre-6.0 servers did by default (from the documentation), and what you get when a driver passes false.',
+      steps: [
+        {
+          title: 'Refuse to spill',
+          note: 'Error 292 QueryExceededMemoryLimitNoDiskUseAllowed: "Executor error during find command: qe56.orders :: caused by :: Sort exceeded memory limit of 104857600 bytes, but did not opt in to external sorting."',
+          code: 'db.orders.find().sort({ amount: 1 }).allowDiskUse(false).itcount()',
+          active: ['q', 'plan', 'scan', 'mem', 'err'],
+          edges: ['q-plan', 'plan-scan', 'scan-mem', 'mem-err'],
+          subs: { err: '✗ error 292' },
+        },
+      ],
+    },
+    {
+      title: 'limit(10): top-k sort',
+      path: 'SORT with limitAmount 10 ✓ 1,528 bytes → 128 ms; limit(50000): 7,818,832 bytes → 199 ms',
+      summary: 'A limit right after the sort keeps only k documents in memory.',
+      steps: [
+        {
+          title: 'Keep the best ten',
+          note: 'SORT limitAmount 10, totalDataSizeSorted 1,528 bytes, usedDisk false, even with allowDiskUse(false). 128 ms (median of 5), most of it scanning.',
+          code: 'db.orders.find().sort({ amount: 1 }).limit(10).allowDiskUse(false)',
+          active: ['q', 'plan', 'scan', 'topk', 'out'],
+          edges: ['q-plan', 'plan-scan', 'scan-topk', 'topk-out'],
+          subs: { topk: '✓ 1,528 bytes', out: '✓ 128 ms' },
+        },
+        {
+          title: 'limit(50000)',
+          note: 'totalDataSizeSorted 7,818,832 bytes, still far under 100 MB: no spill, 199 ms (median of 5).',
+          active: ['scan', 'topk', 'out'],
+          edges: ['scan-topk', 'topk-out'],
+          subs: { topk: '✓ 7,818,832 bytes', out: '✓ 199 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Sort | `totalDataSizeSorted` | `usedDisk` / `spills` | With `allowDiskUse(false)` | Round A (busy) | Round B | Round C |
+|---|---|---|---|---|---|---|
+| `find().sort({ amount: 1 })`, whole documents | 156,376,666 | true / 2 | error 292 | 1,382 ms | 613 ms | 764 ms |
+| same, projected to 3 fields | 78,960,000 | false / 0 | works | 875 ms | 609 ms | 770 ms |
+| `limit(50000)` | 7,818,832 | false / 0 | works | 278 ms (of 3) | 199 ms | — |
+| `limit(10)` | 1,528 | false / 0 | works | 233 ms | 128 ms | — |
+| `aggregate([{ $sort }, { $skip: 999999 }])` | 156,376,666 | true / 2 | error 292 | 796 ms | 807 ms | — |
+
+Each cell is a median of 5 `executionTimeMillis` values. Round A ran while other databases on the server were busy and suggested the spill cost 500 ms; rounds B and C, run back to back later, showed no difference between the spilled sort and the in-memory one. The honest conclusion: on this machine the spill itself was not measurable; what the projection buys is staying under the limit, so the query works even where disk use is not allowed.
+
+The aggregation version fails with the same message under a different prefix: `PlanExecutor error during aggregation :: caused by :: Sort exceeded memory limit of 104857600 bytes, but did not opt in to external sorting.`
+
+## $group spills
+
+`$group` has its own 100 MB. In 8.0 the lab's `$group` stages ran in the slot-based engine (explain shows a `group` stage with `spills`, `spilledBytes` and `spilledRecords`):
+
+<Flow
+  title="MongoDB: $group by customer_id on 1,000,000 orders"
+  height={230}
+  nodes={[
+    { id: 'q', label: 'aggregate()', sub: 'one $group stage', x: 20, y: 20, w: 180 },
+    { id: 'scan', label: 'Collection scan', sub: '1,000,000 documents', x: 290, y: 20, w: 220 },
+    { id: 'grp', label: 'group stage', sub: 'limit 104,857,600 bytes', x: 580, y: 20, w: 200 },
+    { id: 'err', label: 'Error 292', sub: 'no disk use allowed', x: 20, y: 150, w: 180 },
+    { id: 'out', label: 'Groups out', sub: '100,000 groups', x: 290, y: 150, w: 220 },
+    { id: 'spill', label: 'Spill to disk', sub: 'partial groups', x: 580, y: 150, w: 200 },
+  ]}
+  edges={[
+    { id: 'q-scan', from: 'q', to: 'scan' },
+    { id: 'scan-grp', from: 'scan', to: 'grp' },
+    { id: 'grp-spill', from: 'grp', to: 'spill', label: 'spill' },
+    { id: 'spill-out', from: 'spill', to: 'out' },
+    { id: 'grp-out', from: 'grp', to: 'out', quiet: true },
+    { id: 'grp-err', from: 'grp', to: 'err', quiet: true },
+  ]}
+  cases={[
+    {
+      title: '$sum and $push of one field: fits',
+      path: 'group stage ✓ under 100 MB → spills 0 → 244 ms ($sum) / 338 ms ($push amount)',
+      summary: 'Small accumulators: 100,000 groups need little memory.',
+      steps: [
+        {
+          title: 'Count and sum per customer',
+          note: '{ $group: { _id: "$customer_id", n: { $sum: 1 }, total: { $sum: "$amount" } } }: usedDisk false, spills 0, 244 ms. With amounts: { $push: "$amount" }: still no spill, 338 ms (median of 5 each).',
+          code: 'db.orders.explain("executionStats").aggregate([{ $group: { _id: "$customer_id", total: { $sum: "$amount" } } }])',
+          active: ['q', 'scan', 'grp', 'out'],
+          edges: ['q-scan', 'scan-grp', 'grp-out'],
+          subs: { grp: '✓ spills 0', out: '✓ 244–338 ms' },
+        },
+      ],
+    },
+    {
+      title: '$push of whole documents: spills',
+      path: 'group stage ✗ over 100 MB → 2 spills, 132,576,666 bytes, 200,000 records → 1,033 ms',
+      summary: 'Every order is copied into its customer’s array: the whole collection in memory.',
+      steps: [
+        {
+          title: 'Spill partial groups',
+          note: '{ $push: "$$ROOT" }: usedDisk true, spills 2, spilledBytes 132,576,666, spilledRecords 200,000 (two partial groups per customer, one per spill). 1,033 ms (median of 5), 4 times the $sum version.',
+          code: 'db.orders.explain("executionStats").aggregate([{ $group: { _id: "$customer_id", orders: { $push: "$$ROOT" } } }])',
+          active: ['q', 'scan', 'grp', 'spill', 'out'],
+          edges: ['q-scan', 'scan-grp', 'grp-spill', 'spill-out'],
+          subs: { grp: '✗ over the limit', spill: '132,576,666 bytes', out: '✗ 1,033 ms' },
+        },
+      ],
+    },
+    {
+      title: '$push of whole documents, allowDiskUse false: error',
+      path: 'group stage ✗ over 100 MB → disk not allowed → error 292',
+      summary: 'Same pipeline, spilling forbidden.',
+      steps: [
+        {
+          title: 'Refuse to spill',
+          note: '"PlanExecutor error during aggregation :: caused by :: Exceeded memory limit for $group, but didn\'t allow external spilling; pass allowDiskUse:true to opt in" (code 292, QueryExceededMemoryLimitNoDiskUseAllowed).',
+          code: 'db.orders.aggregate([{ $group: { _id: "$customer_id", orders: { $push: "$$ROOT" } } }], { allowDiskUse: false })',
+          active: ['q', 'scan', 'grp', 'err'],
+          edges: ['q-scan', 'scan-grp', 'grp-err'],
+          subs: { err: '✗ error 292' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| `$group` on `orders` by `customer_id` | `usedDisk` | `spilledBytes` | With `allowDiskUse: false` | Round A | Round B |
+|---|---|---|---|---|---|
+| `$sum: 1`, `$sum: "$amount"` | false | 0 | works | 354 ms | 244 ms |
+| `$push: "$amount"` | false | 0 | works | 419 ms | 338 ms |
+| `$push: "$$ROOT"` | true | 132,576,666 | error 292 | 1,413 ms | 1,033 ms |
+
+Medians of 5. Here the gap held in both rounds, but it is not only the spill: `$push: "$$ROOT"` also copies every document into an array, work the `$sum` never does.
+
+Group count alone does not decide it: grouping 2,000,000 `order_items` into **1,000,000** groups with a `$sum` stayed in memory (spills 0) and worked with `allowDiskUse: false`; it was slow for other reasons (2,523 ms in one explain run).
+
+<Pitfall>
+The 100 MB limit is per stage, it is not `work_mem`: you cannot raise it for one query (the parameters are server-wide, and this lab did not change them). The levers you have per query are: allow disk use, make the documents smaller before the stage (`$project` early, or rely on `find()` projecting before the sort as it did here), put a `$limit` right after the `$sort`, or add an index so there is no blocking sort at all. Also, `allowDiskUse` defaults to `true` only on 6.0+ servers whose `allowDiskUseByDefault` is left on; drivers and ODMs may pass `false` explicitly.
+</Pitfall>
+
+## Real-world scenario: an export that "suddenly" errors
+
+A seller-centre export runs `find({ seller }).sort({ amount: -1 })` through an ODM. It worked for two years; after the biggest seller grew it fails with `Sort exceeded memory limit of 104857600 bytes, but did not opt in to external sorting.`
+
+| Option | Effect, from this page's measurements |
+|---|---|
+| Find who passes `allowDiskUse: false` (the ODM default, or a server with `allowDiskUseByDefault` off) and allow it | the sort spills instead of failing; in the lab the spilled sort of 156 MB was no slower than an in-memory one (613 vs 609 ms) |
+| Project only the exported fields | 78,960,000 bytes: back under the limit, works even with `allowDiskUse: false` |
+| Index `{ seller: 1, amount: -1 }` | no blocking sort at all (see [ORDER BY + LIMIT with an index](/blogs/databases/indexing/session-4-composite-indexes/concept-4-order-by-limit)); not measured here |
+| Paginate with `limit()` | top-k sort: 1,528 bytes for 10 documents |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) | Data and containers |
+| [Pipelines and pushdown](/blogs/databases/indexing/session-10-pagination-aggregation/concept-5-pipelines-pushdown) | Moving `$match`, `$project` and `$limit` where they shrink the data |
+| Concept 1 | PostgreSQL's adjustable `work_mem` for the same sort |
+| Concept 3 | MySQL's two limits, `sort_buffer_size` and `tmp_table_size` |
+
+## Key takeaways
+
+1. A blocking sort and a `$group` each get a fixed 100 MB (104,857,600 bytes); it is a server parameter, not a per-query knob.
+2. Over the limit, the stage spills if `allowDiskUse` is true (the default in 8.0 here) and fails with error 292 if it is false.
+3. Sorting 1M whole orders needed 156,376,666 bytes and spilled; projecting three fields made it fit, which avoids the error but was not faster (613 vs 609 ms); `limit(10)` sorted 1,528 bytes.
+4. `$group` memory depends on the accumulators, not the group count: `$push` of whole documents spilled 132 MB, `$sum` over 1M groups did not spill.
+5. `explain("executionStats")` shows `totalDataSizeSorted`, `usedDisk`, `spills` and `spilledBytes`: check them before the data grows past the limit.
+
+## Check questions
+
+1. What exactly is limited to 104,857,600 bytes, and how do you check the value on your server?
+2. The same sort works in `mongosh` but fails from the application with error 292. Name two explanations.
+3. Why did projecting three fields make the sort fit, and what in the explain output proves the projection ran first?
+4. Why did `limit(10)` work with `allowDiskUse(false)` while the full sort did not?
+5. Why did `$push: "$$ROOT"` over 100,000 groups spill while `$sum` over 1,000,000 groups did not?
+6. Your sort's `totalDataSizeSorted` is 80 MB today and grows 5% a month. What do you do now?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-6-memory-sort-hash/concept-4-mongodb-memory-limits/answers">Worked answers to Q1–Q6</DeepDive>
