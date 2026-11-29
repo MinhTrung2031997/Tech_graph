@@ -1,0 +1,331 @@
+---
+title: "Lab and session quiz: Producers"
+description: "Measure the producer settings that decide throughput, latency, size and correctness: linger.ms at a steady rate and in a burst, five compression codecs, murmur2 vs librdkafka's default partitioner and sticky partitioning for null keys, acks latency, and what happens to orders when the broker is killed or frozen with and without the idempotent producer."
+type: "how-to"
+tags: ["kafka", "lab", "producer", "linger.ms", "compression", "partitioner", "idempotence"]
+status: "draft"
+sources:
+  - "https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md"
+  - "https://kafka.apache.org/documentation/#producerconfigs"
+  - "https://docs.docker.com/reference/cli/docker/container/pause/"
+---
+
+<Tldr>
+Same setup as Session 1: the `mq-kafka` container, `k.sh` and the Node project with `lib.mjs` from the [Session 1 lab](/blogs/message-queues/kafka/session-1-the-log/lab). Every exercise creates its own topics, so they do not interfere. Exercise 4 kills and freezes the broker: run it last, and wait until `./k.sh topics --list` answers again before continuing. Times on these pages are medians of 3 runs on a shared laptop; sizes and counts should match yours closely.
+</Tldr>
+
+## Helper: count batches
+
+`batches.sh` counts batches and records per batch in a topic's log files (save next to `k.sh`, `chmod +x batches.sh`):
+
+```bash
+#!/bin/bash
+# Count batches and records per batch in partition 0..N of a topic: batches.sh <topic> [partitions]
+T=$1; N=${2:-1}; tb=0; tr=0
+for p in $(seq 0 $((N-1))); do
+  for f in $(docker exec mq-kafka sh -c "ls /tmp/kafka-logs/$T-$p/*.log"); do
+    out=$(docker exec mq-kafka /opt/kafka/bin/kafka-dump-log.sh --files $f 2>/dev/null | grep -oE "count: [0-9]+" | awk '{s+=$2; n++} END {print n+0, s+0}')
+    tb=$((tb + ${out% *})); tr=$((tr + ${out#* }))
+  done
+done
+echo "$T: $tb batches, $tr records, $(echo "scale=1; $tr / $tb" | bc) records/batch"
+```
+
+## Exercise 1: linger.ms (Concept 1)
+
+**Predict:** 2,000 orders/s, each with its own `send()`. Median latency and records per batch for linger 0, 5, 20 and 100 ms? Then a burst of 100,000 sends: which linger is fastest?
+
+Save as `s2-linger.mjs`:
+
+```js
+// Session 2: effect of linger.ms on latency and batch size.
+// Mode "steady": send <rate> orders/s for 10 s as individual send() calls, measure send -> delivery latency.
+// Mode "burst":  send 100,000 orders as individual send() calls, as fast as the client accepts them.
+// Usage: node s2-linger.mjs <topic> <linger.ms> steady <rate> | burst
+import { kafka, order, pct, sleep } from './lib.mjs';
+const [topic, linger, mode, rate] = [process.argv[2], +process.argv[3], process.argv[4], +process.argv[5]];
+const p = kafka().producer({ 'linger.ms': linger });
+await p.connect();
+const lat = [];
+const sendOne = i => { const t = performance.now(); return p.send({ topic, messages: [order(i)] }).then(() => lat.push(performance.now() - t)); };
+const t0 = performance.now();
+if (mode === 'steady') {
+  const perTick = rate / 200, pending = [];          // a tick every 5 ms
+  for (let tick = 0, i = 0; tick < 2000; tick++) {
+    for (let k = 0; k < perTick; k++) pending.push(sendOne(i++));
+    const due = t0 + (tick + 1) * 5; const now = performance.now(); if (due > now) await sleep(due - now);
+  }
+  await Promise.all(pending);
+} else {
+  for (let w = 0; w < 100000; w += 5000) await Promise.all(Array.from({ length: 5000 }, (_, k) => sendOne(w + k)));
+}
+const ms = performance.now() - t0;
+console.log(`linger ${linger} ${mode} ${rate || ''}: ${lat.length} msgs in ${ms.toFixed(0)} ms (${(lat.length / ms * 1000).toFixed(0)}/s), latency p50 ${pct(lat, 50).toFixed(1)} p99 ${pct(lat, 99).toFixed(1)} max ${Math.max(...lat).toFixed(1)} ms`);
+await p.disconnect();
+```
+
+**Run:**
+
+```bash
+for L in 0 5 20 100; do
+  ./k.sh topics --create --topic ln-st-$L --partitions 1 --replication-factor 1
+  node s2-linger.mjs ln-st-$L $L steady 2000; ./batches.sh ln-st-$L
+done
+for L in 0 5 20 100; do
+  ./k.sh topics --create --topic ln-bu-$L --partitions 1 --replication-factor 1
+  node s2-linger.mjs ln-bu-$L $L burst; ./batches.sh ln-bu-$L
+done
+```
+
+**Compare** (lab medians of 3 runs; batches counted after the first run):
+
+| linger.ms | Steady records/batch | Steady p50 / p99 | Burst records/batch | Burst orders/s | Burst p50 / p99 |
+|---|---|---|---|---|---|
+| 0 | 2.7 | 0.6 / 32 ms | 3.4 | 16,208 | 116 / 1,263 ms |
+| 5 | 15.3 | 5.9 / 8.9 ms | 671 | 113,814 | 23 / 56 ms |
+| 20 | 45.3 | 12.3 / 24.7 ms | 1,000 | 95,522 | 24 / 46 ms |
+| 100 | 204 | 53.4 / 103 ms | 1,000 | 37,132 | 28 / 120 ms |
+
+## Exercise 2: compression (Concept 2)
+
+**Predict:** rank none, gzip, snappy, lz4 and zstd by size on disk and by producer CPU for 100,000 orders. What happens to zstd's ratio with one record per batch?
+
+`s2-compress.mjs` and `s2-consume-time.mjs` report CPU time (`process.cpuUsage()`, which includes librdkafka's threads), steadier than wall time on a busy machine:
+
+```js
+// Session 2: produce 100,000 orders with a compression codec and report producer time.
+// Usage: node s2-compress.mjs <topic> <codec: none|gzip|snappy|lz4|zstd> [extra librdkafka props as JSON]
+import { kafka, order } from './lib.mjs';
+const [topic, codec, extra] = [process.argv[2], process.argv[3], JSON.parse(process.argv[4] ?? '{}')];
+const p = kafka().producer({ 'compression.codec': codec, ...extra });
+await p.connect();
+const msgs = Array.from({ length: 100000 }, (_, i) => order(i));   // build payloads before timing
+const t0 = performance.now(), c0 = process.cpuUsage();   // CPU includes librdkafka's threads
+for (let i = 0; i < msgs.length; i += 1000) await p.send({ topic, messages: msgs.slice(i, i + 1000) });
+const cpu = process.cpuUsage(c0);
+console.log(`${codec}: 100000 orders in ${(performance.now() - t0).toFixed(0)} ms wall, ${((cpu.user + cpu.system) / 1000).toFixed(0)} ms CPU`);
+await p.disconnect();
+```
+
+```js
+// Session 2: time how long one consumer takes to read (and decompress) a whole topic.
+// Usage: node s2-consume-time.mjs <topic> <expected-count>
+import { kafka } from './lib.mjs';
+const [topic, want] = [process.argv[2], +process.argv[3]];
+const c = kafka().consumer({ kafkaJS: { groupId: `time-${topic}-${Date.now()}`, fromBeginning: true } });
+await c.connect(); await c.subscribe({ topic });
+let n = 0, t0, c0;
+await new Promise(done => c.run({ eachMessage: async () => { if (!t0) { t0 = performance.now(); c0 = process.cpuUsage(); } if (++n === want) done(); } }));
+const cpu = process.cpuUsage(c0);
+console.log(`${topic}: read ${n} in ${(performance.now() - t0).toFixed(0)} ms wall, ${((cpu.user + cpu.system) / 1000).toFixed(0)} ms CPU`);
+await c.disconnect();
+```
+
+**Run:**
+
+```bash
+for c in none gzip snappy lz4 zstd; do
+  ./k.sh topics --create --topic cz-$c --partitions 1 --replication-factor 1
+  node s2-compress.mjs cz-$c $c
+  echo "cz-$c: $(docker exec mq-kafka sh -c "cat /tmp/kafka-logs/cz-$c-0/*.log | wc -c") bytes"
+  node s2-consume-time.mjs cz-$c 100000
+done
+./k.sh dump-log --files /tmp/kafka-logs/cz-zstd-0/00000000000000000000.log | sed -n 3p     # compresscodec: zstd, count: 1000
+./k.sh topics --create --topic cz1-zstd --partitions 1 --replication-factor 1
+node s2-compress.mjs cz1-zstd zstd '{"batch.num.messages":1}'                          # slow: one request per order
+docker exec mq-kafka sh -c 'cat /tmp/kafka-logs/cz1-zstd-0/*.log | wc -c'
+```
+
+**Compare:** lab sizes none 98,866,278 · lz4 26,204,121 · snappy 23,026,949 · gzip 10,849,982 · zstd 9,830,828 bytes; producer CPU 561 · 675 · 700 · 2,738 · 721 ms; consumer CPU per 100,000: 472 · 570 · 585 · 1,303 · 695 ms; zstd with one record per batch 50,032,529 bytes.
+
+## Exercise 3: partitioners and null keys (Concept 3)
+
+**Predict:** for 500 shop keys on 12 partitions, how many land in a different partition with librdkafka's `consistent_random` than with murmur2? For 10,000 null-key orders on 6 partitions, how many batches with and without sticky partitioning?
+
+```js
+// Session 2: where do the same 500 shop keys land with two different partitioners?
+// murmur2_random  = Java client default (and this JS client in KafkaJS mode)
+// consistent_random = librdkafka's own default (CRC32), used by clients built on librdkafka without an override
+// Usage: node s2-partitioner.mjs <topic>
+import { kafka } from './lib.mjs';
+const topic = process.argv[2];
+const where = {};
+for (const partitioner of ['murmur2_random', 'consistent_random']) {
+  const p = kafka().producer({ partitioner });
+  await p.connect();
+  where[partitioner] = await Promise.all(Array.from({ length: 500 }, (_, s) =>
+    p.send({ topic, messages: [{ key: `shop-${s}`, value: partitioner }] }).then(r => r[0].partition)));
+  await p.disconnect();
+}
+const moved = where.murmur2_random.filter((x, s) => x !== where.consistent_random[s]).length;
+console.log('first 6 keys murmur2   :', where.murmur2_random.slice(0, 6).join(' '));
+console.log('first 6 keys consistent:', where.consistent_random.slice(0, 6).join(' '));
+console.log(`${moved} of 500 keys land in a different partition`);
+```
+
+```js
+// Session 2: 10,000 orders WITHOUT a key on a 6-partition topic, sent at a steady 2,000/s.
+// Prints how many messages each partition received; batches.sh then shows batch counts.
+// Usage: node s2-nullkey.mjs <topic> [extra librdkafka props as JSON]
+import { kafka, order, sleep } from './lib.mjs';
+const topic = process.argv[2];
+const p = kafka().producer(JSON.parse(process.argv[3] ?? '{}'));
+await p.connect();
+const count = {}, pending = [];
+const t0 = performance.now();
+for (let tick = 0, i = 0; tick < 500; tick++) {                 // 500 ticks of 10 ms, 20 messages each
+  for (let k = 0; k < 20; k++, i++) {
+    const { value } = order(i);                                  // no key
+    pending.push(p.send({ topic, messages: [{ value }] }).then(r => { count[r[0].partition] = (count[r[0].partition] ?? 0) + 1; }));
+  }
+  const due = t0 + (tick + 1) * 10; const now = performance.now(); if (due > now) await sleep(due - now);
+}
+await Promise.all(pending);
+console.log('messages per partition:', JSON.stringify(count));
+await p.disconnect();
+```
+
+**Run:**
+
+```bash
+./k.sh topics --create --topic pt-12 --partitions 12 --replication-factor 1
+node s2-partitioner.mjs pt-12
+./k.sh topics --create --topic nk-6 --partitions 6 --replication-factor 1
+./k.sh topics --create --topic nk-6-nosticky --partitions 6 --replication-factor 1
+node s2-nullkey.mjs nk-6;                                                     ./batches.sh nk-6 6
+node s2-nullkey.mjs nk-6-nosticky '{"sticky.partitioning.linger.ms":0}';    ./batches.sh nk-6-nosticky 6
+# The Java client's partitioner, for comparison with Session 1's Node results:
+./k.sh topics --create --topic jv-3 --partitions 3 --replication-factor 1
+printf 'shop-1:a\nshop-2:b\nshop-3:c\nshop-4:d\n' | docker exec -i mq-kafka /opt/kafka/bin/kafka-console-producer.sh \
+  --bootstrap-server localhost:29092 --topic jv-3 --property parse.key=true --property key.separator=:
+for p in 0 1 2; do ./k.sh dump-log --files /tmp/kafka-logs/jv-3-$p/00000000000000000000.log --print-data-log | grep -oE 'key: shop-[0-9]'; done
+```
+
+**Compare:** lab 461 of 500 keys moved (first six: 9 2 1 0 4 7 vs 2 0 6 8 3 1); sticky 531 batches of 18.8, without sticky 2,922 batches of 3.4; Java put shop-3 in partition 0, shop-2 and shop-4 in 1, shop-1 in 2, as the Node producer did in Session 1.
+
+## Exercise 4: acks, kills and freezes (Concept 4)
+
+**Predict:** the broker is killed for 3 s while orders flow at 2,000/s. With `acks=0`, how many orders does the producer report as failed, and how many are missing? Then the broker is frozen for 6 s with a 1.5 s client timeout: duplicates with idempotence off? On?
+
+Latency first:
+
+```js
+// Session 2: latency of one send() at a time for acks = 0, 1, all (-1). Single broker.
+// Usage: node s2-acks.mjs <topic> <acks: 0|1|-1>
+import { kafka, order, pct } from './lib.mjs';
+const [topic, acks] = [process.argv[2], +process.argv[3]];
+const p = kafka({ acks }).producer({ 'linger.ms': 0 });   // linger 0: measure the round trip, not the wait
+await p.connect();
+await p.send({ topic, messages: [order(0)] });             // warm-up: metadata and connection
+const lat = [];
+for (let i = 1; i <= 2000; i++) {
+  const t = performance.now();
+  const [r] = await p.send({ topic, messages: [order(i)] });
+  lat.push(performance.now() - t);
+  if (i === 1) console.log('first reply:', JSON.stringify(r));
+}
+console.log(`acks ${acks}: 2000 sequential sends, p50 ${pct(lat, 50).toFixed(2)} p99 ${pct(lat, 99).toFixed(2)} ms`);
+await p.disconnect();
+```
+
+```bash
+./k.sh topics --create --topic ak --partitions 1 --replication-factor 1
+for a in 0 1 -1; do node s2-acks.mjs ak $a; done     # lab p50: 0.07, 0.33, 0.36 ms
+```
+
+Then the failure tests. `s2-crash.mjs` produces, `s2-count.mjs` checks the topic, and two small scripts break the broker:
+
+```js
+// Session 2: send 20,000 orders (ids 0..19999) at 2,000/s while the broker is killed (or paused) and comes back.
+// Counts what the producer believes: delivered vs failed.
+// Usage: [EXTRA='{...}'] node s2-crash.mjs <topic> <acks: 0|1|-1> <idempotent: true|false>
+import { kafka, order, sleep } from './lib.mjs';
+const [topic, acks, idem] = [process.argv[2], +process.argv[3], process.argv[4] === 'true'];
+// EXTRA: optional librdkafka props as JSON, e.g. '{"socket.timeout.ms":1500}'
+const p = kafka({ acks }).producer({ 'enable.idempotence': idem, 'linger.ms': 5, ...JSON.parse(process.env.EXTRA ?? '{}') });
+await p.connect();
+let ok = 0, failed = 0; const pending = [];
+const t0 = performance.now();
+for (let tick = 0, i = 0; tick < 1000; tick++) {               // 1,000 ticks of 10 ms, 20 orders each
+  for (let k = 0; k < 20; k++, i++) {
+    pending.push(p.send({ topic, messages: [order(i)] }).then(() => ok++, e => { failed++; if (failed === 1) console.log('first error:', e.message); }));
+  }
+  const due = t0 + (tick + 1) * 10; const now = performance.now(); if (due > now) await sleep(due - now);
+}
+await Promise.all(pending);
+console.log(`acks=${acks} idempotent=${idem}: producer saw ${ok} delivered, ${failed} failed, in ${((performance.now() - t0) / 1000).toFixed(1)} s`);
+await p.disconnect();
+```
+
+```js
+// Session 2: read a 1-partition topic from the start and count total, distinct, duplicate and out-of-order orders.
+// Usage: node s2-count.mjs <topic>
+import { kafka, sleep } from './lib.mjs';
+const topic = process.argv[2];
+const c = kafka().consumer({ kafkaJS: { groupId: `count-${topic}-${Date.now()}`, fromBeginning: true } });
+await c.connect(); await c.subscribe({ topic });
+const seen = new Map(); let total = 0, outOfOrder = 0, maxId = -1, last = Date.now();
+c.run({ eachMessage: async ({ message }) => {
+  const id = +JSON.parse(message.value).order_id.slice(4);
+  total++; seen.set(id, (seen.get(id) ?? 0) + 1);
+  if (id < maxId && seen.get(id) === 1) outOfOrder++;          // first copy arriving after a later id
+  maxId = Math.max(maxId, id); last = Date.now();
+} });
+while (Date.now() - last < 4000) await sleep(500);
+const dup = [...seen.values()].filter(n => n > 1).length;
+console.log(`${topic}: ${total} messages, ${seen.size} distinct orders, ${20000 - seen.size} missing, ${dup} duplicated, ${outOfOrder} out of order`);
+await c.disconnect();
+```
+
+```bash
+#!/bin/bash
+# Kill the broker after $1 seconds, start it again $2 seconds later (used while s2-crash.mjs runs).
+sleep $1; docker kill mq-kafka >/dev/null; echo "killed at +$1 s"; sleep $2; docker start mq-kafka >/dev/null; echo "started at +$(($1 + $2)) s"
+```
+
+```bash
+#!/bin/bash
+# Freeze the broker after $1 seconds for $2 seconds (docker pause: process stopped, sockets stay open).
+sleep $1; docker pause mq-kafka >/dev/null; echo "paused at +$1 s"; sleep $2; docker unpause mq-kafka >/dev/null; echo "resumed at +$(($1 + $2)) s"
+```
+
+**Run** (one test at a time; each takes about 30 s):
+
+```bash
+# acks=0, broker killed at +4 s for 3 s
+./k.sh topics --create --topic cr-a0 --partitions 1 --replication-factor 1
+./kill-restart.sh 4 3 & node s2-crash.mjs cr-a0 0 false; wait
+until ./k.sh topics --list >/dev/null 2>&1; do sleep 1; done; node s2-count.mjs cr-a0
+
+# acks=1, idempotence off, broker frozen at +4 s for 6 s, client socket timeout 1.5 s
+./k.sh topics --create --topic pz-a1 --partitions 1 --replication-factor 1
+./pause-resume.sh 4 6 & EXTRA='{"socket.timeout.ms":1500}' node s2-crash.mjs pz-a1 1 false; wait
+node s2-count.mjs pz-a1
+
+# acks=all, idempotence on, same freeze
+./k.sh topics --create --topic pz-ai --partitions 1 --replication-factor 1
+./pause-resume.sh 4 6 & EXTRA='{"socket.timeout.ms":1500}' node s2-crash.mjs pz-ai -1 true; wait
+node s2-count.mjs pz-ai
+./k.sh dump-log --files /tmp/kafka-logs/pz-ai-0/00000000000000000000.log | sed -n 3,4p   # producerId, baseSequence
+```
+
+The client logs connection errors while the broker is down; they are expected. **Compare:** lab `acks=0`: 20,000 delivered, 0 failed, 19,600 in the topic. `acks=1` frozen: 20,000 delivered, 20,060 and 20,100 messages in two runs (all extra messages duplicates, 0 missing). Idempotent frozen: 20,000 messages, 0 duplicates in two runs, batches with `producerId: 1000` and `baseSequence` 0, 1011 … The client-side timeout in librdkafka is `socket.timeout.ms` (60 s by default): runs that only lowered `request.timeout.ms` (to 1 or 2 s) produced no retries and 0 duplicates.
+
+## Reset
+
+```bash
+for t in $(./k.sh topics --list | grep -E '^(ln-|cz|pt-|nk-|jv-|ak|cr-|pz-)'); do ./k.sh topics --delete --topic $t; done
+```
+
+## Session quiz
+
+1. A producer calls `send()` and the promise resolves 6 ms later at 2,000 messages/s with the default settings. Where did the 6 ms go?
+2. Why did `linger.ms = 0` reach only 16,208 orders/s in the burst when `linger.ms = 5` reached 113,814?
+3. Which component compresses a Kafka batch, which decompresses it, and why did one-record batches compress 2× instead of 10×?
+4. Two services write the same keys to one topic and their consumers see events out of order. Name two producer-side causes.
+5. What does the sticky partitioner do with null-key messages, and what did it change in the lab?
+6. With `acks=0`, what does a delivery report tell you, and what did the lab lose without any error?
+7. Explain how a frozen broker produced 100 duplicate orders with `acks=1`, and how the idempotent producer avoided them.
+8. List the producer settings you would set explicitly for an order-events topic and the value of each.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-2-producers/lab/answers">Answers to the session quiz</DeepDive>
