@@ -1,0 +1,212 @@
+---
+title: "Concept 2: When the generic plan is wrong for some values"
+description: "A generic plan is estimated for an average value. With skewed data it can be right for common values and badly wrong for rare or huge ones. Measured on 1M orders: after the switch, 'refunded' (100 rows) took 4.4 ms instead of 0.022 ms (200×), and a forced generic plan for the merchant who owns half of all orders took 53 ms instead of 0.010 ms. Fixes, measured: force_custom_plan for that statement, or an index that gives one plan good for every value (0.008–0.024 ms), which the generic plan only used once the cheaper-looking single-column index was gone."
+type: "concept"
+tags: ["query-execution", "planner", "plan-cache", "skew", "postgresql"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/sql-prepare.html"
+  - "https://www.postgresql.org/docs/17/runtime-config-query.html#GUC-PLAN-CACHE-MODE"
+  - "https://www.postgresql.org/docs/17/sql-explain.html"
+  - "https://www.postgresql.org/docs/17/planner-stats-details.html"
+---
+
+<Tldr>
+A generic plan cannot look at the value, so it estimates every value as **average**: 1/n_distinct of the table. When the data is **skewed** (a few values are huge, some are tiny), the average is wrong for both ends. In the lab, once `by_status` had switched to its generic plan, the rare status `refunded` (100 rows) took **4.4 ms instead of 0.022 ms** (median of 5): the plan walks the `created_at` index looking for ten matches and reads about 100,000 rows. Forcing the generic plan for the merchant query made the merchant who owns half the orders take **53 ms instead of 0.010 ms**. Three fixes, all measured: `plan_cache_mode = force_custom_plan` for that statement; one index that is good for every value, `(status, created_at)`, which made both rare and common values run in 0.008–0.024 ms, **but only after the single-column `created_at` index was gone**, because the generic plan kept choosing the cheaper-looking estimate; or a separate statement for the special values.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Skew | A few values account for much of the data (merchant 1 owns 501,333 of 1,000,000 orders) while others are rare (`refunded`: 100 rows) |
+| Average estimate | What a generic plan assumes for `col = $1`: (1 − null fraction) / n_distinct of the rows; the most-common-values list is not used |
+| Robust plan | A plan whose cost stays small for every possible value, so it does not matter which value arrives |
+| **✓ / ✗** | Rows the plan needed / rows read and thrown away |
+
+## The same cached plan, two values
+
+`by_status` from Concept 1, after its sixth execution, holds one generic plan: walk `orders_m_created_idx` backwards, test `status = $1` on each row, stop at ten matches. Whether that is fast depends entirely on where the matching rows are.
+
+<Flow
+  title="PostgreSQL: one generic plan, a common value and a rare one"
+  height={330}
+  nodes={[
+    { id: 'cli', label: 'EXECUTE by_status', sub: 'value arrives at run time', x: 20, y: 20, w: 200 },
+    { id: 'gen', label: 'Cached generic plan', sub: 'created_at backward + filter', x: 300, y: 20, w: 200 },
+    { id: 'idx', label: 'created_at index', sub: 'newest order first', x: 580, y: 20, w: 200 },
+    { id: 'stat', label: 'status index', sub: 'what a custom plan uses', x: 20, y: 230, w: 200 },
+    { id: 'filt', label: 'Filter status = $1', sub: 'rows read vs kept', x: 300, y: 230, w: 200 },
+    { id: 'out', label: 'Ten rows returned', sub: 'LIMIT 10', x: 580, y: 230, w: 200 },
+  ]}
+  edges={[
+    { id: 'cli-gen', from: 'cli', to: 'gen' },
+    { id: 'gen-idx', from: 'gen', to: 'idx' },
+    { id: 'idx-filt', from: 'idx', to: 'filt', label: 'rows' },
+    { id: 'filt-out', from: 'filt', to: 'out' },
+    { id: 'cli-stat', from: 'cli', to: 'stat' },
+    { id: 'stat-filt', from: 'stat', to: 'filt' },
+  ]}
+  cases={[
+    {
+      title: "Common value: 'paid' (35%)",
+      path: 'generic plan ✓ → 26 rows read → 10 kept → 0.010 ms',
+      summary: 'The average estimate (166,667 rows) is close enough: matches are everywhere.',
+      steps: [
+        {
+          title: 'Walk backwards from the newest order',
+          note: 'About one row in three is paid, so ten matches appear after a few dozen rows. Rows Removed by Filter: 16.',
+          active: ['cli', 'gen', 'idx', 'filt'],
+          edges: ['cli-gen', 'gen-idx', 'idx-filt'],
+          subs: { filt: '✓ 26 read, 10 kept' },
+        },
+        {
+          title: 'Done',
+          note: 'Execution 0.009–0.010 ms, planning 0.001 ms (reused). The generic plan is the right plan for this value.',
+          active: ['filt', 'out'],
+          edges: ['filt-out'],
+          subs: { out: '✓ 0.010 ms' },
+        },
+      ],
+    },
+    {
+      title: "Rare value: 'refunded' (100 rows)",
+      path: 'generic plan ✗ → about 100,000 rows read → 10 kept → 4.4 ms; custom plan via status index: 0.022 ms',
+      summary: 'The plan is the same; the data it must wade through is not.',
+      steps: [
+        {
+          title: 'Walk backwards looking for refunded',
+          note: 'Refunded orders are one in 10,000, spread evenly over time. The tenth newest is about 100,000 rows back: Rows Removed by Filter: 99,984.',
+          active: ['cli', 'gen', 'idx', 'filt'],
+          edges: ['cli-gen', 'gen-idx', 'idx-filt'],
+          subs: { filt: '✗ 99,994 read, 10 kept' },
+        },
+        {
+          title: 'The result, and the plan it should have had',
+          note: 'Generic: 4.4 ms (median of 5; 15.5 ms on a cold first run). A custom plan for refunded reads the 100 rows from the status index and sorts them: 0.022 ms (median of 5). 200 times faster.',
+          active: ['filt', 'out', 'stat'],
+          edges: ['filt-out', 'cli-stat', 'stat-filt'],
+          subs: { out: '✗ 4.4 ms', stat: '✓ custom: 100 rows, 0.022 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+The merchant query from Concept 1 never switched in auto mode, but anything that forces a generic plan (a setting, a driver, a pooler) shows the other end of the skew:
+
+| Query, value | Custom plan (median of 5) | Generic plan (median of 5) | What the generic plan did |
+|---|---|---|---|
+| `by_status('paid')` | 0.009 ms | 0.010 ms | same plan |
+| `by_status('refunded')` | **0.022 ms** | 4.4 ms | read 99,994 index entries to keep 10 |
+| `latest(5)` small merchant | 0.23 ms (first run) | 0.031 ms | bitmap scan of 40 rows, fine |
+| `latest(1)` merchant with 501,333 orders | **0.010 ms** | 53 ms | bitmap scan of all 501,333 rows (11,112 heap pages), then top-10 sort |
+
+The generic merchant plan was estimated for 115 rows, the average merchant. For merchant 1 the right plan reads the newest orders and stops after 24, because every second order is theirs.
+
+## Three fixes
+
+<Flow
+  title="PostgreSQL: fixing by_status for every value"
+  height={300}
+  nodes={[
+    { id: 'q', label: 'by_status($1)', sub: 'rare and common values', x: 20, y: 20, w: 200 },
+    { id: 'fc', label: 'force_custom_plan', sub: 'plan every call', x: 300, y: 20, w: 200 },
+    { id: 'comp', label: '(status, created_at)', sub: 'one plan for all values', x: 580, y: 20, w: 200 },
+    { id: 'old', label: 'created_at index', sub: 'cheaper-looking estimate', x: 300, y: 200, w: 200 },
+    { id: 'res', label: 'Result', sub: 'time per call', x: 580, y: 200, w: 200 },
+  ]}
+  edges={[
+    { id: 'q-fc', from: 'q', to: 'fc' },
+    { id: 'fc-comp', from: 'fc', to: 'comp' },
+    { id: 'comp-res', from: 'comp', to: 'res' },
+    { id: 'q-old', from: 'q', to: 'old' },
+    { id: 'old-res', from: 'old', to: 'res' },
+  ]}
+  cases={[
+    {
+      title: 'Fix 1: custom plans for this statement',
+      path: 'force_custom_plan ✓ → each call planned with its value → refunded 0.022 ms, paid 0.009 ms',
+      summary: 'Correct for every value; pays planning on every call.',
+      steps: [
+        {
+          title: 'Set it where only this statement is affected',
+          note: 'SET plan_cache_mode = force_custom_plan for the session, or ALTER FUNCTION … SET plan_cache_mode, or ALTER ROLE for a reporting user. Planning cost per call here: about 0.09 ms.',
+          code: 'SET plan_cache_mode = force_custom_plan;',
+          active: ['q', 'fc', 'res'],
+          edges: ['q-fc'],
+          subs: { res: '✓ 0.022 / 0.009 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Fix 2: an index good for every value',
+      path: '(status, created_at) added → generic plan still ✗ created_at (2.80 < 3.32) → created_at index gone → ✓ 0.008–0.024 ms',
+      summary: 'The robust plan exists, but the planner must not have a cheaper-looking fragile one.',
+      steps: [
+        {
+          title: 'Add the composite index',
+          note: 'With both indexes present, EXPLAIN (GENERIC_PLAN) still chose created_at backward (cost 2.80) over the composite index (3.32, a bigger index). refunded stayed at 4.4 ms.',
+          code: 'CREATE INDEX orders_m_status_created_idx ON orders_m (status, created_at);',
+          active: ['q', 'old', 'res'],
+          edges: ['q-old', 'old-res'],
+          subs: { old: '✗ still chosen, 2.80', res: '✗ 4.4 ms' },
+        },
+        {
+          title: 'Without the single-column index',
+          note: 'In a transaction that dropped orders_m_created_idx (then rolled back): the generic plan became Index Scan Backward on (status, created_at) with Index Cond status = $1. refunded 0.008–0.034 ms, paid 0.015–0.024 ms.',
+          active: ['q', 'fc', 'comp', 'res'],
+          edges: ['q-fc', 'fc-comp', 'comp-res'],
+          subs: { fc: 'not needed', comp: '✓ chosen when alone', res: '✓ 0.008–0.024 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Fix | Rare value | Common value | Cost |
+|---|---|---|---|
+| None (generic) | 4.4 ms | 0.010 ms | nothing |
+| `force_custom_plan` | 0.022 ms | 0.009 ms | planning on every call (Concept 1: 113,738 → 75,342 lookups per second for a tiny query) |
+| `(status, created_at)` and no `(created_at)` | 0.008–0.034 ms | 0.015–0.024 ms | one more index (34 MB here); only if no other query needs `(created_at)` alone |
+| Separate statement for rare values | custom-quality | generic | application code knows the skew |
+
+<Pitfall>
+Checking a slow query by pasting it into `psql` with the literal value gives you a custom plan, which is fast, and the problem "cannot be reproduced". Reproduce it the way the application runs it: `PREPARE`, then `EXECUTE` the statement six times or set `plan_cache_mode = force_generic_plan`, or read the plan from `auto_explain` in the server log, which logs the plan that actually ran.
+</Pitfall>
+
+## Real-world scenario: the slow seller
+
+A marketplace's seller portal shows "your latest orders". It is fast for every seller except the official brand store, which owns half the platform's orders, and is slow for the store only in the afternoon. The query is a prepared statement; connections are long-lived. Morning connections happened to see small sellers first and switched to a generic plan; the brand store then gets a plan estimated for 115 rows.
+
+| Step | Finding |
+|---|---|
+| `auto_explain` (Indexing Session 11) | bitmap scan of half the table for merchant 1 |
+| `EXPLAIN (GENERIC_PLAN)` | the plan estimated for 115 rows |
+| Fix | `ALTER ROLE seller_portal SET plan_cache_mode = force_custom_plan`; planning cost is negligible next to a 53 ms mistake |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | How the generic plan gets chosen |
+| [Indexing Session 11](/blogs/databases/indexing/session-11-production-diagnosis/concept-2-capture-plans) | Capturing the plan that actually ran with `auto_explain` |
+| Concept 4 | MongoDB's plan cache meets the same skew and replans instead |
+
+## Key takeaways
+
+1. A generic plan estimates every value as the average (1/n_distinct); with skewed data it can be right for common values and very wrong for rare or huge ones.
+2. Measured: refunded 4.4 ms instead of 0.022 ms; the merchant with half the orders 53 ms instead of 0.010 ms.
+3. `force_custom_plan`, set narrowly, fixes it at the cost of planning on every call.
+4. An index that serves every value only helps if the planner has no cheaper-looking alternative: the composite index was ignored until the single-column `created_at` index was gone.
+5. Reproduce plan problems the way the application runs the query, not with literals in `psql`.
+
+## Check questions
+
+1. Why did the generic plan read about 100,000 rows for `refunded` but only 26 for `paid`?
+2. What row estimate did the generic merchant plan use, and where does that number come from?
+3. Why did adding `(status, created_at)` not fix the generic plan at first?
+4. Compare `force_custom_plan` and the composite index as fixes. When is each better?
+5. A slow query is fast when you paste it into `psql`. List two ways to see the plan the application really ran.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-5-plan-caching/concept-2-when-generic-plans-go-wrong/answers">Worked answers to Q1–Q5</DeepDive>

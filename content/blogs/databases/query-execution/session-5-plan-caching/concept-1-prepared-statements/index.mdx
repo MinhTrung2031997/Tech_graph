@@ -1,0 +1,224 @@
+---
+title: "Concept 1: Prepared statements and the five custom plans"
+description: "A PostgreSQL prepared statement plans the first five executions with the real values (custom plans), then compares the cost of one plan without values (the generic plan) with the average custom cost and keeps the cheaper. Measured on 1M orders: the switch happened on the 6th call (generic_plans 1, custom_plans 5); reusing a plan doubled primary-key lookups from 67,248 to 113,738 per second; a CREATE INDEX invalidated the cached plan and the next EXECUTE used the index (78.9 ms → 0.032 ms) without a new PREPARE."
+type: "concept"
+tags: ["query-execution", "planner", "plan-cache", "prepared-statements", "postgresql"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/sql-prepare.html"
+  - "https://www.postgresql.org/docs/17/runtime-config-query.html#GUC-PLAN-CACHE-MODE"
+  - "https://www.postgresql.org/docs/17/view-pg-prepared-statements.html"
+  - "https://www.postgresql.org/docs/17/pgbench.html"
+  - "https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/utils/cache/plancache.c"
+---
+
+<Tldr>
+Planning costs time on every query. A **prepared statement** lets PostgreSQL skip parsing and, if it decides to, skip planning too. For the first **five** executions it builds a **custom plan** with the actual parameter values. From the sixth it also builds a **generic plan** that works for any value, and keeps it if its estimated cost is no higher than the average custom cost plus a planning allowance. In the lab the switch happened on the 6th call (`pg_prepared_statements`: generic_plans 1, custom_plans 5). The saving is real: a primary-key lookup ran at **113,738** per second with a reused plan against **67,248** with plan-per-query (median of 3, one client). Cached plans are not stale forever: a `CREATE INDEX` invalidated one and the next `EXECUTE` used the new index, 78.9 ms → 0.032 ms, with no new `PREPARE`.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Prepared statement | A named statement parsed once (`PREPARE name AS …` or the protocol's Parse message) and run many times with `EXECUTE name(values)` |
+| Custom plan | A plan built for one execution with the actual parameter values, so the planner can use statistics for that value |
+| Generic plan | One plan built with the parameters as unknowns (`$1`), reused for every value |
+| `plan_cache_mode` | `auto` (default: decide after five custom plans), `force_custom_plan`, `force_generic_plan`; settable per session, role, database or function |
+| Planning allowance | Extra cost added to each custom plan when comparing: `1000 × cpu_operator_cost × (relations + 1)`, 5.0 for a one-table query (from the PostgreSQL source, `plancache.c`) |
+| **✓ / ✗** | Plan chosen / plan rejected |
+
+## The lab
+
+All PostgreSQL numbers on this page come from database `qe56` (setup in the [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab)) and the table `orders_m` built in this session's [lab](/blogs/databases/query-execution/session-5-plan-caching/lab): the 1,000,000 orders plus a skewed `merchant_id` and 100 rows with the rare status `refunded`, with indexes on `status`, `created_at` and `merchant_id`. The query is a seller dashboard's "latest ten orders with this status":
+
+```sql
+PREPARE by_status(text) AS
+  SELECT id, amount, created_at FROM orders_m
+  WHERE status = $1 ORDER BY created_at DESC LIMIT 10;
+```
+
+## How the decision is made
+
+<Flow
+  title="PostgreSQL: the first six executions of by_status"
+  height={300}
+  nodes={[
+    { id: 'cli', label: 'Client', sub: 'EXECUTE by_status(value)', x: 20, y: 20, w: 200 },
+    { id: 'ps', label: 'Prepared statement', sub: 'parsed once, per session', x: 300, y: 20, w: 200 },
+    { id: 'exe', label: 'Executor', sub: 'runs the chosen plan', x: 580, y: 20, w: 200 },
+    { id: 'cust', label: 'Custom plan', sub: 'planned with the value', x: 20, y: 200, w: 200 },
+    { id: 'cmp', label: 'Cost check', sub: 'generic vs avg custom', x: 300, y: 200, w: 200 },
+    { id: 'gen', label: 'Generic plan', sub: 'planned with $1', x: 580, y: 200, w: 200 },
+  ]}
+  edges={[
+    { id: 'cli-ps', from: 'cli', to: 'ps' },
+    { id: 'ps-cust', from: 'ps', to: 'cust' },
+    { id: 'ps-gen', from: 'ps', to: 'gen' },
+    { id: 'cust-cmp', from: 'cust', to: 'cmp' },
+    { id: 'gen-cmp', from: 'gen', to: 'cmp' },
+    { id: 'ps-exe', from: 'ps', to: 'exe' },
+  ]}
+  cases={[
+    {
+      title: 'Executions 1–5: always custom',
+      path: 'custom ✓ (planned with each value) → cost recorded → executor',
+      summary: 'Five chances to learn what real values cost.',
+      steps: [
+        {
+          title: 'Call 1: refunded (100 rows)',
+          note: 'Custom plan: Index Scan on orders_m_status_idx, top-N heapsort. Estimated cost 497.74 (133 rows). Planning 0.093 ms, execution 0.037 ms.',
+          code: "EXPLAIN (ANALYZE) EXECUTE by_status('refunded');",
+          active: ['cli', 'ps', 'cust', 'exe'],
+          edges: ['cli-ps', 'ps-cust', 'ps-exe'],
+          subs: { cust: '✓ status index, cost 497.74' },
+        },
+        {
+          title: 'Calls 2–5: paid, delivered, pending, paid',
+          note: 'Each custom plan walks orders_m_created_idx backwards and stops after 10 matches: estimated costs 1.57, 1.57, 2.35, 1.57. pg_prepared_statements now shows generic_plans 0, custom_plans 5.',
+          active: ['cli', 'ps', 'cust', 'exe'],
+          edges: ['cli-ps', 'ps-cust', 'ps-exe'],
+          subs: { cust: '✓ created_at backward, 1.57' },
+        },
+      ],
+    },
+    {
+      title: 'Execution 6: the cost check',
+      path: 'generic plan built → cost 2.80 vs average custom 100.96 + 5 → generic ✓ → cached',
+      summary: 'One expensive custom plan in the first five pulls the average up; the generic plan wins easily.',
+      steps: [
+        {
+          title: 'Build the generic plan once',
+          note: 'With $1 unknown, the planner uses 1/n_distinct: 6 statuses, so 166,667 rows. Plan: Index Scan Backward on created_at with Filter status = $1, cost 2.80.',
+          code: 'EXPLAIN (GENERIC_PLAN) SELECT … WHERE status = $1 ORDER BY created_at DESC LIMIT 10;',
+          active: ['ps', 'gen'],
+          edges: ['ps-gen'],
+          subs: { gen: '166,667 rows, cost 2.80' },
+        },
+        {
+          title: 'Compare',
+          note: 'Average custom cost = (497.74 + 1.57 + 1.57 + 2.35 + 1.57) / 5 = 100.96, plus the planning allowance of 5.0 each custom plan would cost again. 2.80 ≤ 105.96: keep the generic plan.',
+          active: ['cust', 'gen', 'cmp'],
+          edges: ['cust-cmp', 'gen-cmp'],
+          subs: { cmp: '2.80 ≤ 105.96 → generic' },
+        },
+        {
+          title: 'Call 6 and after',
+          note: "EXECUTE by_status('paid'): planning time 0.013 ms on the first reuse, then 0.001 ms; execution 0.009 ms. pg_prepared_statements: generic_plans 1, custom_plans 5, then 2 and 5.",
+          active: ['cli', 'ps', 'gen', 'exe'],
+          edges: ['cli-ps', 'ps-gen', 'ps-exe'],
+          subs: { gen: '✓ cached, 0.001 ms to plan', cust: '✗ not built' },
+        },
+      ],
+    },
+    {
+      title: 'A different query: generic plan rejected',
+      path: 'custom costs ≈ 219.85 + 5 → generic 434.20 → custom ✓ forever',
+      summary: 'When the generic estimate is worse than typical values, auto mode keeps planning every call.',
+      steps: [
+        {
+          title: 'by merchant, five small merchants',
+          note: 'Same shape with WHERE merchant_id = $1. Each small merchant (about 50 orders) gets a custom plan costing 219.85: merchant index, then sort.',
+          code: 'PREPARE latest(int) AS SELECT … WHERE merchant_id = $1 ORDER BY created_at DESC LIMIT 10;',
+          active: ['cli', 'ps', 'cust', 'exe'],
+          edges: ['cli-ps', 'ps-cust', 'ps-exe'],
+          subs: { cust: '✓ merchant index, 219.85' },
+        },
+        {
+          title: 'Generic plan loses',
+          note: 'Generic estimate: 115 rows (1/n_distinct with n_distinct 8,757), Bitmap Heap Scan, cost 434.20, above 224.85. After 7 calls: generic_plans 0, custom_plans 7.',
+          active: ['gen', 'cmp', 'cust'],
+          edges: ['gen-cmp', 'cust-cmp'],
+          subs: { gen: '✗ cost 434.20', cmp: '434.20 > 224.85 → custom' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Call | Value | Plan used | Estimated cost | Counters after the call |
+|---|---|---|---|---|
+| 1 | refunded | custom, status index | 497.74 | custom 1 |
+| 2–5 | paid, delivered, pending, paid | custom, created_at backward | 1.57 / 1.57 / 2.35 / 1.57 | custom 5 |
+| 6 | paid | **generic**, created_at backward | 2.80 | generic 1, custom 5 |
+| 7 | refunded | **generic** (see Concept 2) | 2.80 | generic 2, custom 5 |
+
+Estimates depend on `ANALYZE`'s random sample: after the table was rebuilt from the lab script, the `refunded` custom plan cost 253.51 and the merchant generic plan 437.79 (116 rows, n_distinct 8,656). The decisions and the counters were the same.
+
+The rule only compares **estimated costs**, never measured times, and it keeps re-checking: if the cached generic plan's cost later rises above the custom average (for example after `ANALYZE` changes the statistics), the next call goes back to a custom plan.
+
+## What reusing a plan is worth
+
+A one-row lookup by primary key, `pgbench` with one client for 5 s, three runs per mode (median shown):
+
+```bash
+pgbench -n -f pk.sql -M simple   -c 1 -T 5 qe56    # text query: parse + plan + execute every time
+pgbench -n -f pk.sql -M extended -c 1 -T 5 qe56    # unnamed statement: parse + plan + execute every time
+pgbench -n -f pk.sql -M prepared -c 1 -T 5 qe56    # named statement: generic plan reused after 5 calls
+PGOPTIONS='-c plan_cache_mode=force_custom_plan' pgbench -n -f pk.sql -M prepared -c 1 -T 5 qe56
+```
+
+| Mode | Lookups per second (median of 3) | Planned every call? |
+|---|---|---|
+| simple | 67,248 | yes |
+| extended (unnamed) | 57,438 | yes |
+| prepared | **113,738** | no |
+| prepared + `force_custom_plan` | 75,342 | yes, but not parsed |
+
+For a query whose execution takes microseconds, planning is a large part of the total: skipping it nearly doubled the rate. For a 50 ms report it would not be measurable.
+
+## Cached plans are invalidated
+
+A cached plan depends on the table's definition and statistics. DDL on the table (and `ANALYZE`) invalidates it, and the next `EXECUTE` re-plans silently:
+
+```sql
+SET plan_cache_mode = force_generic_plan;
+PREPARE by_cust(int) AS SELECT count(*) FROM orders_m WHERE customer_id = $1;
+EXPLAIN (ANALYZE) EXECUTE by_cust(42);   -- Parallel Seq Scan, 78.9 ms
+CREATE INDEX orders_m_customer_idx ON orders_m (customer_id);
+EXPLAIN (ANALYZE) EXECUTE by_cust(42);   -- Index Only Scan, 0.032 ms, Planning Time 0.159 ms
+DROP INDEX orders_m_customer_idx;
+EXPLAIN (ANALYZE) EXECUTE by_cust(42);   -- back to Parallel Seq Scan
+```
+
+`generic_plans` was 2 after the second call: still "generic", but a new generic plan. The planning time of 0.159 ms (against 0.001 ms for a reuse) is the sign that a re-plan happened.
+
+<Pitfall>
+`EXPLAIN` on a normal `SELECT` shows the **custom** plan for that value. The plan your application runs after five executions may be a different one. To see it, use `EXPLAIN (GENERIC_PLAN)` with `$1` placeholders (PostgreSQL 16+), or `SET plan_cache_mode = force_generic_plan` before `EXPLAIN EXECUTE`.
+</Pitfall>
+
+## Real-world scenario: a checkout service on a busy day
+
+A marketplace's checkout service runs ten small queries per order, each a primary-key or short index lookup, through a driver that sends unnamed statements (planned every time). On a campaign day the database CPU is saturated. Profiling shows planning as a large share of each query's time.
+
+| Change | Effect, from this page's measurements |
+|---|---|
+| Use named prepared statements (driver setting) | about 1.7–2× more lookups per core (67,248 → 113,738 per second) |
+| Keep `plan_cache_mode = auto` | fine for primary-key lookups: their generic plan is the same as the custom one |
+| Check skewed queries with `EXPLAIN (GENERIC_PLAN)` | finds the few statements where reuse hurts (Concept 2) |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) | Data and containers |
+| Concept 2 | When the generic plan is the wrong plan for some values |
+| Concept 5 | Which drivers use named prepared statements, and when |
+
+## Key takeaways
+
+1. PostgreSQL plans the first five executions of a prepared statement with the real values, then compares a generic plan's cost with the average custom cost plus a planning allowance.
+2. The comparison uses estimates only; one expensive value among the first five makes the generic plan look cheap.
+3. Reusing a plan nearly doubled one-row lookups (67,248 → 113,738 per second); planning matters for fast queries only.
+4. DDL and `ANALYZE` invalidate cached plans; the next `EXECUTE` re-plans without a new `PREPARE`.
+5. `EXPLAIN` of a literal query shows the custom plan; use `EXPLAIN (GENERIC_PLAN)` to see what a reused statement runs.
+
+## Check questions
+
+1. On which call did `by_status` switch to the generic plan, and what did `pg_prepared_statements` show?
+2. Compute the comparison PostgreSQL made on that call. Why did the generic plan win?
+3. Why did the `merchant_id` version never switch?
+4. Where does the doubling in the `pgbench` table come from, and for which queries would it disappear?
+5. A prepared statement ran a sequential scan; you create an index. Do you need to re-prepare it? How can you tell it re-planned?
+6. How do you see the plan a prepared statement will use after its fifth execution?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-5-plan-caching/concept-1-prepared-statements/answers">Worked answers to Q1–Q6</DeepDive>
