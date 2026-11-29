@@ -1,0 +1,323 @@
+---
+title: "Concept 2: The plan tree and how rows flow through it"
+description: "A plan is a tree of operators, and each operator asks its child for one row at a time. LIMIT 10 on 1M orders read 181 rows in all three engines (0.047 ms in PostgreSQL) because nothing below it was asked for more; adding ORDER BY amount made a Sort ask for all 1,000,000 rows before returning the first (31 ms PostgreSQL, 117–171 ms MySQL, 150–157 ms MongoDB). How to read actual time, rows and loops, and why rows=913 loops=3 means 2,739 rows."
+type: "concept"
+tags: ["query-execution", "explain", "executor", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/using-explain.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/explain.html#explain-analyze"
+  - "https://www.mongodb.com/docs/manual/reference/explain-results/"
+---
+
+<Tldr>
+The executor runs a **tree** of operators (PostgreSQL calls them nodes, MySQL iterators, MongoDB stages). Rows are **pulled**: the top operator asks its child for the next row, which asks its own child, down to a scan. An operator that only needs a few rows stops asking. `SELECT * FROM orders WHERE status = 'cancelled' LIMIT 10` read **181 rows** in PostgreSQL, MySQL and MongoDB alike, the first 181 rows of the table, and took 0.047 ms in PostgreSQL. Some operators are **blocking**: a Sort cannot return its first row until it has read all its input. With `ORDER BY amount DESC LIMIT 10` all 1,000,000 rows were read: 31 ms in PostgreSQL, 117–171 ms in MySQL, 150–157 ms in MongoDB. `EXPLAIN ANALYZE` reports, per operator, the time to the first row and to the last row, the rows returned **per loop**, and how many loops ran.
+</Tldr>
+
+## Reading a plan tree
+
+| Term | Meaning |
+|---|---|
+| Node / iterator / stage | One operator of the plan: scan, filter, join, sort, aggregate, limit |
+| Pull (iterator) model | A parent asks its child for the next row; nothing is computed until asked for |
+| Pipelined operator | Returns a row as soon as it has one (scan, filter, nested loop, limit) |
+| Blocking operator | Must read all its input before returning the first row (sort, hash build, most aggregates) |
+| actual time=a..b | Milliseconds to the first row (a) and to the last row (b), **per loop** |
+| rows / loops | Rows returned **per loop**, and how many times the node was started |
+| **✓ / ✗** | Rows actually read / rows never asked for |
+
+Startup time is what makes a blocking operator visible: a Seq Scan reports `actual time=0.002..29.2`, a Sort above it `31.350..31.351`. The Sort returned nothing for 31 ms.
+
+All PostgreSQL plans on this page were taken with `SET max_parallel_workers_per_gather = 0` so that each node runs once; parallel plans are Session 7.
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: who asks whom for rows"
+  height={360}
+  nodes={[
+    { id: 'client', label: 'Client', sub: 'fetches rows', x: 20, y: 20, w: 200 },
+    { id: 'limit', label: 'Limit', sub: 'stops after 10', x: 300, y: 20, w: 200 },
+    { id: 'sort', label: 'Sort', sub: 'top-N heapsort', x: 580, y: 20, w: 200 },
+    { id: 'idx', label: 'Index Scan', sub: 'customers_pkey', x: 20, y: 160, w: 200 },
+    { id: 'nl', label: 'Nested Loop', sub: 'outer row → inner probe', x: 300, y: 160, w: 200 },
+    { id: 'scan', label: 'Seq Scan orders', sub: 'Filter on status', x: 580, y: 160, w: 200 },
+    { id: 'heap', label: 'orders heap', sub: '10,102 pages, 1M rows', x: 580, y: 290, w: 200 },
+  ]}
+  edges={[
+    { id: 'c-l', from: 'client', to: 'limit', label: 'next?' },
+    { id: 'l-s', from: 'limit', to: 'sort', label: 'next?' },
+    { id: 'l-scan', from: 'limit', to: 'scan' },
+    { id: 's-scan', from: 'sort', to: 'scan' },
+    { id: 'scan-heap', from: 'scan', to: 'heap' },
+    { id: 'c-nl', from: 'client', to: 'nl' },
+    { id: 'nl-scan', from: 'nl', to: 'scan', label: 'outer' },
+    { id: 'nl-idx', from: 'nl', to: 'idx', label: 'inner' },
+  ]}
+  cases={[
+    {
+      title: 'LIMIT 10, no ORDER BY',
+      path: 'Limit ✓ 10 rows → Seq Scan ✓ 181 rows read, 999,819 ✗ never read → heap ✓ 3 pages',
+      summary: 'The Limit stops asking after 10 rows, so the scan stops after 181.',
+      steps: [
+        {
+          title: 'The client asks for rows',
+          note: 'SELECT * FROM orders WHERE status = \'cancelled\' LIMIT 10. The Limit node asks its child for the next row until it has 10.',
+          code: "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE status = 'cancelled' LIMIT 10;",
+          active: ['client', 'limit'],
+          edges: ['c-l'],
+        },
+        {
+          title: 'The scan reads until a row matches',
+          note: 'Cancelled orders are ids 1, 21, 41 … (every 20th). To return 10 of them the scan read rows 1 to 181: rows=10, Rows Removed by Filter: 171.',
+          active: ['limit', 'scan', 'heap'],
+          edges: ['l-scan', 'scan-heap'],
+          subs: { scan: '✓ 181 read, 171 filtered', heap: '✓ 3 pages read' },
+        },
+        {
+          title: 'Limit stops pulling',
+          note: 'After the 10th row the Limit returns end-of-data without asking again. Buffers: shared read=3. Execution Time: 0.047 ms. Without LIMIT the same scan read all 10,102 pages in 26.8 ms.',
+          active: ['client', 'limit', 'scan'],
+          subs: { limit: '✓ 10 rows, 0.047 ms', scan: '✗ 999,819 rows never read' },
+        },
+      ],
+    },
+    {
+      title: 'ORDER BY amount DESC LIMIT 10',
+      path: 'Limit ✓ 10 rows → Sort ✓ blocks until all input is read → Seq Scan ✓ 1,000,000 rows → heap ✓ 10,102 pages',
+      summary: 'A Sort must see every row before it knows which one is first.',
+      steps: [
+        {
+          title: 'The Limit asks the Sort',
+          note: 'The Sort cannot answer "next row" until it knows the largest amount among all 50,000 cancelled orders.',
+          code: "EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE status = 'cancelled'\nORDER BY amount DESC LIMIT 10;",
+          active: ['client', 'limit', 'sort'],
+          edges: ['c-l', 'l-s'],
+        },
+        {
+          title: 'The Sort drains the scan',
+          note: 'Seq Scan: actual time=0.002..29.241 rows=50000; 950,000 rows removed by the filter; Buffers: shared hit=1762 read=8340, the whole table.',
+          active: ['sort', 'scan', 'heap'],
+          edges: ['s-scan', 'scan-heap'],
+          subs: { scan: '✓ 1,000,000 read', heap: '✓ 10,102 pages' },
+        },
+        {
+          title: 'First row after 31 ms',
+          note: 'Sort: actual time=31.350..31.351, Sort Method: top-N heapsort, Memory: 27kB. Knowing only 10 rows are wanted, it kept a 10-row heap instead of sorting 50,000. Execution Time: 31.4 ms.',
+          active: ['client', 'limit', 'sort'],
+          subs: { sort: '✓ first row at 31.35 ms', limit: '✓ 10 rows, 31.4 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Nested loop: rows per loop',
+      path: 'Nested Loop ✓ 913 rows × 3 loops → Seq Scan (outer) ✓ → Index Scan (inner) ✓ 2,740 loops × 1 row',
+      summary: 'Multiply rows and time by loops to get the node\'s total.',
+      steps: [
+        {
+          title: 'Outer side: the orders of 1 June',
+          note: 'In the parallel plan of the Concept 1 query (before the created_at index), the Nested Loop and the Seq Scan below it ran once in the leader and once in each of 2 workers: rows=913 loops=3, so 2,739 orders in total (the exact count is 2,740; per-loop rows are rounded).',
+          active: ['client', 'nl', 'scan', 'heap'],
+          edges: ['c-nl', 'nl-scan', 'scan-heap'],
+          subs: { nl: '✓ rows=913 loops=3', scan: '✓ outer, 2,740 orders' },
+        },
+        {
+          title: 'Inner side: one probe per outer row',
+          note: 'Index Scan using customers_pkey: actual time=0.003..0.003 rows=1 loops=2740. Its total time is 2,740 × 0.003 ms ≈ 8 ms, and Buffers: shared hit=8222 is 3 pages (2 index levels + 1 heap page) × 2,740.',
+          active: ['nl', 'idx'],
+          edges: ['nl-idx'],
+          subs: { idx: '✓ 2,740 loops × 1 row' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Query | Rows read by the scan | Buffers | Execution Time |
+|---|---|---|---|
+| `… WHERE status = 'cancelled' LIMIT 10` | 181 | 3 | 0.047 ms |
+| `… WHERE status = 'cancelled'` (all 50,000) | 1,000,000 | 10,102 | 26.8 ms |
+| `… ORDER BY amount DESC LIMIT 10` | 1,000,000 | 10,105 | 31.4 ms |
+
+## MySQL InnoDB
+
+MySQL 8 executes every query as a tree of **iterators** with the same `Read()` interface: each call returns the next row. `EXPLAIN ANALYZE` (or `EXPLAIN FORMAT=TREE` without running) prints the tree. The lab hid the status index with `IGNORE INDEX (orders_status_idx)` so the plan matches PostgreSQL's.
+
+<Flow
+  title="MySQL: iterators for the same two queries"
+  height={300}
+  nodes={[
+    { id: 'client', label: 'Client', sub: 'fetches rows', x: 20, y: 20, w: 200 },
+    { id: 'limit', label: 'Limit: 10 row(s)', sub: 'stops after 10', x: 300, y: 20, w: 200 },
+    { id: 'sort', label: 'Sort', sub: 'limit input to 10 rows', x: 580, y: 20, w: 200 },
+    { id: 'filter', label: 'Filter', sub: "status = 'cancelled'", x: 300, y: 180, w: 200 },
+    { id: 'scan', label: 'Table scan', sub: 'clustered index, 1M rows', x: 580, y: 180, w: 200 },
+  ]}
+  edges={[
+    { id: 'c-l', from: 'client', to: 'limit', label: 'Read()' },
+    { id: 'l-s', from: 'limit', to: 'sort', label: 'Read()' },
+    { id: 'l-f', from: 'limit', to: 'filter' },
+    { id: 's-f', from: 'sort', to: 'filter' },
+    { id: 'f-scan', from: 'filter', to: 'scan', label: 'Read()' },
+  ]}
+  cases={[
+    {
+      title: 'LIMIT 10, no ORDER BY',
+      path: 'Limit ✓ 10 → Filter ✓ 10 of 181 → Table scan ✓ 181 rows',
+      summary: 'Same 181 rows as PostgreSQL: the rows are in id order in the clustered index.',
+      steps: [
+        {
+          title: 'Limit → Filter → Table scan',
+          note: 'Table scan on orders: actual time=0.089..0.095 rows=181 loops=1 (second and third runs). The first run reported 0.22 ms.',
+          code: "EXPLAIN ANALYZE SELECT * FROM orders IGNORE INDEX (orders_status_idx)\nWHERE status = 'cancelled' LIMIT 10;",
+          active: ['client', 'limit', 'filter', 'scan'],
+          edges: ['c-l', 'l-f', 'f-scan'],
+          subs: { scan: '✓ 181 rows', filter: '✓ 10 rows' },
+        },
+        {
+          title: 'Done after 0.1 ms',
+          note: 'Limit: actual time=0.09..0.101 rows=10. The full filter without LIMIT took 114–116 ms over 1,000,000 rows.',
+          active: ['limit', 'client'],
+          subs: { limit: '✓ 10 rows, 0.10–0.24 ms' },
+        },
+      ],
+    },
+    {
+      title: 'ORDER BY amount DESC LIMIT 10',
+      path: 'Limit ✓ → Sort ✓ blocks → Filter ✓ 50,000 → Table scan ✓ 1,000,000 rows',
+      summary: 'The Sort iterator reads everything first, like PostgreSQL\'s.',
+      steps: [
+        {
+          title: 'The Sort drains the filter',
+          note: 'Table scan: rows=1e+6, last row at 91–141 ms; Filter: rows=50000.',
+          code: "EXPLAIN ANALYZE SELECT * FROM orders IGNORE INDEX (orders_status_idx)\nWHERE status = 'cancelled' ORDER BY amount DESC LIMIT 10;",
+          active: ['sort', 'filter', 'scan'],
+          edges: ['s-f', 'f-scan'],
+          subs: { scan: '✓ 1,000,000 rows' },
+        },
+        {
+          title: 'First row = last row',
+          note: '"Sort: orders.amount DESC, limit input to 10 row(s) per chunk": actual time=117..117 (171, 117 and 128 ms over three runs). The startup time equals the total time: a blocking iterator.',
+          active: ['client', 'limit', 'sort'],
+          edges: ['c-l', 'l-s'],
+          subs: { sort: '✓ first row at 117–171 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+MySQL's `actual time=a..b` also means first row..last row in milliseconds, and `rows` and `loops` work the same way: in the Concept 1 join the inner side printed `Single-row index lookup on c using PRIMARY … rows=1 loops=2740`.
+
+## MongoDB
+
+MongoDB's plan is a tree of **stages**. The executor calls `work()` on the root, which calls `work()` on its child; each call either returns a document (`advanced`), does a unit of work without one (`needTime`) or reports the end (`isEOF`). `explain('executionStats')` reports `works` per stage, the count of those calls.
+
+<Flow
+  title="MongoDB: stages and works"
+  height={300}
+  nodes={[
+    { id: 'client', label: 'Client', sub: 'cursor', x: 20, y: 20, w: 200 },
+    { id: 'limit', label: 'LIMIT', sub: 'limitAmount 10', x: 300, y: 20, w: 200 },
+    { id: 'sort', label: 'SORT', sub: 'top-k, limitAmount 10', x: 20, y: 180, w: 200 },
+    { id: 'coll', label: 'COLLSCAN', sub: 'filter status', x: 580, y: 180, w: 200 },
+  ]}
+  edges={[
+    { id: 'c-l', from: 'client', to: 'limit', label: 'getMore' },
+    { id: 'l-coll', from: 'limit', to: 'coll', label: 'work()' },
+    { id: 'c-s', from: 'client', to: 'sort', quiet: true },
+    { id: 's-coll', from: 'sort', to: 'coll', label: 'work()' },
+  ]}
+  cases={[
+    {
+      title: 'limit(10), no sort',
+      path: 'LIMIT ✓ 10 → COLLSCAN ✓ 181 documents examined, 182 works',
+      summary: 'One work() per document, plus one to notice the limit is reached.',
+      steps: [
+        {
+          title: 'LIMIT over COLLSCAN',
+          note: 'find({ status: "cancelled" }).hint({ $natural: 1 }).limit(10): totalDocsExamined 181, LIMIT works 182, executionTimeMillis 0.',
+          code: "db.orders.find({ status: 'cancelled' }).hint({ $natural: 1 }).limit(10).explain('executionStats')",
+          active: ['client', 'limit', 'coll'],
+          edges: ['c-l', 'l-coll'],
+          subs: { coll: '✓ 181 docs examined', limit: '✓ 10, 0 ms' },
+        },
+      ],
+    },
+    {
+      title: 'sort({ amount: -1 }).limit(10)',
+      path: 'SORT ✓ top-k blocks → COLLSCAN ✓ 1,000,000 documents, 1,000,012 works',
+      summary: 'The limit is pushed into the SORT stage, which still reads everything.',
+      steps: [
+        {
+          title: 'SORT with limitAmount 10',
+          note: 'No separate LIMIT stage: the SORT stage keeps only the best 10 (totalDataSizeSorted 1,588 bytes, usedDisk false, memLimit 104,857,600 bytes).',
+          code: "db.orders.find({ status: 'cancelled' }).hint({ $natural: 1 }).sort({ amount: -1 }).limit(10)",
+          active: ['client', 'sort'],
+          edges: ['c-s'],
+          subs: { sort: '✓ 10 kept, 1,588 bytes' },
+        },
+        {
+          title: 'Every document examined',
+          note: 'totalDocsExamined 1,000,000, SORT works 1,000,012, executionTimeMillis 150–157 ms. Without the sort, returning all 50,000 matches took 147–152 ms.',
+          active: ['sort', 'coll'],
+          edges: ['s-coll'],
+          subs: { coll: '✓ 1,000,000 examined' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Operator name | node | iterator | stage |
+| Call that returns a row | `ExecProcNode` | `Read()` | `work()` → advanced |
+| LIMIT 10 without sort | 181 rows, 3 pages, 0.047 ms | 181 rows, 0.10–0.24 ms | 181 documents, 0 ms |
+| ORDER BY … LIMIT 10 | 1,000,000 rows, 31.4 ms | 1,000,000 rows, 117–171 ms | 1,000,000 documents, 150–157 ms |
+| Sort for a small limit | top-N heapsort, 27 kB | "limit input to 10 row(s)" | SORT with `limitAmount` |
+| Per-operator counters | actual time, rows, loops, buffers | actual time, rows, loops | works, advanced, needTime, docsExamined |
+
+<Pitfall>
+`rows` and `actual time` are **per loop**. A node with `actual time=0.003..0.003 rows=1 loops=2740` cost 8 ms, not 0.003 ms, and a parallel node with `rows=913 loops=3` produced 2,739 rows. Multiply before deciding which node is slow; the most expensive node is often a cheap-looking inner side of a nested loop that ran thousands of times.
+</Pitfall>
+
+## Real-world scenario: "it is fast with LIMIT"
+
+An admin page shows "latest 20 cancelled orders" and is fast in testing. In production it is slow. In testing the table was small and recent orders matched at once; the query has no `ORDER BY created_at DESC`, so it returned whatever the scan met first. Adding the `ORDER BY` to show the latest orders turned a pipelined plan into a blocking one: every cancelled order is read and sorted to find 20. The fix is an index that returns rows already in the wanted order (`(status, created_at)`), so the scan can stop early again.
+
+| Plan | Pipelined? | Rows read for 20 results |
+|---|---|---|
+| Seq Scan + Limit, no ORDER BY | ✓ | until 20 match |
+| Seq Scan + Sort + Limit | ✗ (Sort blocks) | all rows |
+| Index Scan on (status, created_at) backwards + Limit | ✓ | 20 index entries |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | The stage that produces this tree |
+| Concept 3 | The cost numbers printed next to each node |
+| [Indexing, Session 10](/blogs/databases/indexing/session-10-pagination-aggregation/concept-4-min-max-top-n) | Indexes that keep ORDER BY … LIMIT pipelined |
+| Session 6 | What a blocking Sort or Hash does when it runs out of memory |
+
+## Key takeaways
+
+1. A plan is a tree; each operator pulls rows from its child one at a time.
+2. LIMIT stops pulling: 10 cancelled orders cost 181 rows read in all three engines.
+3. Sort, hash build and most aggregates are blocking: their first row arrives after their whole input has been read (31 ms vs 0.047 ms here).
+4. `actual time` is first row..last row, and both it and `rows` are per loop; multiply by `loops`.
+5. MySQL iterators and MongoDB stages follow the same model; MongoDB's `works` counts the calls.
+
+## Check questions
+
+1. Why did `LIMIT 10` read exactly 181 rows?
+2. What does `actual time=31.350..31.351` on a Sort node tell you that the Seq Scan's `0.002..29.241` does not?
+3. An Index Scan shows `actual time=0.003..0.003 rows=1 loops=2740`. How much time and how many rows did it account for?
+4. Why did MongoDB's sorted query have no LIMIT stage?
+5. Name three blocking operators and one way to avoid each.
+6. Why can adding `ORDER BY` to a `LIMIT` query make it thousands of times slower?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-1-how-a-query-runs/concept-2-the-plan-tree/answers">Worked answers to Q1–Q6</DeepDive>

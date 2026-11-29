@@ -1,0 +1,391 @@
+---
+title: "Concept 1: The stages of a query"
+description: "A query passes through parsing, analysis, rewriting, planning and execution. Measured on a join of 1M orders with 100k customers: in PostgreSQL, parse + analyze + rewrite + plan took about 0.1 ms on a warm connection and up to 1.6 ms for the first query of a new connection, against 5 ms of execution. MySQL's profile showed 0.044 ms of optimizing against 2.77 ms of executing. MongoDB had no statistics to plan with: it raced two candidate plans, and a query that had to re-plan took 19 ms against 15 ms from the plan cache."
+type: "concept"
+tags: ["query-execution", "planner", "parser", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/query-path.html"
+  - "https://www.postgresql.org/docs/17/runtime-config-statistics.html#RUNTIME-CONFIG-STATISTICS-MONITOR"
+  - "https://dev.mysql.com/doc/refman/8.4/en/show-profile.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/general-thread-states.html"
+  - "https://www.mongodb.com/docs/manual/core/query-plans/"
+---
+
+<Tldr>
+Every engine turns the text of a query into something it can run in the same order: **parse** the text, **check** the names against the catalog, **rewrite** (views, rules), **plan** (pick how to read and join), then **execute**. On the lab's join of `orders` (1M rows) and `customers` (100k), PostgreSQL spent 0.07–0.12 ms in all the stages before execution on a warm connection and 5 ms executing. The first query on a new connection paid 0.4–1.6 ms before execution, mostly to load catalog entries into the connection's cache. A view added about 0.05 ms of rewriting and then planned to the same plan as the query written out. MySQL's `SHOW PROFILE` gave 0.044 ms to optimize and 2.77 ms to execute. MongoDB keeps no statistics, so its "planning" includes a short **race** between candidate plans; re-planning every time cost 19 ms per query against 15 ms with the plan cache. Planning is rarely the slow part of an OLTP query. Choosing the wrong plan is.
+</Tldr>
+
+## The stages
+
+| Term | Meaning |
+|---|---|
+| Parse | Turn the SQL text into a syntax tree. Only grammar is checked: no table needs to exist |
+| Analyze | Look up every name (tables, columns, functions, types) in the catalog and resolve them to object ids |
+| Rewrite | Apply rules: replace a view by its definition, apply row-level security policies |
+| Plan | Generate alternative ways to run the query, estimate their cost, keep the cheapest |
+| Execute | Run the chosen plan and send rows to the client |
+| Catalog cache | Per-connection copy of catalog rows (tables, columns, statistics) already looked up |
+| **✓ / ✗** | A stage that did work / a stage that was skipped or found its answer in a cache |
+
+The query used on this page (PostgreSQL syntax; the other engines run the same logic):
+
+```sql
+SELECT c.country, count(*), sum(o.amount)
+FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-02'   -- 2,740 orders
+GROUP BY c.country ORDER BY 2 DESC;
+```
+
+## PostgreSQL
+
+PostgreSQL can print the time each stage took. These are ordinary session settings, available to a superuser, and the reports go to the client when `client_min_messages = log`:
+
+```sql
+SET client_min_messages = log;
+SET log_parser_stats = on;     -- PARSER, PARSE ANALYSIS and REWRITER statistics
+SET log_planner_stats = on;    -- PLANNER statistics
+SET log_executor_stats = on;   -- EXECUTOR statistics
+```
+
+Each report ends with a line such as `0.000020 s user, 0.000002 s system, 0.000023 s elapsed`. The script ran the join three times on one connection, then through a view with the same definition, and was repeated in three new connections.
+
+<Flow
+  title="PostgreSQL: one query through the five stages"
+  height={360}
+  nodes={[
+    { id: 'client', label: 'Client', sub: 'sends SQL text', x: 20, y: 20, w: 200 },
+    { id: 'parser', label: 'Parser', sub: 'text → parse tree', x: 300, y: 20, w: 200 },
+    { id: 'analyze', label: 'Analyzer', sub: 'names → object ids', x: 580, y: 20, w: 200 },
+    { id: 'catalog', label: 'Catalog cache', sub: 'per connection', x: 20, y: 160, w: 200 },
+    { id: 'planner', label: 'Planner', sub: 'cheapest plan', x: 300, y: 160, w: 200 },
+    { id: 'rewrite', label: 'Rewriter', sub: 'views, rules', x: 580, y: 160, w: 200 },
+    { id: 'result', label: 'Result', sub: '5 rows', x: 20, y: 290, w: 200 },
+    { id: 'executor', label: 'Executor', sub: 'runs the plan', x: 300, y: 290, w: 200 },
+  ]}
+  edges={[
+    { id: 'c-p', from: 'client', to: 'parser', label: 'SQL' },
+    { id: 'p-a', from: 'parser', to: 'analyze', label: 'tree' },
+    { id: 'a-cat', from: 'analyze', to: 'catalog', quiet: true },
+    { id: 'a-r', from: 'analyze', to: 'rewrite' },
+    { id: 'r-pl', from: 'rewrite', to: 'planner', label: 'query' },
+    { id: 'pl-ex', from: 'planner', to: 'executor' },
+    { id: 'ex-res', from: 'executor', to: 'result', label: 'rows' },
+  ]}
+  cases={[
+    {
+      title: 'First query on a new connection',
+      path: 'parser ✓ 0.02 ms → analyzer ✓ 0.44–0.82 ms, catalog cache ✗ empty → rewriter ✓ 0.01 ms → planner ✓ 0.39–0.83 ms → executor ✓ 5.3–18.5 ms',
+      summary: 'The connection has looked up nothing yet, so analysis and planning read the catalog.',
+      steps: [
+        {
+          title: 'Parse',
+          note: 'The parser only checks grammar and builds a tree: 0.017–0.027 ms in the three new connections. A misspelled table name would still pass this stage.',
+          active: ['client', 'parser'],
+          edges: ['c-p'],
+          subs: { parser: '✓ 0.02 ms' },
+        },
+        {
+          title: 'Analyze: the catalog cache is empty',
+          note: 'Resolving orders, customers, their columns and the operators reads catalog rows into the connection\'s cache: 0.44, 0.64 and 0.82 ms in the three runs.',
+          active: ['parser', 'analyze', 'catalog'],
+          edges: ['p-a', 'a-cat'],
+          subs: { analyze: '✓ 0.44–0.82 ms', catalog: '✗ empty, filled now' },
+        },
+        {
+          title: 'Rewrite and plan',
+          note: 'No view, so the rewriter has nothing to do: 0.010–0.012 ms. The planner also loads statistics and index lists the first time: 0.39–0.83 ms.',
+          active: ['analyze', 'rewrite', 'planner', 'catalog'],
+          edges: ['a-r', 'r-pl'],
+          subs: { rewrite: '✓ 0.01 ms', planner: '✓ 0.39–0.83 ms' },
+        },
+        {
+          title: 'Execute',
+          note: 'Executor: 5.3–6.0 ms, and 18.5 ms once when the index pages were not yet in shared_buffers. Planning was 2–15% of the total on this first run.',
+          active: ['planner', 'executor', 'result'],
+          edges: ['pl-ex', 'ex-res'],
+          subs: { executor: '✓ 5.3–18.5 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Same query again, same connection',
+      path: 'parser ✓ 0.01–0.02 ms → analyzer ✓ 0.02–0.04 ms, catalog cache ✓ hit → rewriter ✓ 0.002 ms → planner ✓ 0.05–0.09 ms → executor ✓ 4.9–5.3 ms',
+      summary: 'Everything before execution now takes about 0.1 ms.',
+      subs: { catalog: '✓ warm' },
+      steps: [
+        {
+          title: 'Parse and analyze from the cache',
+          note: 'Parse 0.013–0.023 ms. Analysis drops from about 0.6 ms to 0.017–0.037 ms because every name is already in the catalog cache.',
+          active: ['client', 'parser', 'analyze', 'catalog'],
+          edges: ['c-p', 'p-a', 'a-cat'],
+          subs: { parser: '✓ 0.01–0.02 ms', analyze: '✓ 0.02–0.04 ms', catalog: '✓ hit' },
+        },
+        {
+          title: 'Plan again',
+          note: 'The text is planned again from scratch (a plain query has no plan cache): 0.052–0.087 ms. Rewriting: 0.001–0.003 ms.',
+          active: ['analyze', 'rewrite', 'planner'],
+          edges: ['a-r', 'r-pl'],
+          subs: { rewrite: '✓ 0.002 ms', planner: '✓ 0.05–0.09 ms' },
+        },
+        {
+          title: 'Execute',
+          note: 'Executor: 4.9–5.3 ms. Everything before it: about 0.1 ms, or 2% of the query.',
+          active: ['planner', 'executor', 'result'],
+          edges: ['pl-ex', 'ex-res'],
+          subs: { executor: '✓ 4.9–5.3 ms' },
+        },
+      ],
+    },
+    {
+      title: 'The same query through a view',
+      path: 'parser ✓ 0.01 ms → analyzer ✓ 0.12–0.23 ms → rewriter ✓ 0.04–0.05 ms (view expanded) → planner ✓ same plan → executor ✓ 4.9–5.1 ms',
+      summary: 'The rewriter replaces the view by its query; the planner never sees the view.',
+      steps: [
+        {
+          title: 'Query the view',
+          note: 'june_first_by_country holds the join and the GROUP BY. The query text is short, so parsing takes 0.006–0.010 ms; analysis looks up the view: 0.115–0.228 ms.',
+          code: 'SELECT * FROM june_first_by_country ORDER BY orders DESC;',
+          active: ['client', 'parser', 'analyze', 'catalog'],
+          edges: ['c-p', 'p-a', 'a-cat'],
+          subs: { analyze: '✓ 0.12–0.23 ms' },
+        },
+        {
+          title: 'Rewrite expands the view',
+          note: 'The rewriter replaces the view reference with its stored query tree: 0.042–0.051 ms, about 20 times the 0.002 ms of the plain query.',
+          active: ['analyze', 'rewrite'],
+          edges: ['a-r'],
+          subs: { rewrite: '✓ 0.04–0.05 ms, view expanded' },
+        },
+        {
+          title: 'Same plan, same time',
+          note: 'EXPLAIN of the view printed the same plan as the query written out (Hash Join, Index Scan on orders_created_at_idx, HashAggregate): planner 0.072–0.082 ms, executor 4.9–5.1 ms.',
+          active: ['rewrite', 'planner', 'executor', 'result'],
+          edges: ['r-pl', 'pl-ex', 'ex-res'],
+          subs: { planner: '✓ same plan', executor: '✓ 4.9–5.1 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Stage (ms) | First query, new connection | Repeat, same connection | Through the view |
+|---|---|---|---|
+| Parse | 0.017–0.027 | 0.013–0.023 | 0.006–0.010 |
+| Analyze | 0.44–0.82 | 0.017–0.037 | 0.115–0.228 |
+| Rewrite | 0.010–0.012 | 0.001–0.003 | 0.042–0.051 |
+| Plan | 0.39–0.83 | 0.052–0.087 | 0.072–0.082 |
+| Execute | 5.3–18.5 | 4.9–5.3 | 4.9–5.1 |
+
+Before the `orders.created_at` index existed, the same query executed in 13–19 ms (a parallel sequential scan) while the stages before it took the same fractions of a millisecond: the plan is where the time goes, not the planning.
+
+## MySQL InnoDB
+
+MySQL has no per-stage timer per query in `performance_schema` by default, but the older `SHOW PROFILE` is still there and is per session:
+
+```sql
+SET profiling = 1;
+-- run the query twice, then:
+SHOW PROFILE FOR QUERY 2;
+```
+
+<Flow
+  title="MySQL: thread states for one query"
+  height={300}
+  nodes={[
+    { id: 'client', label: 'Client', sub: 'sends SQL text', x: 20, y: 20, w: 200 },
+    { id: 'parse', label: 'Parse + open tables', sub: 'starting, Opening tables', x: 300, y: 20, w: 200 },
+    { id: 'opt', label: 'Optimizer', sub: 'optimizing, statistics', x: 580, y: 20, w: 200 },
+    { id: 'result', label: 'Result', sub: '5 rows', x: 20, y: 200, w: 200 },
+    { id: 'exec', label: 'Executor', sub: 'executing', x: 300, y: 200, w: 200 },
+    { id: 'tmp', label: 'Temporary table', sub: 'for GROUP BY', x: 580, y: 200, w: 200 },
+  ]}
+  edges={[
+    { id: 'c-p', from: 'client', to: 'parse', label: 'SQL' },
+    { id: 'p-o', from: 'parse', to: 'opt' },
+    { id: 'o-t', from: 'opt', to: 'tmp' },
+    { id: 'o-e', from: 'opt', to: 'exec', quiet: true },
+    { id: 'e-t', from: 'exec', to: 'tmp', label: 'groups' },
+    { id: 'e-r', from: 'exec', to: 'result', label: 'rows' },
+  ]}
+  cases={[
+    {
+      title: 'The join, second run in the session',
+      path: 'parse ✓ 0.07 ms (starting + opening tables) → optimizer ✓ 0.044 ms → temporary table ✓ 0.013 ms → executor ✓ 2.77 ms',
+      summary: 'The optimizer\'s whole decision took 44 microseconds.',
+      steps: [
+        {
+          title: 'starting, checking permissions, Opening tables',
+          note: 'The text is parsed in "starting" (0.043 ms); "Opening tables" (0.021 ms) finds the table definitions in the table cache.',
+          active: ['client', 'parse'],
+          edges: ['c-p'],
+          subs: { parse: '✓ 0.07 ms' },
+        },
+        {
+          title: 'optimizing, statistics, preparing',
+          note: '"optimizing" 0.010 ms rewrites conditions; "statistics" 0.027 ms is where the optimizer asks InnoDB for row estimates (an index dive on orders_created_at_idx); "preparing" 0.007 ms. Total 0.044 ms.',
+          active: ['parse', 'opt'],
+          edges: ['p-o'],
+          subs: { opt: '✓ 0.044 ms' },
+        },
+        {
+          title: 'Creating tmp table, executing',
+          note: 'An in-memory temporary table for the GROUP BY is created (0.013 ms), then "executing" runs the index range scan, 2,740 primary-key lookups into customers and the grouping: 2.77 ms.',
+          active: ['opt', 'tmp', 'exec', 'result'],
+          edges: ['o-t', 'o-e', 'e-t', 'e-r'],
+          subs: { tmp: '✓ 0.013 ms', exec: '✓ 2.77 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Thread state | Duration (ms) |
+|---|---|
+| starting | 0.043 |
+| Opening tables | 0.021 |
+| optimizing | 0.010 |
+| statistics | 0.027 |
+| preparing | 0.007 |
+| Creating tmp table | 0.013 |
+| executing | 2.770 |
+| end … cleaning up | 0.036 |
+
+`SHOW PROFILE` is deprecated (from the documentation: `performance_schema.events_stages_history` is the replacement) but still works in 8.4 and is the quickest way to see the split.
+
+## MongoDB
+
+A MongoDB query is a document, so there is no text grammar to parse; the server **canonicalizes** the filter (orders the predicates, normalizes types) into a query shape. Then it looks in the **plan cache** for that shape. If there is no active entry, it lists every index that could serve the filter, builds one **candidate plan** per usable index, and runs them all for a short trial (Concept 4). There are no statistics: the trial is the estimate.
+
+The lab collection has indexes `{ status: 1 }` and `{ created_at: 1 }`, and the query asks for cancelled orders in the first week of June:
+
+```js
+db.orders.find({ status: 'cancelled', created_at: { $gte: ISODate('2025-06-01'), $lt: ISODate('2025-06-08') } })
+```
+
+<Flow
+  title="MongoDB: plan cache hit vs a full plan"
+  height={300}
+  nodes={[
+    { id: 'client', label: 'Client', sub: 'sends a filter', x: 20, y: 20, w: 200 },
+    { id: 'canon', label: 'Canonicalize', sub: 'filter → query shape', x: 300, y: 20, w: 200 },
+    { id: 'cache', label: 'Plan cache', sub: 'entry for this shape?', x: 580, y: 20, w: 200 },
+    { id: 'result', label: 'Result', sub: '959 documents', x: 20, y: 200, w: 200 },
+    { id: 'exec', label: 'Execute', sub: 'run the plan', x: 300, y: 200, w: 200 },
+    { id: 'trial', label: 'Enumerate + trial', sub: '2 candidate plans', x: 580, y: 200, w: 200 },
+  ]}
+  edges={[
+    { id: 'c-c', from: 'client', to: 'canon', label: 'filter' },
+    { id: 'c-pc', from: 'canon', to: 'cache' },
+    { id: 'pc-t', from: 'cache', to: 'trial' },
+    { id: 'pc-e', from: 'cache', to: 'exec', quiet: true },
+    { id: 't-e', from: 'trial', to: 'exec', label: 'winner' },
+    { id: 'e-r', from: 'exec', to: 'result', label: 'docs' },
+  ]}
+  cases={[
+    {
+      title: 'No cache entry: plan from scratch',
+      path: 'canonicalize ✓ → plan cache ✗ miss → trial ✓ 2 plans × 2,003 works → execute ✓ → 19 ms per query',
+      summary: 'Every run pays for the race between the two indexes.',
+      steps: [
+        {
+          title: 'Shape and cache lookup',
+          note: 'The plan cache was cleared before each of 21 runs (getPlanCache().clear()). Lookup: miss.',
+          active: ['client', 'canon', 'cache'],
+          edges: ['c-c', 'c-pc'],
+          subs: { cache: '✗ miss' },
+        },
+        {
+          title: 'Race two candidate plans',
+          note: 'One plan per usable index: IXSCAN status_1 and IXSCAN created_at_1, each followed by FETCH. Both ran 2,003 works; created_at_1 produced 101 documents first and won (Concept 4).',
+          active: ['cache', 'trial'],
+          edges: ['pc-t'],
+          subs: { trial: '✓ created_at_1 wins' },
+        },
+        {
+          title: 'Run the winner',
+          note: 'The winner continues from where the trial stopped: 19,178 keys and documents examined, 959 returned. Median from the client: 19 ms.',
+          active: ['trial', 'exec', 'result'],
+          edges: ['t-e', 'e-r'],
+          subs: { exec: '✓ 19 ms total' },
+        },
+      ],
+    },
+    {
+      title: 'Active cache entry',
+      path: 'canonicalize ✓ → plan cache ✓ hit (active) → trial ✗ skipped → execute ✓ → 15 ms per query',
+      summary: 'From the second run on, the cached plan is used without a race.',
+      steps: [
+        {
+          title: 'The entry becomes active',
+          note: 'After the first run the cache held an entry with isActive false and works 2003; after the second run, isActive true. Different dates still match the entry: the shape ignores the values.',
+          active: ['client', 'canon', 'cache'],
+          edges: ['c-c', 'c-pc'],
+          subs: { cache: '✓ hit, isActive true' },
+        },
+        {
+          title: 'Run the cached plan',
+          note: 'explain() reports winningPlan.isCached: true. Median from the client over 21 runs: 15 ms, against 19 ms with re-planning.',
+          active: ['cache', 'exec', 'result', 'trial'],
+          edges: ['pc-e', 'e-r'],
+          subs: { exec: '✓ 15 ms total', trial: '✗ skipped' },
+        },
+      ],
+    },
+  ]}
+/>
+
+`explain()` reports `optimizationTimeMillis` of 3–5 ms for this query whether or not the cache has an entry, because explain runs the candidate plans to report on them. Time from the client is the honest number.
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Parse | SQL grammar → tree | SQL grammar → tree | none (the query is a document) |
+| Name resolution | analyzer + per-connection catalog cache | open tables from the table cache | collection and index metadata |
+| Rewrite | views, rules, row security | views merged or materialized | none |
+| Estimate | statistics from `ANALYZE` | index dives + index statistics | a trial run of each candidate plan |
+| Plan reuse | none for plain queries (prepared statements: Session 5) | none for plain queries | plan cache per query shape |
+| Measured planning | 0.05–0.09 ms warm | 0.044 ms | about 4 ms extra per query when re-planning |
+
+<Pitfall>
+Short-lived connections pay the catalog-cache cost on every first query: 0.4–0.8 ms of analysis and 0.4–0.8 ms of planning in the lab, several times the 0.1 ms of a warm connection. An application that opens a connection per request and runs one query on it spends more time loading catalogs than planning. A connection pool keeps the caches warm.
+</Pitfall>
+
+## Real-world scenario: blaming the planner
+
+A seller dashboard query takes 300 ms and someone proposes prepared statements "to avoid planning". On a warm connection the planner time for a join like this one is under 0.1 ms. `EXPLAIN (ANALYZE)` prints `Planning Time` and `Execution Time` separately: if planning is 0.3 ms of 300 ms, caching the plan saves 0.1%. The useful question is which plan node spends the 300 ms (Concept 2) and whether the planner's choice was right (Concept 4, Session 3).
+
+| Symptom | Check | Typical cause |
+|---|---|---|
+| Planning Time large | many partitions, many joins, first query on a new connection | catalog loading, join search (Session 4) |
+| Execution Time large | the node with the most actual time | wrong plan or missing index |
+| MongoDB slow on first run only | plan cache empty | trial period of many candidate indexes |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | What the executor actually runs: the plan tree |
+| Concept 3 | How the planner puts a number on each alternative |
+| [Lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) | Reproduce the stage timings |
+| [Partitioning and sharding, Session 2](/blogs/databases/partitioning-sharding/session-2-partitioning-postgresql/concept-4-how-many-partitions) | Planning time growing to 393 ms with 731 partitions on a new connection |
+
+## Key takeaways
+
+1. Every engine parses, resolves names, plans and executes; only MongoDB replaces statistics with a trial run.
+2. On a warm PostgreSQL connection all the stages before execution took about 0.1 ms; the first query of a connection took 0.4–1.6 ms because of catalog loading.
+3. A view costs a few hundredths of a millisecond of rewriting and is planned exactly like the query it stands for.
+4. MySQL's optimizer took 0.044 ms for the join; `SHOW PROFILE` splits a query into thread states.
+5. MongoDB's plan cache saved about 4 ms per query by skipping the race between candidate plans.
+
+## Check questions
+
+1. Which stage rejects `SELEC * FROM orders`, and which rejects `SELECT * FROM orderz`?
+2. Why did the first query on a new PostgreSQL connection spend 0.44–0.82 ms in analysis and the second only 0.02–0.04 ms?
+3. What does the rewriter do with a view, and how did that show in the timings and the plan?
+4. Which MySQL thread state includes the optimizer's row estimates, and how long did it take here?
+5. What does MongoDB do instead of reading statistics, and when does it skip that step?
+6. A query takes 300 ms. How do you decide whether caching its plan could help?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-1-how-a-query-runs/concept-1-stages-of-a-query/answers">Worked answers to Q1–Q6</DeepDive>
