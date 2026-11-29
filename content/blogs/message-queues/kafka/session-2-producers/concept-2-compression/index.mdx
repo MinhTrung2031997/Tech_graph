@@ -1,0 +1,232 @@
+---
+title: "Concept 2: Compression is per batch"
+description: "The producer compresses each record batch; the broker stores and serves it compressed; the consumer decompresses. 100,000 JSON orders took 98.9 MB uncompressed, 26.2 MB with lz4, 23.0 MB with snappy, 10.8 MB with gzip and 9.8 MB with zstd. zstd cost the producer 721 ms of CPU against 561 ms without compression; gzip cost 2,738 ms. The same zstd on one-record batches gave only 50.0 MB: compression needs batches."
+type: "concept"
+tags: ["kafka", "producer", "compression", "zstd", "lz4", "gzip", "snappy"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#producerconfigs_compression.type"
+  - "https://kafka.apache.org/documentation/#topicconfigs_compression.type"
+  - "https://kafka.apache.org/documentation/#design_compression"
+  - "https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md"
+---
+
+<Tldr>
+Kafka compression is done by the **producer, one record batch at a time**: the records of a batch are compressed together and the batch header says which codec (`compresscodec` in `kafka-dump-log`). The broker writes the compressed batch to disk and replicates and serves it **as is** (with the topic's default `compression.type = producer`); the **consumer** decompresses. Measured with 100,000 JSON orders in batches of about 1,000: **98.9 MB** uncompressed, **26.2 MB** lz4, **23.0 MB** snappy, **10.8 MB** gzip, **9.8 MB** zstd (10.1×). Producer CPU for the 100,000 orders: **561 ms** without compression, **675–721 ms** with lz4, snappy or zstd, **2,738 ms** with gzip. zstd on **one-record batches** shrank the same orders only 2× (50.0 MB): each batch is compressed on its own, so there is nothing to find repeated. These orders are synthetic and very repetitive; expect lower ratios on real data, but the same ranking.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `compression.type` (producer) | Codec the producer uses: `none`, `gzip`, `snappy`, `lz4`, `zstd` (`compression.codec` in librdkafka) |
+| `compression.type` (topic) | What the broker stores. Default `producer`: keep the producer's batch unchanged. Any other value makes the broker re-compress |
+| Compressed batch | Batch header (uncompressed) + all records compressed as one block. `attributes` in the header records the codec |
+| Ratio | Uncompressed size ÷ compressed size, measured on the `.log` files |
+| CPU time | `process.cpuUsage()` of the client process, which includes librdkafka's threads; steadier than wall time on a shared host |
+| **✓ / ✗** | Bytes saved / bytes or CPU spent |
+
+The test (`s2-compress.mjs`): 100,000 orders (98.6 MB of key + value) into a fresh one-partition topic per codec, sent 1,000 per `send()`, so batches of about 1,000 orders. Sizes are of the `.log` files. CPU is the median of 3 producer runs; consumer CPU is per 100,000 orders, averaged over 2 runs of 400,000.
+
+## Without compression
+
+<Flow
+  title="Kafka: a batch of 1,000 orders, compression.type = none"
+  height={300}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'batch of 1,000 orders', x: 20, y: 20, w: 190 },
+    { id: 'wire', label: 'Network', sub: 'ProduceRequest', x: 20, y: 160, w: 190 },
+    { id: 'broker', label: 'Broker', sub: 'append as received', x: 300, y: 160, w: 190 },
+    { id: 'log', label: 'cz-none-0 .log', sub: 'bytes on disk', x: 300, y: 20, w: 190 },
+    { id: 'consumer', label: 'Consumer', sub: 'reads records', x: 590, y: 160, w: 180 },
+    { id: 'cost', label: '✗ Bytes everywhere', sub: 'disk, network, replicas', x: 590, y: 20, w: 180 },
+  ]}
+  edges={[
+    { id: 'p-w', from: 'producer', to: 'wire' },
+    { id: 'w-b', from: 'wire', to: 'broker' },
+    { id: 'b-l', from: 'broker', to: 'log' },
+    { id: 'b-c', from: 'broker', to: 'consumer', label: 'fetch' },
+    { id: 'l-cost', from: 'log', to: 'cost', quiet: true },
+  ]}
+  cases={[
+    {
+      title: '100,000 orders, no codec',
+      path: 'producer: no CPU for compression ✓ → 98.9 MB on the network ✗ → 98.9 MB on disk ✗ → consumer reads directly ✓',
+      summary: 'Cheapest on CPU, most expensive on every byte.',
+      steps: [
+        {
+          title: 'Batch built, sent as is',
+          note: 'The producer builds batches of about 1,000 orders (about 990 KB) and sends them unchanged. Producer CPU for 100,000 orders: 561 ms (median of 3).',
+          code: "kafka().producer({ 'compression.codec': 'none' })",
+          active: ['producer', 'wire', 'broker'],
+          edges: ['p-w', 'w-b'],
+          subs: { producer: 'CPU 561 ms / 100k', wire: '98.9 MB sent' },
+        },
+        {
+          title: 'Stored byte for byte',
+          note: 'The broker appends the batches: 98,866,278 bytes of .log for 100,000 orders. Every replica stores and receives the same 98.9 MB (Session 4).',
+          active: ['broker', 'log', 'cost'],
+          edges: ['b-l', 'l-cost'],
+          subs: { log: '98,866,278 B', cost: '✗ 98.9 MB per copy' },
+        },
+        {
+          title: 'Consumer reads records directly',
+          note: 'No decompression: 472 ms of consumer CPU per 100,000 orders.',
+          active: ['broker', 'consumer'],
+          edges: ['b-c'],
+          subs: { consumer: 'CPU 472 ms / 100k' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## With compression
+
+<Flow
+  title="Kafka: the same batches compressed by the producer"
+  height={330}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'batch of records', x: 20, y: 20, w: 190 },
+    { id: 'codec', label: 'Codec', sub: 'compresses the batch', x: 20, y: 150, w: 190 },
+    { id: 'broker', label: 'Broker', sub: 'stores as received', x: 300, y: 150, w: 190 },
+    { id: 'log', label: '.log file', sub: 'compressed batches', x: 300, y: 20, w: 190 },
+    { id: 'consumer', label: 'Consumer', sub: 'decompresses', x: 590, y: 150, w: 180 },
+    { id: 'saved', label: '✓ Bytes saved', sub: 'disk and network', x: 590, y: 20, w: 180 },
+    { id: 'cpu', label: '✗ CPU spent', sub: 'producer + consumer', x: 300, y: 270, w: 190 },
+  ]}
+  edges={[
+    { id: 'p-c', from: 'producer', to: 'codec' },
+    { id: 'c-b', from: 'codec', to: 'broker' },
+    { id: 'b-l', from: 'broker', to: 'log' },
+    { id: 'b-con', from: 'broker', to: 'consumer', label: 'fetch' },
+    { id: 'l-s', from: 'log', to: 'saved', quiet: true },
+    { id: 'c-cpu', from: 'codec', to: 'cpu', quiet: true },
+    { id: 'con-cpu', from: 'consumer', to: 'cpu', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'zstd, batches of ~1,000',
+      path: 'producer → zstd ✓ (+160 ms CPU) → broker stores 9.8 MB ✓ (10.1×) → consumer decompresses (+223 ms CPU) ✓',
+      summary: 'A tenth of the bytes for about 30% more client CPU.',
+      steps: [
+        {
+          title: 'Compress the whole batch',
+          note: 'The producer compresses each batch of about 1,000 orders as one block with zstd. Producer CPU: 721 ms per 100,000 orders against 561 ms uncompressed.',
+          code: "kafka().producer({ 'compression.codec': 'zstd' })",
+          active: ['producer', 'codec', 'cpu'],
+          edges: ['p-c', 'c-cpu'],
+          subs: { codec: 'zstd, 1 block / batch', cpu: 'producer 721 ms' },
+        },
+        {
+          title: 'Broker stores it compressed',
+          note: 'The batch header stays readable (offsets, count, codec); the records stay compressed. The broker assigns offsets in the header without recompressing (documented behaviour for the default topic setting compression.type = producer). 9,830,828 bytes of .log for 100,000 orders.',
+          code: 'baseOffset: 0 lastOffset: 999 count: 1000 ... compresscodec: zstd',
+          active: ['codec', 'broker', 'log', 'saved'],
+          edges: ['c-b', 'b-l', 'l-s'],
+          subs: { log: '9,830,828 B', saved: '✓ 10.1× smaller' },
+        },
+        {
+          title: 'Consumer decompresses',
+          note: 'The consumer receives the compressed batch and decompresses it: 695 ms of CPU per 100,000 orders against 472 ms uncompressed.',
+          active: ['broker', 'consumer', 'cpu'],
+          edges: ['b-con', 'con-cpu'],
+          subs: { consumer: 'CPU 695 ms / 100k', cpu: 'consumer +223 ms' },
+        },
+      ],
+    },
+    {
+      title: 'gzip, batches of ~1,000',
+      path: 'producer → gzip ✓ but 2,738 ms CPU ✗ → broker stores 10.8 MB ✓ (9.1×) → consumer 1,303 ms CPU ✗',
+      summary: 'Ratio close to zstd at about four times the producer CPU.',
+      steps: [
+        {
+          title: 'gzip on the producer',
+          note: 'Same batches, gzip: 2,738 ms of producer CPU, almost 5 times the uncompressed run and nearly 4 times zstd.',
+          active: ['producer', 'codec', 'cpu'],
+          edges: ['p-c', 'c-cpu'],
+          subs: { codec: 'gzip', cpu: 'producer 2,738 ms' },
+        },
+        {
+          title: 'Slightly bigger than zstd',
+          note: '10,849,982 bytes (9.1×), 10% more than zstd. The consumer spent 1,303 ms per 100,000 orders decompressing, almost twice zstd.',
+          active: ['broker', 'log', 'saved', 'consumer'],
+          edges: ['c-b', 'b-l', 'l-s', 'b-con', 'con-cpu'],
+          subs: { log: '10,849,982 B', saved: '✓ 9.1×', consumer: 'CPU 1,303 ms / 100k' },
+        },
+      ],
+    },
+    {
+      title: 'zstd on one-record batches',
+      path: 'producer → each order compressed alone ✗ → broker stores 50.0 MB (2.0×) ✗ → ratio lost',
+      summary: 'Compression only sees one batch, so batching decides the ratio.',
+      steps: [
+        {
+          title: 'Nothing to compare with',
+          note: 'Same 100,000 orders, zstd, but batch.num.messages = 1: each order is compressed on its own. The field names and repeated values that make JSON compressible appear only once per block.',
+          code: "kafka().producer({ 'compression.codec': 'zstd', 'batch.num.messages': 1 })",
+          active: ['producer', 'codec'],
+          edges: ['p-c'],
+          subs: { producer: '1 order per batch', codec: 'zstd, 1 order / block' },
+        },
+        {
+          title: '50.0 MB instead of 9.8 MB',
+          note: '50,032,529 bytes: 2.0× instead of 10.1×. With 16-record batches (batch.size 16,384) zstd reached 13.3 MB (7.4×). And it cost more CPU: 8,661 ms for the producer, 12 times the batched run.',
+          active: ['broker', 'log', 'cpu'],
+          edges: ['c-b', 'b-l', 'c-cpu'],
+          subs: { log: '50,032,529 B', cpu: 'producer 8,661 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## The numbers
+
+100,000 orders, 98.6 MB of key + value:
+
+| Codec | On disk | Ratio | Producer CPU | Consumer CPU |
+|---|---|---|---|---|
+| none | 98,866,278 B | 1.0× | 561 ms | 472 ms |
+| lz4 | 26,204,121 B | 3.8× | 675 ms | 570 ms |
+| snappy | 23,026,949 B | 4.3× | 700 ms | 585 ms |
+| gzip | 10,849,982 B | 9.1× | 2,738 ms | 1,303 ms |
+| zstd | 9,830,828 B | 10.1× | 721 ms | 695 ms |
+
+zstd by batch size: 1 record per batch 50,032,529 B (2.0×), 16 per batch 13,310,588 B (7.4×), about 1,000 per batch 9,830,828 B (10.1×). lz4 on one-record batches: 66,862,784 B (1.5×). Wall-clock times varied by up to 6× between runs on the shared host and are not used here.
+
+<Pitfall>
+Setting `compression.type` on the **topic** to a codec different from the producer's makes the broker decompress and re-compress every batch on the write path, moving the CPU cost to the broker. Leave the topic at `producer` and choose the codec in the producers. Also, every consumer of the topic must support the codec: zstd needs clients from Kafka 2.1 or later.
+</Pitfall>
+
+## Real-world scenario: cross-region order replication
+
+A brand runs its order platform in Singapore and mirrors the order topic to a reporting cluster in another region; cross-region traffic is billed per GB. The topic carries JSON order events like the ones here. With producers on `compression.type = zstd` and the default linger of 5 ms, batches are large and the topic shrinks by several times; the mirror and every consumer then move the compressed batches, so the transfer bill falls by the same factor. The cost is a few hundred milliseconds of CPU per 100,000 events on each producer and consumer. gzip would save about the same bytes for four times the producer CPU, which is why zstd (or lz4, when CPU is the tighter limit) is the usual choice.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Bigger batches (`linger.ms`) improve the ratio: 2.0× → 10.1× here |
+| [Session 1, Concept 3](/blogs/message-queues/kafka/session-1-the-log/concept-3-record-batches) | The batch header stays uncompressed; the records inside are compressed together |
+| [Session 4](/blogs/message-queues/kafka/session-4-replication/lab) | Replicas fetch the compressed batches: compression cuts replication traffic too |
+| [Session 2 lab](/blogs/message-queues/kafka/session-2-producers/lab) | Exercise 2 reproduces the table |
+
+## Key takeaways
+
+1. The producer compresses whole batches; the broker stores and serves them compressed; the consumer decompresses.
+2. On these JSON orders: zstd 10.1×, gzip 9.1×, snappy 4.3×, lz4 3.8×.
+3. zstd, lz4 and snappy added 20–30% client CPU; gzip added almost 400% on the producer.
+4. Small batches ruin the ratio: zstd fell from 10.1× to 2.0× with one record per batch.
+5. Keep the topic's `compression.type = producer` so the broker does not re-compress.
+
+## Check questions
+
+1. Which component compresses, which stores compressed data, and which decompresses?
+2. zstd shrank 100,000 orders 10.1× in batches of 1,000 but only 2.0× in batches of one. Why?
+3. Why can the broker assign offsets to a compressed batch without decompressing it?
+4. What happens if the topic's `compression.type` is `lz4` and the producers send zstd?
+5. gzip and zstd gave similar sizes. Which would you choose for a high-volume producer, and why?
+6. These orders compressed 10×. Why might your real order events compress less, and how would you find out?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-2-producers/concept-2-compression/answers">Worked answers to Q1–Q6</DeepDive>

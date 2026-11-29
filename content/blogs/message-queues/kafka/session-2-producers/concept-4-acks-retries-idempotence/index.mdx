@@ -1,0 +1,316 @@
+---
+title: "Concept 4: acks, retries and the idempotent producer"
+description: "acks decides when the producer counts a message as delivered; retries decide what happens when no answer comes; idempotence lets the broker drop retried duplicates. With the broker killed for 3 s, acks=0 reported all 20,000 orders delivered while 400 never reached the log. With the broker frozen for 6 s and a 1.5 s client timeout, acks=1 without idempotence wrote 60 and 100 duplicate orders in two runs; the idempotent producer wrote none, because the broker recognised the retried batches by producer id and sequence number."
+type: "concept"
+tags: ["kafka", "producer", "acks", "retries", "idempotence", "duplicates", "delivery-guarantees"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#producerconfigs_acks"
+  - "https://kafka.apache.org/documentation/#producerconfigs_enable.idempotence"
+  - "https://kafka.apache.org/documentation/#semantics"
+  - "https://github.com/confluentinc/librdkafka/blob/master/INTRODUCTION.md#idempotent-producer"
+---
+
+<Tldr>
+**`acks`** is when the broker answers: `0` never (the producer counts the message as sent when it leaves), `1` after the leader appended it, `all` after every in-sync replica has it (Session 4; on this single broker `all` behaves like `1`). When no answer comes in time, the producer **retries** the batch. If the first attempt did reach the log, the retry is a **duplicate**. The **idempotent producer** fixes that: it gets a producer id from the broker and numbers its batches per partition (`baseSequence`); the broker keeps the last sequence numbers and acknowledges a repeated batch without writing it again. Measured with 20,000 orders at 2,000/s: broker **killed** for 3 s with `acks=0` → the producer reported **20,000 delivered**, the log held **19,600**. Broker **frozen** for 6 s with a 1.5 s client timeout, `acks=1`, idempotence off → **60** and **100** duplicates (whole batches written twice: orders 7720-7819 again at offsets 7820-7919). Same with idempotence on → **0** duplicates in both runs. Idempotence is **off by default** in librdkafka-based clients, including this one; the Java client turns it on by default.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `acks=0` | The broker sends no reply. The client never learns the offset: its delivery report showed `baseOffset: -1001` |
+| `acks=1` | The leader replies after appending the batch to its log (page cache, not fsync) |
+| `acks=all` (`-1`) | The leader replies after all in-sync replicas have the batch. Same as `1` with one broker |
+| Retry | Re-sending a batch after a timeout or a retriable error. librdkafka retries until `message.timeout.ms` (300 s) expires |
+| Request / socket timeout | How long the client waits for a reply before it gives up on the connection (`socket.timeout.ms`, 60 s default in librdkafka; 1.5 s in the test) |
+| Producer id (PID) | A number the broker assigns to an idempotent producer (`producerId: 1000` in the dump) |
+| Sequence number | Per partition, the number of the batch's first record (`baseSequence`). The broker rejects or drops gaps and repeats |
+| Duplicate | The same order written at two offsets |
+| **✓ / ✗** | Written once and acknowledged / lost, duplicated or unknown |
+
+The test (`s2-crash.mjs`): one producer sends orders 0–19,999 at 2,000/s to a fresh one-partition topic; a script kills or freezes the broker 4 s into the run. Afterwards `s2-count.mjs` reads the topic and counts distinct, missing and duplicated order ids.
+
+## acks=0
+
+<Flow
+  title="Kafka producer, acks = 0, broker killed for 3 s"
+  height={300}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'acks=0', x: 20, y: 20, w: 180 },
+    { id: 'socket', label: 'TCP connection', sub: 'bytes written', x: 20, y: 180, w: 180 },
+    { id: 'broker', label: 'Broker', sub: 'running', x: 310, y: 180, w: 180 },
+    { id: 'log', label: 'cr-a0-0 log', sub: 'offsets', x: 310, y: 95, w: 180 },
+    { id: 'report', label: 'Delivery report', sub: 'no broker reply', x: 600, y: 20, w: 170 },
+    { id: 'lost', label: '✗ Lost', sub: 'never appended', x: 600, y: 180, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-s', from: 'producer', to: 'socket' },
+    { id: 's-b', from: 'socket', to: 'broker' },
+    { id: 'b-l', from: 'broker', to: 'log' },
+    { id: 'p-r', from: 'producer', to: 'report', label: 'no wait' },
+    { id: 'b-lost', from: 'broker', to: 'lost', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Normal send',
+      path: 'producer → socket ✓ → report immediately ✓ (offset -1001) → broker appends later ✓',
+      summary: 'Fastest: 0.07 ms median, because nobody waits for the broker.',
+      steps: [
+        {
+          title: 'Delivered = written to the socket',
+          note: 'With acks=0 the client resolves send() as soon as the request is written to the connection. One send at a time: median 0.07 ms, 99th percentile 0.80 ms. The report carries baseOffset -1001: the client never learns the offset.',
+          code: "kafka({ acks: 0 }).producer()\n// first reply: {\"partition\":0,\"errorCode\":0,\"baseOffset\":\"-1001\"}",
+          active: ['producer', 'socket', 'report'],
+          edges: ['p-s', 'p-r'],
+          subs: { report: '✓ at once, offset -1001' },
+        },
+        {
+          title: 'The broker appends',
+          note: 'Normally the broker reads the request and appends the batch a moment later. Nobody checks.',
+          active: ['socket', 'broker', 'log'],
+          edges: ['s-b', 'b-l'],
+          subs: { log: '✓ appended' },
+        },
+      ],
+    },
+    {
+      title: 'Broker killed for 3 s',
+      path: 'producer → socket ✓ → report ✓ → broker ✗ killed → batches in flight never appended ✗ → 400 orders lost, 0 errors',
+      summary: 'The producer believed all 20,000 were delivered.',
+      steps: [
+        {
+          title: 'Kill at +4 s',
+          note: 'docker kill mqk1-kafka at +4 s: requests already written to the socket, and those written before the client noticed the connection was gone, are never processed.',
+          active: ['socket', 'broker', 'lost'],
+          edges: ['s-b', 'b-lost'],
+          subs: { broker: '✗ killed', lost: '✗ in-flight batches' },
+        },
+        {
+          title: '20,000 "delivered", 19,600 written',
+          note: 'The broker was back 3 s later and the producer carried on. Its count: 20,000 delivered, 0 failed. The topic: 19,600 orders, 400 missing, no error anywhere.',
+          active: ['producer', 'report', 'log', 'lost'],
+          edges: ['p-r'],
+          subs: { report: '20,000 "delivered"', log: '19,600 orders', lost: '✗ 400 missing' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## acks=1 without idempotence
+
+<Flow
+  title="Kafka producer, acks = 1, idempotence off"
+  height={340}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'acks=1, PID -1', x: 20, y: 20, w: 180 },
+    { id: 'req1', label: 'Request #1', sub: 'orders 7720-7739', x: 20, y: 160, w: 180 },
+    { id: 'timeout', label: 'Reply in 1.5 s?', sub: 'socket.timeout.ms', x: 300, y: 160, w: 190 },
+    { id: 'ack', label: '✓ Acknowledged', sub: 'offset returned', x: 300, y: 20, w: 190 },
+    { id: 'retry', label: '✗ Retry', sub: 'new connection', x: 300, y: 280, w: 190 },
+    { id: 'o1', label: 'Offsets 7720-7739', sub: 'empty', x: 600, y: 20, w: 170 },
+    { id: 'o2', label: 'Offsets 7820-7839', sub: 'empty', x: 600, y: 280, w: 170 },
+    { id: 'broker', label: 'Broker', sub: 'running', x: 600, y: 160, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-r1', from: 'producer', to: 'req1' },
+    { id: 'r1-t', from: 'req1', to: 'timeout' },
+    { id: 't-ack', from: 'timeout', to: 'ack', label: '✓' },
+    { id: 't-retry', from: 'timeout', to: 'retry', label: '✗' },
+    { id: 'ack-o1', from: 'ack', to: 'o1', quiet: true },
+    { id: 'retry-b', from: 'retry', to: 'broker' },
+    { id: 'b-o1', from: 'broker', to: 'o1', quiet: true },
+    { id: 'b-o2', from: 'broker', to: 'o2', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Broker killed for 3 s',
+      path: 'requests fail fast (connection refused) → retried after restart ✓ → 20,000 written, 0 missing, 0 duplicated ✓',
+      summary: 'A clean crash: nothing was half-done, so retries were safe.',
+      steps: [
+        {
+          title: 'Connection refused, keep the batches',
+          note: 'Killed at +4 s: the connection drops and new connections are refused. With acks=1, nothing is counted as delivered without a reply, so the client keeps the unacknowledged batches and retries.',
+          active: ['producer', 'req1', 'timeout', 'retry', 'broker'],
+          edges: ['p-r1', 'r1-t', 't-retry', 'retry-b'],
+          subs: { broker: '✗ killed, then back', timeout: '✗ connection lost' },
+        },
+        {
+          title: 'All 20,000, exactly once',
+          note: 'After the restart the retried batches were appended. 20,000 delivered, 20,000 distinct orders in the log, 0 missing, 0 duplicated. Batches written before the kill were already acknowledged; those not written were rejected, so no batch was both written and unacknowledged.',
+          active: ['broker', 'o1', 'ack'],
+          edges: ['b-o1', 'ack-o1'],
+          subs: { o1: '✓ written once', ack: '✓ 20,000 acked' },
+        },
+      ],
+    },
+    {
+      title: 'Broker frozen for 6 s: duplicates',
+      path: 'request #1 waits in the frozen broker\'s socket → no reply in 1.5 s ✗ → retry → broker wakes up, appends #1 ✓ AND the retry ✓ → 100 duplicates ✗',
+      summary: 'The first attempt was not lost, only late: the retry wrote it again.',
+      steps: [
+        {
+          title: 'The broker freezes',
+          note: 'docker pause at +4 s stops the broker process; its connections stay open. Request #1, carrying orders 7720-7739, sits unread in the broker\'s receive buffer.',
+          active: ['producer', 'req1', 'timeout'],
+          edges: ['p-r1', 'r1-t'],
+          subs: { broker: '✗ frozen', req1: 'waiting in socket' },
+        },
+        {
+          title: 'No reply in 1.5 s: retry',
+          note: 'socket.timeout.ms = 1,500 expires. The client cannot know whether request #1 was processed, so it reconnects and queues the same batch again.',
+          active: ['timeout', 'retry'],
+          edges: ['t-retry'],
+          subs: { timeout: '✗ no reply in 1.5 s', retry: 'same 20 orders again' },
+        },
+        {
+          title: 'Both copies are appended',
+          note: 'At +10 s the broker resumes: it processes request #1 from the old connection (offsets 7720-7739), then the retry (offsets 7820-7839). Without a producer id the broker cannot tell they are the same batch.',
+          code: 'ORD-000007720  offsets 7720 7820\nORD-000007721  offsets 7721 7821',
+          active: ['retry', 'broker', 'o1', 'o2'],
+          edges: ['retry-b', 'b-o1', 'b-o2'],
+          subs: { o1: '✓ original', o2: '✗ duplicate' },
+        },
+        {
+          title: '20,100 messages for 20,000 orders',
+          note: 'The producer saw 20,000 delivered, 0 failed. The topic held 20,100 messages: orders 7720-7819 written a second time at offsets 7820-7919, 0 missing, 0 out of order. A second run gave 60 duplicates.',
+          active: ['producer', 'ack', 'o2'],
+          edges: ['t-ack'],
+          subs: { ack: '20,000 acked', o2: '✗ 100 duplicates' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## acks=all with the idempotent producer
+
+<Flow
+  title="Kafka idempotent producer, acks = all, broker frozen for 6 s"
+  height={340}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'idempotent', x: 20, y: 20, w: 180 },
+    { id: 'pid', label: 'InitProducerId', sub: 'PID from broker', x: 20, y: 160, w: 180 },
+    { id: 'retry', label: 'Retried batch', sub: 'same PID + sequence', x: 20, y: 280, w: 180 },
+    { id: 'check', label: 'Sequence check', sub: 'last 5 batches / PID', x: 310, y: 160, w: 190 },
+    { id: 'new', label: '✓ New sequence', sub: 'append', x: 310, y: 20, w: 190 },
+    { id: 'dup', label: '✓ Already have it', sub: 'ack, do not append', x: 310, y: 280, w: 190 },
+    { id: 'log', label: 'pz-i1-0 log', sub: 'each batch once', x: 600, y: 20, w: 170 },
+    { id: 'reply', label: 'Ack to producer', sub: 'original offset', x: 600, y: 280, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-pid', from: 'producer', to: 'pid' },
+    { id: 'pid-c', from: 'pid', to: 'check' },
+    { id: 'c-new', from: 'check', to: 'new', label: 'new' },
+    { id: 'new-log', from: 'new', to: 'log' },
+    { id: 'r-c', from: 'retry', to: 'check', quiet: true },
+    { id: 'c-dup', from: 'check', to: 'dup', label: 'repeat' },
+    { id: 'dup-reply', from: 'dup', to: 'reply' },
+  ]}
+  cases={[
+    {
+      title: 'Normal sends: numbered batches',
+      path: 'InitProducerId ✓ PID 1000 → batch seq 0-1010 ✓ new → append → batch seq 1011-1519 ✓ new → append',
+      summary: 'Every batch carries the producer id and the sequence of its first record.',
+      steps: [
+        {
+          title: 'Get a producer id',
+          note: 'On connect, an idempotent producer asks for a producer id: PID 1000, epoch 0 in the lab. Idempotence also forces acks=all and at most 5 requests in flight per connection.',
+          code: "kafka({ acks: -1 }).producer({ 'enable.idempotence': true })",
+          active: ['producer', 'pid'],
+          edges: ['p-pid'],
+          subs: { pid: '✓ PID 1000, epoch 0' },
+        },
+        {
+          title: 'Numbered batches',
+          note: 'Each batch header carries the PID and its sequence numbers, per partition. The broker appends a batch only if its baseSequence is exactly the next expected one.',
+          code: 'baseOffset: 0    lastOffset: 1010 count: 1011 baseSequence: 0    lastSequence: 1010 producerId: 1000\nbaseOffset: 1011 lastOffset: 1519 count: 509  baseSequence: 1011 lastSequence: 1519 producerId: 1000',
+          active: ['pid', 'check', 'new', 'log'],
+          edges: ['pid-c', 'c-new', 'new-log'],
+          subs: { check: 'expect next sequence', new: '✓ 0-1010, 1011-1519' },
+        },
+      ],
+    },
+    {
+      title: 'Broker frozen for 6 s: the retry is dropped',
+      path: 'request #1 waits ✗ no reply → retry with the same PID + sequence → broker appends #1 ✓ → retry: sequence already written → ack without append ✓ → 0 duplicates',
+      summary: 'Same failure as before; the broker recognises the repeat.',
+      steps: [
+        {
+          title: 'Same freeze, same retry',
+          note: 'docker pause for 6 s, socket.timeout.ms 1,500: the client times out and resends the batch, as before. The resent batch carries the same PID and the same baseSequence.',
+          active: ['retry', 'check'],
+          edges: ['r-c'],
+          subs: { retry: 'same PID, same sequence' },
+        },
+        {
+          title: 'First copy appended',
+          note: 'When the broker resumes it processes the original request first: its sequence is the next expected one, so it is appended.',
+          active: ['check', 'new', 'log'],
+          edges: ['c-new', 'new-log'],
+          subs: { new: '✓ original appended' },
+        },
+        {
+          title: 'Retry recognised: acknowledged, not written',
+          note: 'Then the retry arrives with a sequence the broker has already written for PID 1000. It is one of the last 5 batches the broker remembers for that producer and partition, so the broker replies success with the original offset and writes nothing.',
+          active: ['check', 'dup', 'reply'],
+          edges: ['c-dup', 'dup-reply'],
+          subs: { dup: '✓ dropped duplicate', reply: '✓ original offset' },
+        },
+        {
+          title: '20,000 messages, 0 duplicates',
+          note: 'Two runs: 20,000 messages, 20,000 distinct orders, 0 missing, 0 duplicated, 0 out of order each time. The freeze only delayed the orders.',
+          active: ['log', 'reply'],
+          subs: { log: '✓ 20,000, each once' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## The numbers
+
+| Setting | Latency, one send at a time (p50 / p99) | Broker killed 3 s | Broker frozen 6 s, 1.5 s timeout |
+|---|---|---|---|
+| acks=0 | 0.07 / 0.80 ms | 20,000 "delivered", **400 lost** | not run |
+| acks=1, idempotence off | 0.33 / 2.47 ms | 0 lost, 0 duplicates | **60 and 100 duplicates**, 0 lost |
+| acks=all, idempotence on | 0.36 / 5.06 ms | not run | **0 duplicates** (2 runs) |
+
+Latencies are medians of 3 runs of 2,000 sequential sends with `linger.ms` 0. With one broker, `acks=all` waits for no one else; Session 4 measures it with three brokers. Out-of-order writes were 0 in every run here; without idempotence, a retried batch can still land after a later batch when several requests are in flight (documented; not reproduced in this lab).
+
+<Pitfall>
+Defaults differ: the Java client has used `enable.idempotence=true` and `acks=all` by default since Kafka 3.0, but librdkafka and the clients built on it (this JavaScript client, Python, Go, .NET) default to `enable.idempotence=false`. The Session 1 dumps showed `producerId: -1` for exactly that reason. Turn it on explicitly: it costs nothing measurable here and removes a whole class of duplicates.
+</Pitfall>
+
+## Real-world scenario: double-counted orders in the GMV dashboard
+
+A brand's finance team finds that the GMV dashboard for the 11.11 peak hour is 0.3% higher than the marketplace settlement report. The order-events producer runs with librdkafka defaults: `acks=1`, idempotence off. During the peak, the broker had several multi-second GC and disk stalls; requests timed out on the client, were retried, and the originals were appended too, exactly as in the frozen-broker case. The dashboard consumer sums every event. Two fixes, both needed: turn on `enable.idempotence` in the producer (removes producer-retry duplicates), and make the consumer idempotent by order id (an upsert, not an increment), because the producer is not the only source of duplicates: consumer restarts re-deliver too (Session 3).
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 3](/blogs/message-queues/kafka/session-3-consumers-and-groups/concept-2-commits-and-crashes) | Duplicates on the consumer side: crashes between processing and commit |
+| [Session 4](/blogs/message-queues/kafka/session-4-replication/lab) | What `acks=all` adds with replicas, and `min.insync.replicas` |
+| [Session 6](/blogs/message-queues/kafka/session-6-exactly-once/lab) | Transactions build on the same producer id and sequence numbers |
+| [Session 2 lab](/blogs/message-queues/kafka/session-2-producers/lab) | Exercise 4 kills and freezes the broker |
+
+## Key takeaways
+
+1. `acks=0` reports success before the broker has anything: 400 orders lost with no error.
+2. A timeout does not mean the request failed; a retry after a slow (not dead) broker writes duplicates: 60 and 100 here.
+3. The idempotent producer numbers its batches; the broker drops repeats of its last 5 batches per partition: 0 duplicates.
+4. librdkafka-based clients default to idempotence off; Java defaults to on. Set it explicitly.
+5. Producer idempotence removes producer-retry duplicates only; consumers still need idempotent processing.
+
+## Check questions
+
+1. With `acks=0`, why did the producer report 20,000 deliveries when only 19,600 were written?
+2. Killing the broker produced no duplicates with `acks=1`, but freezing it produced 100. What is the difference for a request in flight?
+3. What does the broker compare to decide that a batch is a duplicate, and how far back does it remember?
+4. Why does idempotence force `max.in.flight` to at most 5?
+5. On a single broker, `acks=all` and `acks=1` had almost the same latency. Why, and when will they differ?
+6. The producer is idempotent. Can the dashboard consumer still see an order twice? Give one way.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-2-producers/concept-4-acks-retries-idempotence/answers">Worked answers to Q1–Q6</DeepDive>

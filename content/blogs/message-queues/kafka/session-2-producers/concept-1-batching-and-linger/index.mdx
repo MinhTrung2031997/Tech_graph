@@ -1,0 +1,264 @@
+---
+title: "Concept 1: Batching and linger.ms"
+description: "A producer does not send each message when you call send(): it adds it to a per-partition batch and sends the batch when it is full or when linger.ms has passed. At a steady 2,000 orders/s, linger.ms 0 gave 2.7 records per batch and a 0.6 ms median latency; 5 ms gave 15 records and 5.9 ms; 100 ms gave 204 records and 53 ms. Under a burst of 100,000 sends, linger.ms 0 was the slowest setting by far: 16,208 orders/s with a 116 ms median, against 113,814/s and 23 ms with linger.ms 5."
+type: "concept"
+tags: ["kafka", "producer", "batching", "linger.ms", "batch.size", "latency", "throughput"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#producerconfigs_linger.ms"
+  - "https://kafka.apache.org/documentation/#producerconfigs_batch.size"
+  - "https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md"
+  - "https://github.com/confluentinc/librdkafka/blob/master/INTRODUCTION.md#performance"
+---
+
+<Tldr>
+`send()` only puts the message into a **per-partition queue** inside the client. A background thread turns the queue into record batches and sends a batch when it is **full** (`batch.size`, 1,000,000 bytes in librdkafka, 16,384 in the Java client) **or** when its oldest message has waited **`linger.ms`** (5 ms default in librdkafka and, since Kafka 4.0, in the Java client). So `linger.ms` is a latency you pay on purpose to get bigger batches. Measured on one partition: at a **steady 2,000 orders/s**, linger 0 → 2.7 records per batch, median latency **0.6 ms**; linger 5 → 15 records, **5.9 ms**; linger 100 → 204 records, **53 ms**. Under a **burst** of 100,000 individual sends, linger 0 was the **worst** setting: 3.4 records per batch, 28,890 requests, **16,208 orders/s** and a **116 ms** median, because the requests themselves queued up. Linger 5 did **113,814 orders/s** with a **23 ms** median. Zero linger buys latency only while the producer is mostly idle.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Partition queue | Inside the client: messages waiting to be put into a batch for one partition |
+| Batch full | The next message would not fit in `batch.size` bytes (or `batch.num.messages`, 10,000, in librdkafka) |
+| `linger.ms` | How long the client may hold the oldest message of a partition's queue before it sends whatever batch it has |
+| ProduceRequest | One network request to the partition leader, carrying one or more batches |
+| In flight | Requests sent and not answered yet (`max.in.flight`, 5 per connection when idempotence is on) |
+| Delivery report | The broker's answer for a batch; it resolves the `send()` promise of every message in it |
+| Latency (here) | From the `send()` call to its promise resolving: queue wait + linger + network + broker append + reply |
+| **✓ / ✗** | Condition true, batch goes now / condition false, batch waits |
+
+The test (`s2-linger.mjs` in the lab): one partition, 1 KB orders, each message sent with its own `send()` call (as a web service does when every request produces an event). **Steady**: 2,000 orders/s for 10 s, 10 every 5 ms. **Burst**: 100,000 orders, issued 5,000 at a time as fast as the client accepts them, waiting for each wave of 5,000 before the next. Times are medians of 3 runs on a shared laptop.
+
+## linger.ms = 0: send as soon as possible
+
+<Flow
+  title="Kafka producer with linger.ms = 0"
+  height={340}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'send() per order', x: 20, y: 20, w: 180 },
+    { id: 'queue', label: 'Partition queue', sub: 'orders-0', x: 20, y: 150, w: 180 },
+    { id: 'check', label: 'Send now?', sub: 'linger 0 → always', x: 300, y: 150, w: 180 },
+    { id: 'inflight', label: 'Requests in flight', sub: '0', x: 300, y: 270, w: 180 },
+    { id: 'broker', label: 'Broker', sub: 'append batch', x: 580, y: 150, w: 190 },
+    { id: 'small', label: '✓ Batch sent', sub: 'whatever is queued', x: 300, y: 20, w: 180 },
+    { id: 'report', label: 'Delivery report', sub: 'resolves send()', x: 580, y: 20, w: 190 },
+    { id: 'wait', label: '✗ Request waits', sub: 'behind earlier ones', x: 580, y: 270, w: 190 },
+  ]}
+  edges={[
+    { id: 'a-q', from: 'app', to: 'queue' },
+    { id: 'q-c', from: 'queue', to: 'check' },
+    { id: 'c-s', from: 'check', to: 'small' },
+    { id: 's-b', from: 'small', to: 'broker', label: 'request' },
+    { id: 'b-r', from: 'broker', to: 'report' },
+    { id: 'c-i', from: 'check', to: 'inflight', quiet: true },
+    { id: 'i-w', from: 'inflight', to: 'wait', quiet: true },
+    { id: 'w-b', from: 'wait', to: 'broker', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Steady 2,000 orders/s',
+      path: 'send() → queue → send now ✓ → tiny batch (2.7 records) → broker → report: median 0.6 ms',
+      summary: 'The client is mostly idle, so nothing waits: lowest latency, smallest batches.',
+      steps: [
+        {
+          title: '10 orders arrive in the same millisecond',
+          note: 'Every 5 ms the test calls send() 10 times. The orders land in the queue for partition 0.',
+          code: "kafka().producer({ 'linger.ms': 0 })",
+          active: ['app', 'queue'],
+          edges: ['a-q'],
+          subs: { queue: '10 orders' },
+        },
+        {
+          title: 'No waiting: send what is there',
+          note: 'With linger.ms 0, the background thread sends a batch as soon as it wakes up, with whatever happens to be in the queue at that instant: on average 2.7 records. 20,000 orders became 7,200 batches.',
+          active: ['queue', 'check', 'small', 'broker'],
+          edges: ['q-c', 'c-s', 's-b'],
+          subs: { check: '✓ send now', small: '2.7 records' },
+        },
+        {
+          title: 'Reply in under a millisecond',
+          note: 'The broker appends the batch and replies; each send() resolves. Median 0.6 ms. But the 99th percentile varied between 4.2 and 196 ms across three runs: with thousands of tiny requests, any hiccup on the shared host queues many of them.',
+          active: ['broker', 'report'],
+          edges: ['b-r'],
+          subs: { report: 'p50 0.6 ms, p99 32 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Burst of 100,000 sends',
+      path: 'send() ×5,000 → send now ✓ → 3.4-record batches → requests in flight pile up ✗ → 16,208 orders/s, median 116 ms',
+      summary: 'Tiny batches turn into a queue of requests: slower and higher latency.',
+      steps: [
+        {
+          title: '5,000 send() calls at once',
+          note: 'The test issues 5,000 sends without waiting, then waits for all of them, 20 times. The queue fills faster than requests come back.',
+          active: ['app', 'queue'],
+          edges: ['a-q'],
+          subs: { queue: 'up to 5,000 orders' },
+        },
+        {
+          title: 'One small request after another',
+          note: 'linger 0 still sends as soon as possible, so the thread keeps sending small batches: 3.4 records on average, 28,890 batches for 100,000 orders, each in its own ProduceRequest.',
+          active: ['queue', 'check', 'inflight'],
+          edges: ['q-c', 'c-i'],
+          subs: { inflight: '28,890 requests' },
+        },
+        {
+          title: 'Requests wait for requests',
+          note: 'Each request costs a round trip and a broker append. Messages now wait behind earlier requests instead of behind a timer: 100,000 orders took 6,170 ms (16,208/s), median latency 116 ms, 99th percentile 1,263 ms.',
+          active: ['inflight', 'wait', 'broker', 'report'],
+          edges: ['i-w', 'w-b', 'b-r'],
+          subs: { wait: '✗ queued requests', report: 'p50 116 ms, p99 1,263 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## linger.ms above 0: wait a little, send big batches
+
+<Flow
+  title="Kafka producer with linger.ms = 5 (default), 20 or 100"
+  height={340}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'send() per order', x: 20, y: 20, w: 180 },
+    { id: 'queue', label: 'Partition queue', sub: 'orders-0', x: 20, y: 150, w: 180 },
+    { id: 'full', label: 'Batch full?', sub: '1,000,000 B', x: 300, y: 150, w: 180 },
+    { id: 'linger', label: 'Lingered enough?', sub: 'oldest msg age', x: 300, y: 270, w: 180 },
+    { id: 'hold', label: '✗ Keep waiting', sub: 'add next messages', x: 20, y: 270, w: 180 },
+    { id: 'send', label: '✓ Batch sent', sub: 'one request', x: 590, y: 270, w: 180 },
+    { id: 'broker', label: 'Broker', sub: 'append batch', x: 590, y: 150, w: 180 },
+    { id: 'report', label: 'Delivery report', sub: 'resolves send()', x: 590, y: 20, w: 180 },
+  ]}
+  edges={[
+    { id: 'a-q', from: 'app', to: 'queue' },
+    { id: 'q-f', from: 'queue', to: 'full' },
+    { id: 'f-s', from: 'full', to: 'send', label: '✓ full' },
+    { id: 'f-l', from: 'full', to: 'linger', label: '✗' },
+    { id: 'l-h', from: 'linger', to: 'hold', label: '✗' },
+    { id: 'h-q', from: 'hold', to: 'queue', quiet: true },
+    { id: 'l-s', from: 'linger', to: 'send', quiet: true },
+    { id: 's-b', from: 'send', to: 'broker' },
+    { id: 'b-r', from: 'broker', to: 'report' },
+  ]}
+  cases={[
+    {
+      title: 'Steady 2,000/s, linger.ms 5',
+      path: 'queue → full ✗ → lingered 5 ms? ✗ wait → ✓ → 15.3-record batch → broker → median 5.9 ms',
+      summary: 'Each order waits up to 5 ms for company; batches are 5.6 times bigger.',
+      steps: [
+        {
+          title: 'First order starts the clock',
+          note: '10 orders arrive together. A batch of 10 orders (about 10 KB) is far from full, and the oldest order has waited 0 ms: keep waiting.',
+          active: ['app', 'queue', 'full', 'linger', 'hold'],
+          edges: ['a-q', 'q-f', 'f-l', 'l-h'],
+          subs: { full: '✗ 10 KB of 1 MB', linger: '✗ 0 of 5 ms' },
+        },
+        {
+          title: '5 ms later: send',
+          note: 'The oldest order reaches 5 ms. The batch goes with what it collected: 15.3 records on average (1,306 batches for 20,000 orders), against 2.7 with linger 0.',
+          active: ['linger', 'send', 'broker'],
+          edges: ['l-s', 's-b'],
+          subs: { linger: '✓ 5 ms', send: '15.3 records' },
+        },
+        {
+          title: 'The cost: about 5 ms',
+          note: 'Median latency 5.9 ms, 99th percentile 8.9 ms: the linger plus a sub-millisecond round trip. And far steadier than linger 0\'s tail.',
+          active: ['broker', 'report'],
+          edges: ['b-r'],
+          subs: { report: 'p50 5.9 ms, p99 8.9 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Steady 2,000/s, linger.ms 100',
+      path: 'queue → full ✗ → lingered 100 ms? ✗ … ✓ → 204-record batch → median 53 ms',
+      summary: 'Much bigger batches, but every order waits up to 100 ms.',
+      steps: [
+        {
+          title: 'Waiting 100 ms for a batch',
+          note: 'At 2,000 orders/s, 100 ms collects about 200 orders: batches of 204 records (98 batches for 20,000). Still far below the 1 MB limit, so the timer always decides.',
+          active: ['queue', 'full', 'linger', 'hold'],
+          edges: ['q-f', 'f-l', 'l-h', 'h-q'],
+          subs: { full: '✗ 200 KB of 1 MB', linger: '✗ until 100 ms' },
+        },
+        {
+          title: 'Median 53 ms',
+          note: 'The first order of a batch waits 100 ms, the last one almost nothing: median 53.4 ms, 99th percentile 103 ms. 20 ms gave 45 records per batch and a 12.3 ms median.',
+          active: ['linger', 'send', 'broker', 'report'],
+          edges: ['l-s', 's-b', 'b-r'],
+          subs: { send: '204 records', report: 'p50 53 ms, p99 103 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Burst of 100,000 sends, linger.ms 5',
+      path: 'queue fills → full ✓ (1,000 orders ≈ 1 MB) → send immediately → 149 requests → 113,814 orders/s, median 23 ms',
+      summary: 'Under load the batch fills before the timer: linger costs nothing.',
+      steps: [
+        {
+          title: 'Batches fill before the timer',
+          note: '5,000 orders arrive at once. About 1,000 orders of 990 bytes fill a 1,000,000-byte batch, so batches go out because they are full, not because of linger: 149 batches for 100,000 orders (671 records each on average).',
+          active: ['app', 'queue', 'full', 'send', 'broker'],
+          edges: ['a-q', 'q-f', 'f-s', 's-b'],
+          subs: { full: '✓ ~1,000 orders', send: '671 records avg' },
+        },
+        {
+          title: 'Seven times the throughput',
+          note: '100,000 orders in 879 ms: 113,814 orders/s, median latency 23 ms, 99th percentile 56 ms. Against linger 0 in the same burst: 7 times faster and 5 times lower median latency.',
+          active: ['broker', 'report'],
+          edges: ['b-r'],
+          subs: { report: 'p50 23 ms, p99 56 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## The numbers
+
+| linger.ms | Steady: records/batch | Steady: p50 / p99 | Burst: records/batch | Burst: orders/s | Burst: p50 / p99 |
+|---|---|---|---|---|---|
+| 0 | 2.7 | 0.6 / 32 ms (4–196 across runs) | 3.4 | 16,208 | 116 / 1,263 ms |
+| 5 (default) | 15.3 | 5.9 / 8.9 ms | 671 | 113,814 | 23 / 56 ms |
+| 20 | 45.3 | 12.3 / 24.7 ms | 1,000 | 95,522 | 24 / 46 ms |
+| 100 | 204 | 53.4 / 103 ms | 1,000 | 37,132 | 28 / 120 ms |
+
+Why was linger 100 slow in the burst? The test waits for each wave of 5,000 to be delivered. The last batch of each wave is not full, so it waits the whole 100 ms: 20 waves × 100 ms is 2 of the 2.7 seconds. In a real service that keeps producing, the next messages would fill that batch instead.
+
+<Pitfall>
+Batch limits differ between clients. librdkafka (and every client built on it: this JavaScript client, Python `confluent-kafka`, .NET, Go) uses `batch.size` = 1,000,000 bytes; the Java client uses 16,384 bytes. A 1 KB order fills a Java batch at 16 records, a librdkafka batch at about 1,000. The same "default" producer behaves very differently, so set `linger.ms` and `batch.size` explicitly and measure.
+</Pitfall>
+
+## Real-world scenario: an order webhook service at 11.11 midnight
+
+A service receives order webhooks from TikTok Shop and Shopee and publishes one Kafka event per webhook. Someone set `linger.ms = 0` "for real-time". On normal days it publishes 300 events/s and latency is under a millisecond. At midnight on 11.11, webhooks jump to 15,000/s: the producer sends thousands of tiny requests, its queue grows, publish latency climbs to over a second, and webhook handlers time out waiting for `send()`, so the marketplaces retry the webhooks, adding more load. With the default 5 ms linger, the same burst fills batches in well under 5 ms; the measured effect was 7× the throughput and a 5× lower median. A few milliseconds of linger is almost always the right trade for event streams.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1, Concept 3](/blogs/message-queues/kafka/session-1-the-log/concept-3-record-batches) | The batch built here is what lands on disk: overhead per message falls with batch size |
+| Concept 2 | Compression works per batch, so it also needs batches |
+| Concept 4 | Idempotence limits requests in flight to 5, which matters when batches are small |
+| [Session 2 lab](/blogs/message-queues/kafka/session-2-producers/lab) | Exercise 1 runs these measurements |
+
+## Key takeaways
+
+1. `send()` queues; batches leave when full (`batch.size`) or when the oldest message has waited `linger.ms`.
+2. At low load, linger is the latency: about `linger.ms` added to every message (5.9 ms median for 5 ms).
+3. Under load, batches fill before the timer; linger costs nothing and buys throughput.
+4. `linger.ms = 0` made a burst 7× slower and its latency 5× worse: tiny requests queue behind each other.
+5. librdkafka and Java have different default `batch.size` (1 MB vs 16 KB); set both settings explicitly.
+
+## Check questions
+
+1. At a steady 2,000 orders/s, why did linger.ms 5 give a median latency of 5.9 ms and not 2.5 ms?
+2. Why did linger.ms 0 have the lowest median in the steady test and the highest in the burst?
+3. In the burst with linger.ms 5, what triggered most batches: the timer or `batch.size`? How do you know?
+4. Why did linger.ms 20 and 100 both give exactly 1,000 records per batch in the burst?
+5. A Java producer and a Node producer with "default settings" send the same 1 KB orders. Which one makes bigger batches, and by how much?
+6. Your service must publish an event within 10 ms at the 99th percentile at 2,000 events/s. Which `linger.ms` from the table would you choose?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-2-producers/concept-1-batching-and-linger/answers">Worked answers to Q1–Q6</DeepDive>
