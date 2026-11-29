@@ -1,0 +1,337 @@
+---
+title: "Lab and session quiz: Classic, quorum and stream queues"
+description: "Build a three-node RabbitMQ 4.3 cluster in Docker, then measure each queue type: inspect a classic queue's files and stop its home node, kill a quorum queue's leader during a publish loop and take away its majority, send a poison message, read and replay a stream from different offsets, and benchmark the three types on the same workload."
+type: "how-to"
+tags: ["rabbitmq", "classic-queue", "quorum-queue", "streams", "cluster", "lab"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/clustering"
+  - "https://www.rabbitmq.com/docs/cluster-formation#peer-discovery-classic-config"
+  - "https://www.rabbitmq.com/docs/quorum-queues"
+  - "https://www.rabbitmq.com/docs/streams"
+---
+
+<Tldr>
+This session needs a **three-node cluster**, created by one script with a name **prefix** and a **port base**. Readers use prefix `rc` and base `30000`: containers `rc-r1`, `rc-r2`, `rc-r3` on the network `rc-net`, AMQP on `localhost:30172`, `30272` and `30372`, management UI on `localhost:30173` (guest/guest). The cluster needs about 400 MB of memory (three containers limited to 512 MB each). The Node.js project (`package.json` with `amqplib`) is the one from the [Session 1 lab](/blogs/message-queues/rabbitmq/session-1-exchanges-and-queues/lab). The numbers quoted below come from the same scripts run with another prefix on one shared laptop: sizes and counts should match closely, times will not.
+</Tldr>
+
+## Setup script
+
+Save as `rabbit-cluster.sh` and run `bash rabbit-cluster.sh rc 30000`. It uses the official `rabbitmq:4.3.8-management` image and forms the cluster at first boot from a fixed list of peers (`classic_config` peer discovery). The shared Erlang cookie is passed in an environment variable, which RabbitMQ accepts with a warning (`Overriding Erlang cookie using the value set in the environment`): a lab, not a production setup.
+
+```bash
+#!/bin/bash
+# RabbitMQ course lab: a three-node RabbitMQ 4.3 cluster in Docker.
+# Usage: rabbit-cluster.sh <prefix> <port-base>          e.g. rabbit-cluster.sh rc 30000
+#   containers <prefix>-r1 .. <prefix>-r3 on network <prefix>-net, node names rabbit@<prefix>-r1 ..
+#   node i (1..3): AMQP <base>+i*100+72, management UI <base>+i*100+73, Prometheus metrics <base>+i*100+92
+#   e.g. base 30000: r1 = amqp://localhost:30172 (UI :30173), r2 = 30272, r3 = 30372; user guest/guest
+# Remove everything with: docker rm -f <prefix>-r1 <prefix>-r2 <prefix>-r3; docker network rm <prefix>-net
+set -e
+P=$1; B=$2
+CONF=$(mktemp -d)/rabbitmq.conf
+cat > $CONF <<CONFEOF
+# Form the cluster at first boot from a fixed list of peers.
+cluster_formation.peer_discovery_backend = classic_config
+cluster_formation.classic_config.nodes.1 = rabbit@$P-r1
+cluster_formation.classic_config.nodes.2 = rabbit@$P-r2
+cluster_formation.classic_config.nodes.3 = rabbit@$P-r3
+# guest may log in from outside the container (lab only).
+loopback_users.guest = false
+CONFEOF
+chmod 644 $CONF
+docker network create $P-net >/dev/null
+for i in 1 2 3; do
+  docker run -d --name $P-r$i --hostname $P-r$i --network $P-net --memory 512m \
+    -e RABBITMQ_ERLANG_COOKIE=lab-cluster-cookie \
+    -v $CONF:/etc/rabbitmq/conf.d/90-cluster.conf:ro \
+    -p $((B+i*100+72)):5672 -p $((B+i*100+73)):15672 -p $((B+i*100+92)):15692 \
+    rabbitmq:4.3.8-management >/dev/null
+done
+# Wait until node 1 reports three running nodes.
+for t in $(seq 1 60); do
+  n=$(docker exec $P-r1 rabbitmqctl cluster_status --formatter json 2>/dev/null | python3 -c "import json,sys; print(len(json.load(sys.stdin)['running_nodes']))" 2>/dev/null || echo 0)
+  [ "$n" = 3 ] && break; sleep 2
+done
+echo "running nodes: $n"
+echo "$P cluster: r1 amqp://localhost:$((B+172)) r2 :$((B+272)) r3 :$((B+372)); UI :$((B+173))"
+```
+
+Check the cluster: `docker exec rc-r1 rabbitmqctl cluster_status` lists three disk nodes and three running nodes, all `RabbitMQ 4.3.8 on Erlang 27.3.4.20`. In 4.3 the cluster metadata is stored in Khepri: `docker exec rc-r1 rabbitmqctl eval 'rabbit_khepri:is_enabled().'` prints `true`.
+
+## Helper module
+
+Save as `rmq.mjs` next to the exercises. It reads the prefix and port base from the environment, so `PREFIX=rc PORT_BASE=30000` (the defaults) match the setup above.
+
+```js
+// Helpers for the RabbitMQ course labs.
+import amqp from 'amqplib';
+export const PREFIX = process.env.PREFIX ?? 'rc';
+const B = Number(process.env.PORT_BASE ?? 30000);
+export const URL = { r1: `amqp://localhost:${B + 172}`, r2: `amqp://localhost:${B + 272}`, r3: `amqp://localhost:${B + 372}` };
+export const node = (n) => `${PREFIX}-${n}`;           // container name, e.g. rc-r1
+export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+export const now = () => Number(process.hrtime.bigint() / 1000n) / 1000; // milliseconds
+// A JSON order padded to `size` bytes.
+export const payload = (i, size = 1024) => {
+  const base = JSON.stringify({ order_id: i, shop_id: i % 500, channel: ['shopee', 'tiktok', 'lazada'][i % 3], pad: '' });
+  return Buffer.from(base.replace('"pad":""', `"pad":"${'x'.repeat(Math.max(0, size - base.length))}"`));
+};
+export async function connect(url) { const c = await amqp.connect(url); c.on('error', () => {}); return c; }
+// Publish n messages with confirms, at most `window` unconfirmed at a time. Returns elapsed ms.
+export async function publishConfirmed(ch, exchange, key, n, { window = 1000, persistent = true, size = 1024 } = {}) {
+  const t0 = now(); let inflight = 0, done = 0, i = 0, err = null;
+  await new Promise((resolve, reject) => {
+    const pump = () => {
+      while (inflight < window && i < n) {
+        const id = i++; inflight++;
+        ch.publish(exchange, key, payload(id, size), { persistent, messageId: String(id) }, (e) => {
+          inflight--; done++; if (e) err = e;
+          if (done === n) return err ? reject(err) : resolve();
+          pump();
+        });
+      }
+    };
+    pump();
+  });
+  return now() - t0;
+}
+// Consume exactly n messages with the given prefetch, acking each. Returns elapsed ms.
+export async function consumeN(ch, queue, n, { prefetch = 1000, args } = {}) {
+  await ch.prefetch(prefetch);
+  const t0 = now(); let got = 0, tag;
+  await new Promise(async (resolve) => {
+    ({ consumerTag: tag } = await ch.consume(queue, (m) => { ch.ack(m); if (++got === n) resolve(); }, { arguments: args }));
+  });
+  await ch.cancel(tag);
+  return now() - t0;
+}
+export const median = (a) => [...a].sort((x, y) => x - y)[Math.floor(a.length / 2)];
+export const pct = (a, p) => { const s = [...a].sort((x, y) => x - y); return s[Math.min(s.length - 1, Math.floor(s.length * p))]; };
+```
+
+## Exercise 1: a classic queue's files and its home node (Concept 1)
+
+**Predict:** how much disk do 100,000 persistent messages of 1 KB take, and on which nodes? What does a publisher on r2 get while r1 is down?
+
+```js
+// ex1-classic.mjs: fill a classic queue declared through r1.
+import { URL, connect, publishConfirmed } from './rmq.mjs';
+const c = await connect(URL.r1); const ch = await c.createConfirmChannel();
+await ch.deleteQueue('orders.classic').catch(() => {});
+await ch.assertQueue('orders.classic', { durable: true, arguments: { 'x-queue-type': 'classic' } });
+const ms = await publishConfirmed(ch, '', 'orders.classic', 100000);
+console.log(`100k x 1 KB: ${ms.toFixed(0)} ms = ${(100000 / ms * 1000).toFixed(0)} msg/s`);
+await ch.deleteQueue('orders.big').catch(() => {});
+await ch.assertQueue('orders.big', { durable: true });
+await publishConfirmed(ch, '', 'orders.big', 10000, { size: 8192 });
+await c.close();
+```
+
+```bash
+node ex1-classic.mjs
+docker exec rc-r1 sh -c 'cd /var/lib/rabbitmq/mnesia/rabbit@rc-r1/msg_stores/vhosts/*/ && du -sh msg_store_persistent queues/*'
+docker exec rc-r1 sh -c 'cd /var/lib/rabbitmq/mnesia/rabbit@rc-r1/msg_stores/vhosts/*/queues/ && for d in *; do echo "$d: $(head -2 $d/.queue_name | tail -1), $(ls $d | wc -l) files"; done'
+docker exec rc-r2 sh -c 'du -sh /var/lib/rabbitmq/mnesia/rabbit@rc-r2/msg_stores'   # r2 holds none of it
+```
+
+Lab: 45,770 msg/s on the first run; the `orders.classic` directory was 119 MB in 25 `.qi` files of 131,136 bytes and 25 `.qs` files of about 4.93 MB; `orders.big` had 328 KB in its directory and 80 MB in `msg_store_persistent` (five `.rdq` files of 16 MB).
+
+Now stop the home node and try the queue from r2:
+
+```js
+// ex1-homedown.mjs: check, consume and publish through r2 while r1 is stopped.
+import { URL, connect } from './rmq.mjs';
+for (const op of ['check', 'consume', 'publish']) {
+  const c = await connect(URL.r2); const ch = await c.createConfirmChannel(); ch.on('error', () => {});
+  try {
+    if (op === 'check') console.log('check', await ch.checkQueue('orders.classic'));
+    if (op === 'consume') { await ch.consume('orders.classic', () => {}); console.log('consume ok'); }
+    if (op === 'publish') await new Promise((res, rej) => ch.publish('', 'orders.classic', Buffer.from('x'), { persistent: true }, (e) => (e ? rej(e) : res())));
+  } catch (e) { console.log(op, 'ERROR:', e.message); }
+  await c.close().catch(() => {});
+}
+```
+
+```bash
+docker stop rc-r1
+node ex1-homedown.mjs
+docker start rc-r1      # then: docker exec rc-r1 rabbitmqctl list_queues name type messages
+docker kill rc-r1 && docker start rc-r1 && sleep 15 && docker logs rc-r1 2>&1 | grep -E "rebuilding|Recovering .* rabbit_classic_queue"
+```
+
+Lab: `404 (NOT-FOUND) ... queue 'orders.classic' in vhost '/' process is stopped by supervisor` for check and consume, `message nacked` for the publish; after the restart all 100,000 messages were back. Recovery took 141 ms after `docker stop` and 4,654 ms after `docker kill` (`rebuilding indices from scratch`). Two more refusals to try: declare a queue with `durable: false` (connection closed, `transient_nonexcl_queues` is not permitted) and `docker exec rc-r1 rabbitmqctl set_policy ha "^ha\." '{"ha-mode":"all"}'` (not recognised policy settings).
+
+## Exercise 2: a quorum queue's leader and majority (Concept 2)
+
+**Predict:** if the leader is killed while a publisher on r2 waits for each confirm, how long is the longest wait, and how many confirmed messages are lost?
+
+```js
+// ex2-failover.mjs: publish one message at a time through r2 while the queue's leader (r1) is killed at 3 s.
+// Usage: node ex2-failover.mjs [queue] [quorum|classic|stream]
+import { execSync } from 'node:child_process';
+import { URL, connect, now, sleep, payload, node } from './rmq.mjs';
+const Q = process.argv[2] || 'orders.qf', TYPE = process.argv[3] || 'quorum';
+const a = await connect(URL.r1); const ac = await a.createChannel();   // declared through r1: leader on r1
+await ac.deleteQueue(Q).catch(() => {}); await ac.assertQueue(Q, { durable: true, arguments: { 'x-queue-type': TYPE } }); await a.close();
+const c = await connect(URL.r2); const ch = await c.createConfirmChannel();
+ch.on('error', (e) => console.log('channel error', e.message)); ch.on('close', () => { ch.closed = true; });
+let confirmed = 0, nacked = 0, last = now(), maxGap = 0, gapAt = 0, i = 0;
+const t0 = now();
+setTimeout(() => { execSync(`docker kill ${node('r1')}`); console.log('killed r1 at', Math.round(now() - t0), 'ms'); }, 3000);
+while (now() - t0 < 12000) {
+  const ok = await new Promise((res) => { if (ch.closed) return res(false); try { ch.publish('', Q, payload(i++), { persistent: true }, (e) => res(!e)); } catch { res(false); } });
+  const t = now(); if (ok) confirmed++; else nacked++;
+  if (t - last > maxGap) { maxGap = t - last; gapAt = last - t0; }
+  last = t;
+}
+console.log({ sent: i, confirmed, nacked, maxGapMs: Math.round(maxGap), gapStartMs: Math.round(gapAt) });
+await c.close().catch(() => {});
+```
+
+```bash
+node ex2-failover.mjs orders.qf quorum
+docker exec rc-r2 rabbitmq-queues quorum_status orders.qf     # who is leader now, which term
+docker logs rc-r2 2>&1 | grep orders.qf | tail -4
+docker start rc-r1
+```
+
+Lab: 3,544 sent, 3,544 confirmed, 0 nacked, longest wait 317 ms; r3 leader in term 2. A second run: 2,144 of 2,144 confirmed, longest wait 256 ms. Run the same script with `orders.cf classic` (lab: 6,123 confirmed before the kill, then 8,583 nacks) and with `orders.sf stream` (lab: 2,535 of 2,535 confirmed, longest wait 2,475 ms, `rabbitmq-streams stream_status orders.sf` shows the writer on r2, epoch 2). Start `rc-r1` again after each run.
+
+Take away the majority: stop two nodes and publish through the third.
+
+```js
+// ex2-minority.mjs: one publish through r3 with r1 and r2 stopped; start r2 after 15 s.
+import { execSync } from 'node:child_process';
+import { URL, connect, now, payload, node } from './rmq.mjs';
+const c = await connect(URL.r3); const ch = await c.createConfirmChannel(); ch.on('error', () => {});
+execSync(`docker stop ${node('r1')} ${node('r2')}`);
+const t0 = now();
+const p = new Promise((res) => ch.publish('', 'orders.qf', payload(1), { persistent: true }, (e) => res([e ? 'nack' : 'ack', Math.round(now() - t0)])));
+console.log('after 15 s:', await Promise.race([p, new Promise((res) => setTimeout(() => res('no confirm yet'), 15000))]));
+execSync(`docker start ${node('r2')}`); console.log('r2 started at', Math.round(now() - t0), 'ms');
+console.log('confirm:', await p);
+await c.close().catch(() => {});
+```
+
+Lab: `no confirm yet` after 15 s, then `[ 'ack', 18759 ]`: confirmed 3.65 s after r2 was started (second run: `[ 'ack', 18037 ]`, 2.9 s). `docker start rc-r1` afterwards.
+
+Finally, a poison message: a consumer that crashes (closes its channel without acking) versus one that calls `basic.nack` with requeue.
+
+```js
+// ex2-poison.mjs: crash on the same message until the quorum queue gives up; then a nack loop.
+import { URL, connect, sleep } from './rmq.mjs';
+const c = await connect(URL.r1); const admin = await c.createChannel();
+await admin.deleteQueue('poison.crash').catch(() => {});
+await admin.assertQueue('poison.crash', { durable: true, arguments: { 'x-queue-type': 'quorum' } });
+admin.sendToQueue('poison.crash', Buffer.from('{"order_id":42}'), { persistent: true }); await sleep(300);
+for (let k = 1; k <= 30; k++) {
+  const ch = await c.createChannel(); await ch.prefetch(1);
+  const m = await new Promise(async (res) => { const t = setTimeout(() => res(null), 1500); await ch.consume('poison.crash', (msg) => { clearTimeout(t); res(msg); }); });
+  if (!m) { console.log(`attempt ${k}: nothing delivered, the message is gone`); await ch.close(); break; }
+  console.log(`attempt ${k}: x-delivery-count=${m.properties.headers?.['x-delivery-count']}`);
+  await ch.close();   // "crash": the channel closes with the message unacked
+}
+await admin.deleteQueue('poison.nack').catch(() => {});
+await admin.assertQueue('poison.nack', { durable: true, arguments: { 'x-queue-type': 'quorum' } });
+admin.sendToQueue('poison.nack', Buffer.from('{"order_id":43}'), { persistent: true }); await sleep(300);
+let n = 0; const w = await c.createChannel(); await w.prefetch(1);
+await w.consume('poison.nack', (m) => { n++; w.nack(m, false, true); });
+await sleep(5000); console.log(`nack(requeue): ${n} deliveries in 5 s`);
+await c.close();
+```
+
+Lab: attempts 2 to 21 carried `x-delivery-count` 1 to 20, attempt 22 got nothing; the nack loop delivered the message 3,335 times in 5 s (998 in a second run on a busier host) and never dropped it (RabbitMQ 4.3 rule).
+
+## Exercise 3: read, replay and trim a stream (Concept 3)
+
+**Predict:** after one consumer reads all 100,000 messages and acks them, what does a second consumer from `first` get? What do `last` and `next` return?
+
+```js
+// ex3-stream.mjs: publish 100k to a stream, then read it from several offsets through r2.
+import { URL, connect, publishConfirmed, now, sleep } from './rmq.mjs';
+const Q = 'orders.stream', MAXB = Number(process.env.MAXB || 200_000_000);
+const c = await connect(URL.r1); const ch = await c.createConfirmChannel();
+await ch.deleteQueue(Q).catch(() => {});
+await ch.assertQueue(Q, { durable: true, arguments: { 'x-queue-type': 'stream', 'x-max-length-bytes': MAXB, 'x-stream-max-segment-size-bytes': 10_000_000 } });
+console.log('publish 100k:', Math.round(await publishConfirmed(ch, '', Q, 100000)), 'ms');
+async function read(offset, label = JSON.stringify(offset)) {
+  const cc = await connect(URL.r2); const rc = await cc.createChannel(); await rc.prefetch(1000);
+  let n = 0, first, last, t0 = now(), lastAt = now();
+  await rc.consume(Q, (m) => { const o = m.properties.headers['x-stream-offset']; first ??= o; last = o; n++; lastAt = now(); rc.ack(m); }, { arguments: { 'x-stream-offset': offset } });
+  while (now() - lastAt < 1500) await sleep(100);
+  console.log(`offset ${label}: ${n} messages, offsets ${first}..${last}`); await cc.close();
+}
+await read('first'); await read('first', 'first (replay)'); await read(50000); await read('next'); await read('last');
+await c.close();
+```
+
+```bash
+node ex3-stream.mjs
+docker exec rc-r1 sh -c 'ls /var/lib/rabbitmq/mnesia/rabbit@rc-r1/stream/*/ | head; du -sh /var/lib/rabbitmq/mnesia/rabbit@rc-r1/stream/*'
+MAXB=50000000 node ex3-stream.mjs      # retention: 50 MB
+```
+
+Lab: 100,000 messages (offsets 0..100,010) from `first`, twice; 50,005 from 50,000; 0 from `next`; 21 from `last` (2 in a second run: the size of the last chunk varies); segment files `00000000000000000000.segment`, `00000000000000009109.segment` …, 107 MB per node. With `MAXB=50000000`, `first` returned 36,686 messages starting at offset 63,321.
+
+Then try what a stream refuses: `ch.consume('orders.stream', …)` without `ch.prefetch()` (406 PRECONDITION_FAILED), with `{ noAck: true }` and `ch.get('orders.stream')` (both close the connection, `not_implemented` in `docker logs rc-r1`).
+
+## Exercise 4: the three types on the same workload (Concept 4)
+
+```js
+// ex4-bench.mjs: 3 runs per type of publish 100k (window 1,000), consume 100k (prefetch 1,000),
+// and end-to-end latency of 2,000 messages sent 1 per ms to an attached consumer. Prints medians.
+import { URL, connect, publishConfirmed, consumeN, median, pct, now, sleep, payload } from './rmq.mjs';
+for (const type of ['classic', 'quorum', 'stream']) {
+  const pub = [], con = [], p50 = [], p99 = [];
+  const offset = (o) => (type === 'stream' ? { 'x-stream-offset': o } : undefined);
+  for (let run = 0; run < 3; run++) {
+    const Q = `bench.${type}`;
+    const c = await connect(URL.r1); const ch = await c.createConfirmChannel();
+    const fresh = async () => { await ch.deleteQueue(Q).catch(() => {}); await ch.assertQueue(Q, { durable: true, arguments: { 'x-queue-type': type } }); };
+    await fresh(); pub.push(await publishConfirmed(ch, '', Q, 100000));
+    const cc = await connect(URL.r1); con.push(await consumeN(await cc.createChannel(), Q, 100000, { args: offset('first') })); await cc.close();
+    await fresh();
+    const lc = await connect(URL.r1); const lch = await lc.createChannel(); await lch.prefetch(1000);
+    const lat = []; let done; const finished = new Promise((r) => (done = r));
+    await lch.consume(Q, (m) => { lat.push(now() - Number(m.properties.headers.t)); lch.ack(m); if (lat.length === 2000) done(); }, { arguments: offset('next') });
+    await sleep(300);
+    for (let i = 0; i < 2000; i++) { ch.publish('', Q, payload(i), { persistent: true, headers: { t: String(now()) } }); await sleep(1); }
+    await finished; await lc.close();
+    p50.push(pct(lat, 0.5)); p99.push(pct(lat, 0.99));
+    await ch.deleteQueue(Q); await c.close();
+  }
+  console.log(type, { publish: Math.round(100000 / median(pub) * 1000), consume: Math.round(100000 / median(con) * 1000), p50: +median(p50).toFixed(2), p99: +median(p99).toFixed(2) });
+}
+```
+
+Fill in this table with your medians next to the lab's:
+
+| | Classic | Quorum | Stream |
+|---|---|---|---|
+| Publish msg/s (lab) | 80,005 | 31,304 | 83,150 |
+| Consume msg/s (lab) | 100,163 | 60,447 | 41,630 |
+| p50 / p99 ms (lab) | 0.46 / 7.3 | 2.67 / 63.3 | 0.68 / 6.7 |
+| Yours | | | |
+
+## Reset
+
+```bash
+docker rm -f rc-r1 rc-r2 rc-r3
+docker network rm rc-net
+```
+
+Session 6 uses the same cluster script; you can also keep the cluster running until then.
+
+## Session quiz
+
+1. A three-node cluster has a classic queue declared through node 1. Node 1's disk fails. What happens to the queue's messages, and what would have been different with a quorum queue?
+2. Why are `.qi` files 131,136 bytes, and where do bodies of 8 KB go?
+3. A publisher on r2 waits for each confirm while the leader of a quorum queue is killed. It saw a 317 ms gap and lost nothing. Explain both numbers.
+4. Two of three nodes are down. A publish to a quorum queue on the third node neither fails nor confirms. Why, and what must the publisher's code do?
+5. In RabbitMQ 4.3, which consumer actions increase `x-delivery-count`, and what happens when it passes `x-delivery-limit`?
+6. A consumer reads a stream from `first`, acks everything and restarts with `first`. What does it get, and how should it resume instead?
+7. With `x-max-length-bytes` 50 MB, the first readable offset jumped to 63,321. Explain the jump.
+8. Give one job for each queue type in an e-commerce order system, and the measured property that justifies it.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-4-queue-types/lab/answers">Answers to the session quiz</DeepDive>

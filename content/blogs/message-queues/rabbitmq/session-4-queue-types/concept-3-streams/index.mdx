@@ -1,0 +1,238 @@
+---
+title: "Concept 3: A stream keeps messages after they are read"
+description: "A stream queue is a replicated, append-only log: consumers choose a start offset and acking does not remove anything. 100,000 messages of 1 KB were read in full twice (2,799 ms, then 2,673 ms), from offset 50,000 (50,005 messages), from 'next' (none until a new one arrived) and from 'last' (the final chunk, 21 messages). Data sits in 10 MB segment files named by their first offset, about 1.07 KB per message on each of the three nodes; retention deletes whole segments, so with a 50 MB limit the first readable offset became 63,321. A stream refuses consumers without prefetch, auto-ack and basic.get."
+type: "concept"
+tags: ["rabbitmq", "streams", "log", "offsets", "retention", "replay"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/streams"
+  - "https://www.rabbitmq.com/docs/streams#retention"
+  - "https://www.rabbitmq.com/docs/streams#consuming"
+  - "https://www.rabbitmq.com/docs/stream"
+---
+
+<Tldr>
+A **stream** (`x-queue-type: stream`) is an append-only **log**, replicated on three nodes like a quorum queue, but reading it does not remove anything: each consumer chooses where to start with `x-stream-offset` and the broker just serves bytes from that position. Measured on RabbitMQ 4.3.8 over AMQP 0-9-1: 100,000 messages of 1 KB were read in full **twice** (2,799 ms, then 2,673 ms: the second read is a replay), from offset **50,000** (50,005 messages), from **`next`** (nothing until a new message arrived) and from **`last`** (the last chunk only: 21 messages). The log is in **10 MB segment files named by their first offset** (`00000000000000009109.segment` starts at offset 9,109), about **1.07 KB per message on each node**. **Retention deletes whole segments**: with `x-max-length-bytes` 50 MB, only four segments were kept and the first readable offset became **63,321**. A stream refuses three habits of queue consumers: no prefetch (**406 PRECONDITION_FAILED**), auto-ack and `basic.get` (both **not_implemented**, which closes the connection).
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Stream | Queue type that stores messages in a replicated log and never deletes them on ack |
+| Offset | Position of a message in the log, starting at 0. Each delivery carries it in the `x-stream-offset` header |
+| `x-stream-offset` | Consumer argument: `first`, `last`, `next`, a number, or a timestamp (seconds, AMQP type `timestamp`) |
+| Chunk | A batch of messages written together; `last` starts at the beginning of the last chunk |
+| Segment | One file of the log (`<first offset>.segment` + `.index`); default size 500 MB, set to 10 MB here |
+| Retention | `x-max-length-bytes` and/or `x-max-age`; applied by deleting the oldest whole segments |
+| Prefetch | Required: the number of unacked messages in flight. Acks only move this window; they delete nothing |
+| **✓ / ✗** | Step succeeded / refused or deleted |
+
+The stream's directory on r1 (r2 and r3 hold identical files):
+
+```text
+$ ls /var/lib/rabbitmq/mnesia/rabbit@mqr2-r1/stream/__orders_stream_1795913601788883958/
+00000000000000000000.index   00000000000000000000.segment
+00000000000000009109.index   00000000000000009109.segment
+00000000000000018220.index   00000000000000018220.segment
+00000000000000027262.index   00000000000000027262.segment
+00000000000000036279.index   00000000000000036279.segment   ...
+$ du -sh .../__orders_stream_1795913601788883958
+107M
+```
+
+## Writing, reading, replaying and retention
+
+<Flow
+  title="Stream orders.stream: one log, many readers"
+  height={350}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: 'confirm mode', x: 20, y: 20, w: 150 },
+    { id: 'log', label: 'orders.stream', sub: 'leader r1, copies r2 r3', x: 250, y: 20, w: 200 },
+    { id: 'err', label: '✗ Refused', sub: 'channel or connection closed', x: 530, y: 20, w: 250 },
+    { id: 's0', label: '…0000.segment', sub: 'offsets 0–9,108', x: 20, y: 150, w: 170 },
+    { id: 's1', label: '…9109.segment', sub: 'offsets 9,109–18,219', x: 220, y: 150, w: 170 },
+    { id: 'smid', label: '8 more segments', sub: 'about 9,100 each', x: 420, y: 150, w: 170 },
+    { id: 'slast', label: 'Last segment', sub: 'up to 100,010', x: 610, y: 150, w: 170 },
+    { id: 'ca', label: 'Consumer A', sub: 'offset first', x: 20, y: 280, w: 170 },
+    { id: 'cb', label: 'Consumer B', sub: 'offset 50000', x: 220, y: 280, w: 170 },
+    { id: 'cc', label: 'Consumer C', sub: 'offset next', x: 420, y: 280, w: 170 },
+    { id: 'cd', label: 'Consumer D', sub: 'offset last', x: 610, y: 280, w: 170 },
+  ]}
+  edges={[
+    { id: 'pub-log', from: 'pub', to: 'log', label: 'append' },
+    { id: 'log-err', from: 'log', to: 'err', quiet: true },
+    { id: 'log-s0', from: 'log', to: 's0', quiet: true },
+    { id: 'log-s1', from: 'log', to: 's1', quiet: true },
+    { id: 'log-smid', from: 'log', to: 'smid', quiet: true },
+    { id: 'log-slast', from: 'log', to: 'slast', quiet: true },
+    { id: 's0-ca', from: 's0', to: 'ca', quiet: true },
+    { id: 'smid-cb', from: 'smid', to: 'cb', quiet: true },
+    { id: 'slast-cc', from: 'slast', to: 'cc', quiet: true },
+    { id: 'slast-cd', from: 'slast', to: 'cd', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Append 100,000 messages',
+      path: 'publisher → leader r1 appends ✓ → r2, r3 copy the log ✓ → confirm ✓ → segments roll every 10 MB',
+      summary: 'Writes always go to the end of the log; old segments are never rewritten.',
+      subs: { s0: 'empty', s1: 'empty', smid: 'empty', slast: 'empty' },
+      steps: [
+        {
+          title: 'Declare and publish',
+          note: 'A stream is declared like a queue, with arguments. 100,000 messages of 1 KB with up to 1,000 unconfirmed: 1,826 ms (54,771 msg/s) in this run, median of 3 runs 83,150 msg/s.',
+          code: "await ch.assertQueue('orders.stream', { durable: true, arguments: {\n  'x-queue-type': 'stream',\n  'x-max-length-bytes': 200_000_000,\n  'x-stream-max-segment-size-bytes': 10_000_000 } });",
+          active: ['pub', 'log'],
+          edges: ['pub-log'],
+        },
+        {
+          title: 'Segments fill up, one after another',
+          note: 'Each segment file holds about 9,100 messages of 1 KB before it reaches 10 MB and a new file starts, named by its first offset: 0, 9109, 18220, 27262, 36279 … 107 MB on each node for the 100,000 messages: about 1.07 KB per message per copy.',
+          active: ['log', 's0', 's1', 'smid', 'slast'],
+          edges: ['log-s0', 'log-s1', 'log-smid', 'log-slast'],
+          subs: { s0: 'offsets 0–9,108', s1: 'offsets 9,109–18,219', smid: 'about 9,100 each', slast: 'up to 100,010' },
+        },
+      ],
+    },
+    {
+      title: 'Read from first, then read again',
+      path: 'consumer A, offset first → reads 0 … 100,010 ✓ → acks (nothing deleted) → second consumer, offset first → same 100,000 again ✓',
+      summary: 'Acking a stream message moves the consumer, not the data.',
+      steps: [
+        {
+          title: 'Consumer A reads everything',
+          note: 'Prefetch 1,000, x-stream-offset first: 100,000 messages, offsets 0 to 100,010, in 2,799 ms. Every message was acked.',
+          code: "await ch.prefetch(1000);\nawait ch.consume('orders.stream', (m) => {\n  const offset = m.properties.headers['x-stream-offset'];\n  ch.ack(m);\n}, { arguments: { 'x-stream-offset': 'first' } });",
+          active: ['s0', 'ca'],
+          edges: ['log-s0', 's0-ca'],
+          subs: { ca: '100,000 read, acked' },
+        },
+        {
+          title: 'Replay: the same messages again',
+          note: 'A new consumer with offset first got the same 100,000 messages, 2,673 ms. The stream still reported 100,000+ messages: acks deleted nothing. A classic or quorum queue would have been empty after the first read.',
+          active: ['log', 's0', 'ca'],
+          edges: ['log-s0', 's0-ca'],
+          subs: { ca: 'replay: 100,000 again' },
+        },
+      ],
+    },
+    {
+      title: 'Start at an offset, at next, at last',
+      path: 'offset 50000 → 50,005 msgs ✓ · next → 0 until a new message ✓ · last → final chunk (21 msgs) ✓ · timestamp → from that second',
+      summary: 'Each consumer has its own position; they do not compete for messages.',
+      steps: [
+        {
+          title: 'Offset 50000',
+          note: 'Consumer B starts in the middle of the log: 50,005 messages, offsets 50,000 to 100,010, 2,143 ms. The broker uses the segment names and .index files to jump to the right file.',
+          active: ['smid', 'cb'],
+          edges: ['log-smid', 'smid-cb'],
+          subs: { cb: '50,005 msgs from 50,000' },
+        },
+        {
+          title: 'next and last',
+          note: 'Consumer C (next) got nothing: it only sees messages published after it attaches. Consumer D (last) got 21 messages, offsets 99,990 to 100,010: last means the start of the last chunk, not the last message.',
+          active: ['slast', 'cc', 'cd'],
+          edges: ['log-slast', 'slast-cc', 'slast-cd'],
+          subs: { cc: '0 (waits for new)', cd: '21 msgs (last chunk)' },
+        },
+        {
+          title: 'A timestamp',
+          note: 'An offset given as a timestamp (seconds) starts at the first chunk written at or after that second. now − 3 s, a few seconds after the bulk load: 0 messages. After a 4 s pause and one new message, now − 2 s: exactly that message, offset 100,011.',
+          code: "{ arguments: { 'x-stream-offset': { '!': 'timestamp', value: Math.floor(Date.now() / 1000) - 2 } } }",
+          active: ['slast', 'cc'],
+          edges: ['slast-cc'],
+          subs: { cc: '1 msg, offset 100,011' },
+        },
+      ],
+    },
+    {
+      title: 'Retention: 50 MB',
+      path: 'log grows past x-max-length-bytes → oldest whole segments ✗ deleted → first readable offset 63,321 ✓',
+      summary: 'Retention removes segments, never single messages.',
+      steps: [
+        {
+          title: 'Same 100,000 messages, 50 MB limit',
+          note: 'With x-max-length-bytes 50,000,000 and 10 MB segments, the stream kept segments starting at 63,320, 72,337, 81,375, 90,409 and a small last one at 99,410: 39 MB on disk.',
+          active: ['log', 's0', 's1', 'slast'],
+          edges: ['log-slast'],
+          subs: { s0: '✗ deleted', s1: '✗ deleted', smid: 'only 63,320 onward', slast: '…099410.segment' },
+        },
+        {
+          title: 'Reading from first after retention',
+          note: 'offset first now delivered 36,686 messages, offsets 63,321 to 100,010. The first 63,000 messages are gone for every consumer, including one that never read them: a stream does not wait for slow readers.',
+          active: ['smid', 'ca'],
+          edges: ['log-smid'],
+          subs: { ca: '36,686 msgs from 63,321' },
+        },
+      ],
+    },
+    {
+      title: 'What a stream refuses',
+      path: 'consume without prefetch ✗ 406 · consume with auto-ack ✗ not_implemented · basic.get ✗ not_implemented',
+      summary: 'Queue habits that make no sense for a log are rejected.',
+      steps: [
+        {
+          title: 'No prefetch',
+          note: 'basic.consume without basic.qos: 406 PRECONDITION_FAILED - consumer prefetch count is not set for stream queue \'orders.stream\' in vhost \'/\'. The channel is closed.',
+          active: ['log', 'err'],
+          edges: ['log-err'],
+          subs: { err: '406, channel closed' },
+        },
+        {
+          title: 'Auto-ack and basic.get',
+          note: 'Server log: connection exception not_implemented: "automatic acknowledgement not supported by stream queue \'orders.stream\'" and "basic.get not supported by stream queues". Both close the whole connection, not just the channel.',
+          active: ['log', 'err'],
+          edges: ['log-err'],
+          subs: { err: 'not_implemented, conn closed' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Stream, quorum queue, Kafka topic
+
+| Property | Quorum queue | Stream | Kafka topic (for comparison, see the Kafka course) |
+|---|---|---|---|
+| After a consumer acks | Message deleted | Message kept until retention | Kept until retention |
+| Two consumers | Compete: each message to one | Each reads everything from its own offset | One group = one copy; several groups each read all |
+| Position | The broker tracks unacked messages | Offset per consumer (AMQP: client keeps it; stream protocol can store it) | Committed offset per group |
+| Replication | Raft, 3 copies | 3 copies, leader + replicas | ISR, replication factor |
+| Retention unit | n/a | Whole segment | Whole segment |
+| Parallel consumers on one stream | Many | One reader per position; super streams (partitions) for parallelism, from the documentation | Partitions |
+
+<Pitfall>
+Over AMQP 0-9-1 the broker does not remember where a stream consumer stopped. A consumer that restarts with `x-stream-offset: first` reprocesses the whole log; one that restarts with `next` silently skips everything published while it was down. Store the last processed offset yourself (in the database, together with the effect of processing it) and restart from that number plus one. The native stream protocol (port 5552, plugin `rabbitmq_stream`) has server-side offset tracking, from the documentation; it was not used here.
+</Pitfall>
+
+## Real-world scenario: a new analytics service wants last week's orders
+
+The order service already fans out `order.events` to queues for email, push and the ERP. A data team now wants a feed for a dashboard, and next month a fraud model wants the same events from the past seven days. With queues, each new reader needs its own queue, which only holds events from the moment it was created. A stream bound to the same exchange (`x-max-age: 7D`) keeps a week of events once, on three nodes: the dashboard reads from `next`, the fraud model backfills from a timestamp seven days ago, and a bug fix in either can be replayed from a stored offset. Neither consumer slows the other or deletes anything. The email worker stays on its quorum queue, because it needs what a stream does not do: competing consumers, per-message redelivery and dead-lettering.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | Quorum queues delete on ack and support competing consumers; streams do neither |
+| Concept 4 | A stream published as fast as a classic queue but consumed slowest of the three over AMQP 0-9-1 |
+| [Kafka course, the log](/blogs/message-queues/kafka/session-1-the-log/lab) | The same segment-and-offset design in Kafka |
+| [Session 6, fan-out](/blogs/message-queues/rabbitmq/session-6-capstone-operations/concept-5-order-notification-fan-out) | A stream as the analytics copy of order events |
+
+## Key takeaways
+
+1. A stream is a replicated log: acks move a consumer's position and delete nothing.
+2. Consumers choose where to start: `first`, a number, a timestamp, `next` (only new) or `last` (start of the last chunk).
+3. Segments are files named by their first offset; retention deletes whole segments, so the first readable offset jumps (63,321 here).
+4. A stream needs prefetch and manual acks, and refuses `basic.get`; mistakes close the channel or the connection.
+5. Over AMQP 0-9-1 the consumer must store its own offset to resume.
+
+## Check questions
+
+1. Two consumers read `orders.stream` from `first`. How many messages does each get, and how does that differ from two consumers on a quorum queue?
+2. Why did `x-stream-offset: last` return 21 messages and not 1?
+3. With a 50 MB limit, the first readable offset became 63,321 and not exactly where 50 MB from the end would fall. Why?
+4. A consumer crashes and restarts with `next`. Which messages does it miss, and how should it resume instead?
+5. Why does a stream reject a consumer without prefetch, when a classic queue accepts one?
+6. When would you choose a stream over a quorum queue for order events, and when not?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-4-queue-types/concept-3-streams/answers">Worked answers to Q1–Q6</DeepDive>
