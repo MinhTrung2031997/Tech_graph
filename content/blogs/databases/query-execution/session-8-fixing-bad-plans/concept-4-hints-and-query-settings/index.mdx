@@ -1,0 +1,364 @@
+---
+title: "Concept 4: Hints and query settings"
+description: "When statistics, indexes and rewrites are not enough, MySQL and MongoDB let you dictate parts of the plan; PostgreSQL does not. MySQL's INDEX hint made a one-week query 5× faster (45.7 → 8.4 ms) and the same statement for a whole year 10× slower (47.8 → 465.7 ms); JOIN_ORDER fixed a join driven from the wrong table (40.1 → 15.8 ms); SET_VAR switched off prefer_ordering_index for one statement (85.0 → 14.7 ms). MongoDB's hint() rescued a year query from a cached plan (374 → 57 ms) and slowed the week query (8 → 22 ms). setQuerySettings failed on the standalone lab server; index filters worked. PostgreSQL's enable_* switches are for diagnosis only."
+type: "concept"
+tags: ["query-execution", "planner", "hints", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/runtime-config-query.html#RUNTIME-CONFIG-QUERY-ENABLE"
+  - "https://github.com/ossc-db/pg_hint_plan/blob/master/docs/hint_list.md"
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-hints.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/switchable-optimizations.html"
+  - "https://www.mongodb.com/docs/manual/reference/method/cursor.hint/"
+  - "https://www.mongodb.com/docs/manual/reference/command/setQuerySettings/"
+  - "https://www.mongodb.com/docs/manual/core/query-plans/#index-filters"
+---
+
+<Tldr>
+A hint replaces the optimizer's decision with yours, for every execution of that statement, whatever the parameter values and whatever the data becomes. **MySQL** has comment hints: `INDEX` / `NO_INDEX` made "cancelled orders in one week" use `created_at` (**45.7 → 8.4 ms**), but the same hinted statement for a **whole year** went from **47.8 to 465.7 ms**; `JOIN_ORDER(o, c)` fixed a join that started from a misestimated table (**40.1 → 15.8 ms**); `SET_VAR(optimizer_switch = 'prefer_ordering_index=off')` stopped an `ORDER BY … LIMIT` from walking the primary key (**85.0 → 14.7 ms**). **MongoDB**: `hint({ status: 1 })` rescued the year query from a cached `created_at` plan (**374 → 57 ms**) and made the week query slower (**8 → 22 ms**). `setQuerySettings` (8.0) attaches hints to a query *shape* without code changes, but on the standalone lab server it failed: `setQuerySettings can only run on replica sets or sharded clusters`; the older index filters (`planCacheSetFilter`) worked. **PostgreSQL** has no hints in core: `SET enable_indexscan = off` showed that the rejected plan was 12× faster (3.6 vs 42.3 ms) and is a diagnosis tool, not a fix; the `pg_hint_plan` extension (not installed in the lab image) adds hints, described here from its documentation.
+</Tldr>
+
+## What a hint fixes, and what it freezes
+
+| Term | Meaning |
+|---|---|
+| Optimizer hint (MySQL) | `/*+ … */` right after `SELECT`, scoped to a table, an index, a join order or a query block |
+| `INDEX` / `NO_INDEX` | Use only these indexes / never these indexes for a table (8.0.20+; also `JOIN_INDEX`, `ORDER_INDEX`, `GROUP_INDEX`) |
+| `JOIN_ORDER`, `JOIN_PREFIX`, `JOIN_FIXED_ORDER` | Fix all or part of the join order |
+| `SET_VAR` | Set a session variable (e.g. `optimizer_switch`, `sort_buffer_size`) for this statement only |
+| `hint()` (MongoDB) | Force one index (or `$natural`) for this query |
+| Query settings (MongoDB 8.0) | `setQuerySettings`: index hints, `reject` or engine choice stored per query shape for the whole cluster |
+| Index filter (MongoDB) | Older per-shape restriction of candidate indexes, kept in memory, deprecated in 8.0 (from the documentation) |
+| `enable_*` (PostgreSQL) | Planner switches that make a node type very expensive, so the planner avoids it if any alternative exists |
+| **✓ / ✗** | Faster than the optimizer's own choice / slower than it; for plans, chosen / rejected |
+
+## PostgreSQL
+
+No hint syntax in core PostgreSQL. What you can do per session is make plan types look prohibitively expensive with `enable_*` switches, to see the plan the planner rejected and its real time. On the "earliest orders, highest id first" query ([Concept 5, case A](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-5-three-case-studies)):
+
+```sql
+EXPLAIN (ANALYZE) SELECT id, amount, created_at FROM orders
+WHERE created_at < '2025-01-15' ORDER BY id DESC LIMIT 10;
+SET enable_indexscan = off;            -- diagnosis only, this session
+EXPLAIN (ANALYZE) SELECT id, amount, created_at FROM orders
+WHERE created_at < '2025-01-15' ORDER BY id DESC LIMIT 10;
+RESET enable_indexscan;
+```
+
+<Flow
+  title="PostgreSQL: using enable_indexscan to see the rejected plan"
+  height={360}
+  nodes={[
+    { id: 'q', label: 'ORDER BY id LIMIT 10', sub: 'created_at < Jan 15', x: 20, y: 20, w: 220 },
+    { id: 'pl', label: 'Planner', sub: 'est 39,209 matches', x: 290, y: 20, w: 220 },
+    { id: 'sw', label: 'enable_indexscan', sub: 'session switch', x: 560, y: 20, w: 220 },
+    { id: 'pk', label: 'Index Scan Backward', sub: 'orders_pkey + Filter', x: 20, y: 160, w: 220 },
+    { id: 'bm', label: 'Bitmap scan + top-N', sub: 'created_at index', x: 560, y: 160, w: 220 },
+    { id: 'rows', label: 'Rows read', sub: 'to find 10 matches', x: 290, y: 290, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-pl', from: 'q', to: 'pl' },
+    { id: 'sw-pl', from: 'sw', to: 'pl' },
+    { id: 'pl-pk', from: 'pl', to: 'pk' },
+    { id: 'pl-bm', from: 'pl', to: 'bm' },
+    { id: 'pk-rows', from: 'pk', to: 'rows' },
+    { id: 'bm-rows', from: 'bm', to: 'rows' },
+  ]}
+  cases={[
+    {
+      title: 'Default: the planner\'s choice',
+      path: 'pkey backward ✓ chosen, cost 10.27 → bitmap + sort ✗ rejected, 12,175.72 → 961,644 rows removed → 42.3 ms',
+      summary: 'The row estimate is right (39,209 vs 38,356); the LIMIT arithmetic is wrong.',
+      subs: { sw: 'on (default)' },
+      steps: [
+        {
+          title: 'Why the backward scan looks cheap',
+          note: 'The planner expects 39,209 of 1M rows to match, spread evenly, so walking orders_pkey from the top should meet 10 matches after about 255 rows: cost 10.27 for the Limit. A bitmap scan of the created_at range plus a top-N sort costs 12,175.72.',
+          active: ['q', 'pl', 'sw', 'pk', 'bm'],
+          edges: ['q-pl', 'pl-pk'],
+          subs: { pk: '✓ chosen, cost 10.27', bm: '✗ rejected, 12,175.72' },
+        },
+        {
+          title: 'The matches are at the other end',
+          note: 'created_at rises with id, so all early-January orders have the lowest ids. The backward scan removed 961,644 rows before finding 10. Median 42.3 ms warm (247 ms in a first run that read 2,628 pages from disk).',
+          active: ['pk', 'rows'],
+          edges: ['pk-rows'],
+          subs: { rows: '✗ 961,654 read' },
+        },
+      ],
+    },
+    {
+      title: 'enable_indexscan = off',
+      path: 'pkey backward ✗ disabled → bitmap + top-N ✓ → 38,356 rows read → 3.6 ms',
+      summary: 'Now you know the alternative is 12× faster; you still need a real fix.',
+      steps: [
+        {
+          title: 'The alternative, measured',
+          note: 'Bitmap Index Scan on orders_created_at_idx (38,356 rows, 106 pages read), Sort Method: top-N heapsort 26 kB. Median 3.6 ms.',
+          active: ['sw', 'pl', 'bm', 'rows', 'pk'],
+          edges: ['sw-pl', 'pl-bm', 'bm-rows'],
+          subs: { sw: '✓ off for diagnosis', pk: '✗ disabled', rows: '✓ 38,356 read' },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Pitfall>
+Never leave an `enable_*` switch off in production (`ALTER ROLE … SET`, `postgresql.conf`): `enable_indexscan = off` disables plain index scans for *every* query of that role, including the primary-key lookups that need them. The switch told us which plan is better; the fix is a rewrite or an index that makes the planner choose it ([Concept 5](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-5-three-case-studies)).
+</Pitfall>
+
+**pg_hint_plan** (from its documentation; the extension is not available in the lab image, `pg_available_extensions` has no row for it) reads hints from a leading comment, for example `/*+ IndexScan(orders orders_created_at_idx) */`, `/*+ Leading((o c)) HashJoin(o c) */` or `/*+ Set(work_mem "64MB") */`, and can also store hints in a table keyed by the normalized query text, so application SQL need not change. The same trade-offs as MySQL hints apply.
+
+## MySQL
+
+```sql
+-- the cancelled-orders query; MySQL picks orders_status_idx (cost 3,567 vs 16,330 for the created_at range)
+SELECT /*+ INDEX(orders orders_created_at_idx) */ id, amount FROM orders
+WHERE status = 'cancelled' AND created_at >= '2025-06-01' AND created_at < '2025-06-08';
+-- a join started from the wrong table (customers estimated at 954 rows, actually 30,074)
+SELECT /*+ JOIN_ORDER(o, c) */ count(*), sum(o.amount)
+FROM customers c JOIN orders o ON o.customer_id = c.id
+WHERE c.country = 'VN' AND c.tier = 'basic' AND o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08';
+-- one statement with a different optimizer switch
+SELECT /*+ SET_VAR(optimizer_switch = 'prefer_ordering_index=off') */ id, amount, created_at
+FROM orders WHERE created_at < '2025-01-15' ORDER BY id DESC LIMIT 10;
+```
+
+<Flow
+  title="MySQL: four hints, measured"
+  height={300}
+  nodes={[
+    { id: 'stmt', label: 'Hinted statement', sub: '/*+ … */ after SELECT', x: 20, y: 20, w: 220 },
+    { id: 'opt', label: 'Optimizer', sub: 'cost model + hint', x: 290, y: 20, w: 220 },
+    { id: 'own', label: 'Its own choice', sub: 'without the hint', x: 560, y: 20, w: 220 },
+    { id: 'ix', label: 'Access path', sub: 'INDEX / NO_INDEX', x: 20, y: 170, w: 220 },
+    { id: 'jo', label: 'Join order', sub: 'JOIN_ORDER', x: 290, y: 170, w: 220 },
+    { id: 'sv', label: 'Session variable', sub: 'SET_VAR', x: 560, y: 170, w: 220 },
+  ]}
+  edges={[
+    { id: 'stmt-opt', from: 'stmt', to: 'opt' },
+    { id: 'own-opt', from: 'own', to: 'opt' },
+    { id: 'opt-ix', from: 'opt', to: 'ix' },
+    { id: 'opt-jo', from: 'opt', to: 'jo' },
+    { id: 'opt-sv', from: 'opt', to: 'sv' },
+  ]}
+  cases={[
+    {
+      title: 'INDEX hint, one week',
+      path: 'own choice ✗ status index, 50,000 rows → INDEX(created_at) ✓ 19,178 rows → 45.7 → 8.4 ms',
+      summary: 'The hint wins for the value it was tested with.',
+      subs: { jo: '✗ n/a', sv: '✗ n/a' },
+      steps: [
+        {
+          title: 'What MySQL chose',
+          note: 'Index lookup on orders_status_idx (status = cancelled): estimated 101,628 rows (actual 50,000), cost 3,567, then a filter on created_at. Median 45.7 ms.',
+          active: ['own', 'opt', 'ix', 'jo', 'sv'],
+          edges: ['own-opt', 'opt-ix'],
+          subs: { own: '✗ status index, 45.7 ms' },
+        },
+        {
+          title: 'With the hint',
+          note: 'Index range scan on orders_created_at_idx for the week: 19,178 rows, filter status: 959 left. Median 8.4 ms. NO_INDEX(orders orders_status_idx) gave the same plan, 8.1 ms.',
+          active: ['stmt', 'opt', 'ix'],
+          edges: ['stmt-opt', 'opt-ix'],
+          subs: { ix: '✓ created_at, 8.4 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Same hint, whole year',
+      path: 'own choice ✓ status index 47.8 ms → INDEX(created_at) ✗ 1M-row range → 465.7 ms',
+      summary: 'A hint is attached to the statement text, not to the values it was tested with.',
+      subs: { jo: '✗ n/a', sv: '✗ n/a' },
+      steps: [
+        {
+          title: '10× slower',
+          note: 'For created_at in 2025 the range covers every order: the hinted plan reads 1M index entries and rows to keep 50,000. Without the hint, MySQL\'s status index read 50,000: 47.8 ms against 465.7 ms.',
+          active: ['stmt', 'opt', 'ix', 'own'],
+          edges: ['stmt-opt', 'opt-ix'],
+          subs: { ix: '✗ 465.7 ms', own: '✓ 47.8 ms' },
+        },
+      ],
+    },
+    {
+      title: 'JOIN_ORDER',
+      path: 'own choice ✗ customers first (est 954, actual 30,074) → JOIN_ORDER(o, c) ✓ orders week first → 40.1 → 15.8 ms',
+      summary: 'The hint overrides a choice made on a 31× underestimate.',
+      subs: { ix: '✗ n/a', sv: '✗ n/a' },
+      steps: [
+        {
+          title: 'Driven from the wrong table',
+          note: 'Without histograms, MySQL assumes 10% for each unindexed equality: 954 VN basic customers (actual 30,074), each followed by an index lookup into orders: 30,074 lookups. Median 40.1 ms.',
+          active: ['own', 'opt', 'jo'],
+          edges: ['own-opt', 'opt-jo'],
+          subs: { own: '✗ customers first, 40.1 ms' },
+        },
+        {
+          title: 'Orders first',
+          note: 'JOIN_ORDER(o, c): range scan of the week in orders_created_at_idx (19,178 rows), then a primary-key lookup of the customer. Median 15.8 ms. Concept 5, case B, fixes the estimate instead.',
+          active: ['stmt', 'opt', 'jo'],
+          edges: ['stmt-opt', 'opt-jo'],
+          subs: { jo: '✓ 15.8 ms' },
+        },
+      ],
+    },
+    {
+      title: 'SET_VAR',
+      path: 'own choice ✗ primary key reverse, 961,654 rows → SET_VAR prefer_ordering_index=off ✓ created_at range + sort → 85.0 → 14.7 ms',
+      summary: 'A session variable changed for one statement only.',
+      subs: { ix: '✗ n/a', jo: '✗ n/a' },
+      steps: [
+        {
+          title: 'The same LIMIT trap as PostgreSQL',
+          note: 'Index scan on PRIMARY (reverse), estimated 126 rows to read, actual 961,654. Median 85.0 ms.',
+          active: ['own', 'opt', 'sv'],
+          edges: ['own-opt', 'opt-sv'],
+          subs: { own: '✗ PRIMARY reverse, 85.0 ms' },
+        },
+        {
+          title: 'Switch off the ordering-index preference',
+          note: 'prefer_ordering_index=off for this statement: range scan on orders_created_at_idx (38,356 rows), "Sort: id DESC, limit input to 10 rows per chunk". Median 14.7 ms. NO_ORDER_INDEX(orders PRIMARY) gave the same plan (14.1 ms, single run).',
+          active: ['stmt', 'opt', 'sv'],
+          edges: ['stmt-opt', 'opt-sv'],
+          subs: { sv: '✓ 14.7 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB
+
+```js
+const q = (from, to) => ({ status: 'cancelled', created_at: { $gte: ISODate(from), $lt: ISODate(to) } });
+db.orders.find(q('2025-01-01', '2026-01-01'), { amount: 1 }).hint({ status: 1 })
+db.adminCommand({ setQuerySettings: { find: 'orders', filter: q('2025-06-01', '2025-06-08'), projection: { amount: 1 }, $db: 'qe' },
+                  settings: { indexHints: { ns: { db: 'qe', coll: 'orders' }, allowedIndexes: ['status_1'] } } })
+// MongoServerError: setQuerySettings can only run on replica sets or sharded clusters
+db.runCommand({ planCacheSetFilter: 'orders', query: q('2025-06-01', '2025-06-08'), projection: { amount: 1 }, indexes: [{ status: 1 }] })
+```
+
+<Flow
+  title="MongoDB: hint(), query settings and index filters"
+  height={260}
+  nodes={[
+    { id: 'qry', label: 'find() on the shape', sub: 'status + created_at range', x: 20, y: 20, w: 220 },
+    { id: 'pln', label: 'Query planner', sub: 'cache, trial, or forced', x: 290, y: 20, w: 220 },
+    { id: 'st', label: 'status_1 scan', sub: '50,000 keys always', x: 560, y: 20, w: 220 },
+    { id: 'hint', label: 'hint()', sub: 'in the application', x: 20, y: 170, w: 170 },
+    { id: 'qs', label: 'setQuerySettings', sub: 'per shape, cluster-wide', x: 215, y: 170, w: 170 },
+    { id: 'flt', label: 'Index filter', sub: 'per shape, in memory', x: 410, y: 170, w: 170 },
+    { id: 'cache', label: 'Cached plan', sub: 'created_at_1', x: 605, y: 170, w: 170 },
+  ]}
+  edges={[
+    { id: 'qry-pln', from: 'qry', to: 'pln' },
+    { id: 'cache-pln', from: 'cache', to: 'pln' },
+    { id: 'hint-pln', from: 'hint', to: 'pln' },
+    { id: 'qs-pln', from: 'qs', to: 'pln' },
+    { id: 'flt-pln', from: 'flt', to: 'pln' },
+    { id: 'pln-st', from: 'pln', to: 'st' },
+  ]}
+  cases={[
+    {
+      title: 'No hint: the cached plan',
+      path: 'plan cache ✓ created_at_1 from the week query → week ✓ 8 ms → year ✗ 999,999 keys, 374 ms',
+      summary: 'The starting point (profiled in Concept 1).',
+      subs: { hint: '✗ none', qs: '✗ none', flt: '✗ none', st: '✗ not used' },
+      steps: [
+        {
+          title: 'Week and year share a cache entry',
+          note: 'After two week queries the shape\'s active entry is the created_at plan (works 2,003). The year query reuses it: median 374 ms of 5 (368–415); week 8 ms.',
+          active: ['qry', 'pln', 'cache', 'hint', 'qs', 'flt', 'st'],
+          edges: ['qry-pln', 'cache-pln'],
+          subs: { cache: '✗ year 374 ms' },
+        },
+      ],
+    },
+    {
+      title: 'hint({ status: 1 })',
+      path: 'hint ✓ status_1 forced → year ✓ 57 ms → week ✗ 22 ms (vs 8)',
+      summary: 'Good for the year, worse for the week: the same trade-off as the MySQL hint.',
+      subs: { cache: '✗ bypassed', qs: '✗ none', flt: '✗ none' },
+      steps: [
+        {
+          title: 'Forced index',
+          note: 'Every hinted query scans the 50,000 cancelled entries of status_1 and filters by date. Year: median 57 ms (from 374). Week: 22 ms (from 8). hint({ created_at: 1 }) gave 7 and 347 ms.',
+          active: ['hint', 'pln', 'st'],
+          edges: ['hint-pln', 'pln-st'],
+          subs: { st: '✓ year 57, ✗ week 22 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Without touching the code',
+      path: 'setQuerySettings ✗ standalone server → error; planCacheSetFilter ✓ indexFilterSet: true → week 25–63 ms, year 65–81 ms',
+      summary: 'Query settings need a replica set; the deprecated index filters still work on a standalone.',
+      subs: { hint: '✗ none', cache: '✗ replaced' },
+      steps: [
+        {
+          title: 'setQuerySettings refused',
+          note: 'On the standalone idx-mongo: MongoServerError: setQuerySettings can only run on replica sets or sharded clusters. From the documentation: settings are stored per query shape for the whole cluster, survive restarts, apply to every value of the shape, and can also reject a shape outright (reject: true).',
+          active: ['qs', 'pln'],
+          edges: ['qs-pln'],
+          subs: { qs: '✗ standalone: error' },
+        },
+        {
+          title: 'Index filter instead',
+          note: 'planCacheSetFilter with indexes [{ status: 1 }] for the shape: explain shows indexFilterSet: true and status_1, 50,000 keys. Three runs: week 63, 25, 29 ms; year 81, 76, 65 ms. planCacheClearFilters removed it. From the documentation: filters live in memory and are lost on restart.',
+          active: ['flt', 'pln', 'st'],
+          edges: ['flt-pln', 'pln-st'],
+          subs: { flt: '✓ indexFilterSet: true', st: 'week 25–63, year 65–81 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Fix for the cancelled-orders shape | Week | Year |
+|---|---|---|
+| None (cached `created_at_1`) | 8 ms | 374 ms |
+| `hint({ status: 1 })` | 22 ms | 57 ms |
+| `hint({ created_at: 1 })` | 7 ms | 347 ms |
+| Compound index `{ status: 1, created_at: 1 }` ([Concept 5, case C](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-5-three-case-studies)) | 1 ms | 52 ms |
+
+No hint beats an index that is right for every value.
+
+## Real-world scenario: the hint that aged badly
+
+A team added `FORCE INDEX (idx_created_at)` to a MySQL order-export query when the table was small and exports covered one day (an illustrative case). Two years later the export screen allowed whole-year ranges and the same query took minutes: the hint still forced the date index for ranges where the status index (or a full scan) was far cheaper, and no one remembered why it was there.
+
+| Rule for hints | Why |
+|---|---|
+| Write a comment with the date, the measured before/after, and the parameter values tested | Someone must be able to tell when it no longer holds |
+| Test the hint with the smallest and largest realistic values | The year query was 10× slower with the week's hint |
+| Prefer a statistics, index or rewrite fix | Those keep the optimizer adapting to new data |
+| Prefer per-statement scope (`SET_VAR`, `hint()`) over session or global settings | Blast radius |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 4, MySQL join order](/blogs/databases/query-execution/session-4-join-planning/concept-4-mysql-join-order) | How MySQL searches join orders, and STRAIGHT_JOIN |
+| [Concept 1](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-1-a-workflow-for-bad-plans) | Hints are the last line of the decision table |
+| [Concept 5](/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-5-three-case-studies) | The fixes that replaced each of these hints |
+| [Session 5, MongoDB plan cache](/blogs/databases/query-execution/session-5-plan-caching/concept-4-mongodb-plan-cache) | Why the year query reused the week's plan |
+
+## Key takeaways
+
+1. A hint fixes the plan for every value of the statement: MySQL's `INDEX` hint was 5× faster for a week and 10× slower for a year.
+2. `JOIN_ORDER` and `SET_VAR` work per statement; `SET_VAR` is the safest way to change an optimizer switch.
+3. MongoDB's `hint()` behaves the same way (year 374 → 57 ms, week 8 → 22 ms); `setQuerySettings` needs a replica set or sharded cluster.
+4. PostgreSQL has no core hints; `enable_*` switches show what a rejected plan would cost (3.6 vs 42.3 ms) and must not stay on.
+5. An index that suits every value beat every hint (MongoDB: 1 and 52 ms).
+
+## Check questions
+
+1. Why did the same MySQL `INDEX` hint help the week query and hurt the year query?
+2. What did `SET enable_indexscan = off` tell you about the LIMIT query, and why is it not a fix?
+3. Why is `SET_VAR` preferable to `SET SESSION optimizer_switch = …` for the LIMIT query?
+4. `EXPLAIN` showed a lower cost for the `JOIN_ORDER(o, c)` plan (29,212) than for the plan MySQL chose (39,414). Does that mean its join search failed?
+5. What would `setQuerySettings` have given over `hint()`, and what did the lab server need for it?
+6. Your team wants to pin `status_1` for the cancelled-orders shape with an index filter. What do you answer?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-8-fixing-bad-plans/concept-4-hints-and-query-settings/answers">Worked answers to Q1–Q6</DeepDive>

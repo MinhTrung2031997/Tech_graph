@@ -1,0 +1,90 @@
+---
+title: "Answers: Fixing bad plans session quiz"
+description: "Worked answers to the Session 8 quiz, with the lab's measured values."
+companion: "answers"
+tags: ["query-execution", "planner", "troubleshooting", "lab", "answers"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/using-explain.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-hints.html"
+  - "https://www.mongodb.com/docs/manual/core/query-plans/"
+---
+
+<Tldr>
+Find by total cost, read bottom-up for the first wrong belief, fix the cause with the smallest change, and verify with buffers and with the extreme parameter values. Hints come last and carry a comment.
+</Tldr>
+
+## Q1. The four steps
+
+**Question:** you have one hour for a slow application. Describe the four steps of the workflow and the tool you use for each in PostgreSQL.
+
+1. **Find**: `pg_stat_statements` ordered by `total_exec_time`, with `shared_blks_hit + shared_blks_read` per call beside it (lab: the weekday report, 93.3 ms × 3 calls, 579,968 buffers per call). Reset only your database's entries with `pg_stat_statements_reset(0, dbid, 0)`.
+2. **Read**: `EXPLAIN (ANALYZE, BUFFERS)` on that statement with real parameter values; go from the leaves up and stop at the first node whose estimated rows are 10× or more off, or where a `Limit` reads far more than it returns.
+3. **Decide**: the decision table: statistics (`CREATE STATISTICS`, `ALTER TABLE … SET STATISTICS`), index, rewrite, setting (`work_mem` for one role), and in PostgreSQL no hints (`enable_*` only to price the rejected plan).
+4. **Verify**: buffers and median time before and after, for the smallest and largest realistic values (lab: 579,964 → 26,935 buffers, 73.8 → 70.9 ms).
+
+> **Common mistake:** starting with step 3 ("add an index") because it is what usually works.
+
+## Q2. A 28× error at the leaf
+
+**Question:** a plan's leaf node shows `rows=2083` and `actual rows=47488 loops=3`. How big is the error, and why does it matter more than an error near the top of the plan?
+
+`rows` is per process in a parallel plan: 2,083 × 2.4 (2 workers and the leader's share) = 5,000 expected; actual 47,488 × 3 = 142,465. That is a 28× underestimate. Every node above uses the leaf's estimate as its input: the join method (nested loop for 5,000 outer rows), the join order, memory sizing. An error at the top (say, the final aggregate's row count) affects nothing below it.
+
+> **Common mistake:** comparing `rows=2083` with `actual rows=47488` directly (23×) without accounting for loops and the parallel divisor.
+
+## Q3. OR across a join
+
+**Question:** why can't any index make `WHERE c.email = … OR o.id = …` fast, and what must the UNION ALL rewrite take care of?
+
+Each index finds rows of its own table: the email index finds a customer, `orders_pkey` finds one order. The rows to return are "orders of that customer" plus "order 777777", and no single index lists that set, so the engines join everything and filter (PostgreSQL 50.9 ms, MySQL 83.7 ms, MongoDB 4,619 ms). Splitting into one SELECT per condition lets each branch use its index (0.2, 0.1 and 1 ms). The rewrite must not return a row twice when it satisfies both conditions: add the negation of the earlier branches' conditions to later branches (`AND c.email <> '…'`), using a NULL-safe form (`IS DISTINCT FROM`) if the column can be NULL, or use `UNION` and pay for the duplicate removal.
+
+> **Common mistake:** `UNION ALL` without the exclusion, which double-counts.
+
+## Q4. NOT IN everywhere
+
+**Question:** a colleague replaces every `NOT EXISTS` with `NOT IN` "because it reads better". Give one correctness and one performance reason against it.
+
+Correctness: if the subquery can return a NULL, `NOT IN` returns no rows at all (lab: 0 orders instead of 2,737 because one refund request had no order id). Performance: PostgreSQL cannot turn `NOT IN` into an anti join; it uses a hashed SubPlan only if the list fits in `work_mem`, otherwise it rescans the list per outer row (lab: cancelled after 60 s at 4 MB, 152.3 ms at 16 MB), while `NOT EXISTS` ran as a hash anti join in 30.8 ms. MySQL converts `NOT IN` to an anti join only for NOT NULL subquery columns.
+
+> **Common mistake:** testing the rewrite on data without NULLs and concluding the two are equivalent.
+
+## Q5. AS MATERIALIZED
+
+**Question:** when is `AS MATERIALIZED` the right choice for a CTE, and when is it a trap?
+
+Right: when the CTE is referenced more than once and computing it once is cheaper than inlining it twice (lab: `per_cust` 389.3 ms materialized vs 654.3 ms inlined), when it calls an expensive or volatile function you want evaluated once per row, or when you deliberately want a fence to stop a bad plan (as in case A's 4.9 ms CTE variant, a fallback). Trap: when the outer query filters the CTE's result; the filter is applied only after the whole CTE is computed (lab: 504,110 rows materialized, 45.7 ms, against 0.1 ms inlined with both conditions on the composite index).
+
+> **Common mistake:** carrying the pre-PostgreSQL 12 habit "CTEs are fences" into new code, or the opposite after an upgrade.
+
+## Q6. Right estimates, wrong plan
+
+**Question:** the row estimates in a plan are all within 3% of reality, yet the query reads 96% of the table to return 10 rows. What happened, and how did you fix it in this lab?
+
+That is case A: `ORDER BY id DESC LIMIT 10` with `created_at < '2025-01-15'`. The planner estimated 39,209 matching rows (38,356 real) and assumed they are spread evenly over the id order, so a backward scan of `orders_pkey` should find 10 after about 255 rows (cost 10.27). Because `created_at` rises with `id`, all matches have the lowest ids, and the scan discarded 961,644 rows (42.3 ms; MySQL 94.3 ms). Fix: sort by the filtered column, `ORDER BY created_at DESC, id DESC`, which returns the same rows here because the two orders agree: 0.04 ms in PostgreSQL (11 rows read), 0.4 ms in MySQL. If the orders could disagree, `ORDER BY id + 0 DESC` (3.9 ms) or MySQL's `SET_VAR(optimizer_switch = 'prefer_ordering_index=off')` (14.7 ms). MongoDB's trial run chose the right index by itself.
+
+> **Common mistake:** running `ANALYZE` or adding extended statistics. The counts were right; the assumption about where the rows lie was wrong.
+
+## Q7. JOIN_ORDER or histograms
+
+**Question:** you can fix a misestimated MySQL join with `JOIN_ORDER` or with histograms, both 15 ms. Which do you ship, and why?
+
+Histograms. The first error was the estimate (954 customers for 30,074, from 10% × 10% for two unindexed columns). Histograms fix that input for every query that filters on `country` or `tier`, and the optimizer then picks the orders-first plan itself (15.2 ms) and can pick differently for a small segment or after the data changes. The hint (15.8 ms) freezes one join order in one statement regardless of parameters and data. Remember that histograms must be refreshed after large data changes (`ANALYZE TABLE … UPDATE HISTOGRAM`), so add it to the maintenance job.
+
+> **Common mistake:** shipping the hint because it is visible in the code review, while the histogram is "just a statistics change". The statistics change is the real fix.
+
+## Q8. One shape, two views
+
+**Question:** one MongoDB query shape serves a one-week and a one-year view. Compare `hint()`, `setQuerySettings` and a compound index, with the lab's numbers.
+
+| Option | Week | Year | Notes |
+|---|---|---|---|
+| Nothing (cached `created_at_1`) | 8 ms | 374 ms | The year reuses the week's plan: 999,999 keys for 50,000 documents |
+| `hint({ status: 1 })` | 22 ms | 57 ms | Fixes the year, slows the week; needs a code change |
+| `setQuerySettings` with `status_1` | (same as the hint, from the documentation) | | No code change, per shape for the whole cluster; failed on the standalone lab server: `setQuerySettings can only run on replica sets or sharded clusters` |
+| Index filter (standalone fallback) | 25–63 ms | 65–81 ms | Deprecated in 8.0, lost on restart (from the documentation) |
+| Compound `{ status: 1, created_at: 1 }` | 1 ms | 52 ms | Keys examined equal documents returned for both ranges |
+
+Ship the compound index. `setQuerySettings` is useful to pin that index (or to `reject` a runaway shape) on a replica set without a deployment, but pinning a single-field index only moves the problem from one view to the other.
+
+> **Common mistake:** choosing the option that fixes the view in the incident ticket without timing the other view.

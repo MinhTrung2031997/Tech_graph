@@ -1,0 +1,336 @@
+---
+title: "Lab and session quiz: Fixing bad plans"
+description: "The capstone lab: find slow statements with pg_stat_statements, MySQL statement digests and MongoDB's profiler; read plans for the first estimate error; rewrite OR, NOT IN, CTEs and correlated subqueries; measure MySQL optimizer hints, MongoDB hint() and index filters, and PostgreSQL's enable_* switches; then work three case studies (a LIMIT trap, a join order from a guess, one query shape for two ranges) from diagnosis to a verified fix."
+type: "how-to"
+tags: ["query-execution", "planner", "troubleshooting", "postgresql", "mysql", "mongodb", "lab"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/pgstatstatements.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/optimizer-hints.html"
+  - "https://www.mongodb.com/docs/manual/tutorial/manage-the-database-profiler/"
+  - "https://www.mongodb.com/docs/manual/reference/command/setQuerySettings/"
+---
+
+<Tldr>
+Uses the containers and the database `qe` from the [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) (`orders` 1,000,000 rows, `customers` 100,000, `order_items` 2,000,000 in each engine). This lab adds five indexes per engine, a small `refund_requests` table in the SQL engines, the `pg_stat_statements` extension and one statistics object in PostgreSQL; the clean-up section removes them. Quoted results come from database `qe78` on one laptop while other databases were busy on the same servers: timings are medians of 5 interleaved runs (7 where noted) and can differ by 2× on your machine, while plans, row counts and buffer counts should match closely (MongoDB and MySQL generate `customer_id` and `amount` with other formulas than PostgreSQL, so their per-customer counts differ).
+</Tldr>
+
+## Setup
+
+```bash
+alias qpg='docker exec -it idx-pg psql -U postgres -d qe'
+alias qmy='docker exec -it idx-mysql mysql -uroot -plab qe'
+alias qmg='docker exec -it idx-mongo mongosh --quiet qe'
+```
+
+**PostgreSQL** (each index took 0.05–0.2 s in the lab):
+
+```sql
+SET jit = off;   -- in every session of this lab
+CREATE INDEX orders_customer_created_idx ON orders (customer_id, created_at);
+CREATE INDEX order_items_order_id_idx ON order_items (order_id);
+CREATE INDEX customers_email_idx ON customers (email);
+CREATE INDEX orders_status_idx ON orders (status);
+CREATE INDEX orders_created_at_idx ON orders (created_at);
+CREATE TABLE refund_requests (id int PRIMARY KEY, order_id bigint, reason text);
+INSERT INTO refund_requests SELECT g, g * 997, 'damaged' FROM generate_series(1, 1000) g;
+INSERT INTO refund_requests VALUES (1001, NULL, 'order number missing');
+ANALYZE orders; ANALYZE order_items; ANALYZE customers; ANALYZE refund_requests;
+CREATE EXTENSION IF NOT EXISTS pg_stat_statements;   -- the library is preloaded in idx-pg
+```
+
+**MySQL**:
+
+```sql
+CREATE INDEX orders_customer_created_idx ON orders (customer_id, created_at);
+CREATE INDEX order_items_order_id_idx ON order_items (order_id);
+CREATE INDEX customers_email_idx ON customers (email);
+CREATE INDEX orders_status_idx ON orders (status);
+CREATE INDEX orders_created_at_idx ON orders (created_at);
+CREATE TABLE refund_requests (id INT PRIMARY KEY, order_id BIGINT NULL, reason VARCHAR(30));
+INSERT INTO refund_requests
+WITH RECURSIVE g(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM g WHERE n < 1000) SELECT n, n * 997, 'damaged' FROM g;
+INSERT INTO refund_requests VALUES (1001, NULL, 'order number missing');
+ANALYZE TABLE orders, order_items, customers, refund_requests;
+```
+
+**MongoDB**:
+
+```js
+db.orders.createIndex({ customer_id: 1, created_at: 1 });
+db.order_items.createIndex({ order_id: 1 });
+db.customers.createIndex({ email: 1 });
+db.orders.createIndex({ status: 1 });
+db.orders.createIndex({ created_at: 1 });
+```
+
+To time a PostgreSQL statement use `EXPLAIN (ANALYZE, TIMING OFF) …` and read `Execution Time`; for MySQL, read the last statement's server time:
+
+```sql
+SELECT ROUND(TIMER_WAIT / 1e9, 1) AS ms FROM performance_schema.events_statements_history
+WHERE THREAD_ID = PS_CURRENT_THREAD_ID() ORDER BY EVENT_ID DESC LIMIT 1;
+```
+
+## Exercise 1: find, read, fix, verify (Concept 1)
+
+**a. Find.** Reset the statistics of *your* database only, run a small workload, and rank it:
+
+```sql
+-- qpg
+SELECT pg_stat_statements_reset(0, (SELECT oid FROM pg_database WHERE datname = current_database()), 0);
+\o /dev/null
+SELECT count(*), sum(oi.price * oi.qty) FROM orders o JOIN order_items oi ON oi.order_id = o.id WHERE extract(dow FROM o.created_at) = 0;
+SELECT count(*), sum(oi.price * oi.qty) FROM orders o JOIN order_items oi ON oi.order_id = o.id WHERE extract(dow FROM o.created_at) = 1;
+SELECT count(*), sum(oi.price * oi.qty) FROM orders o JOIN order_items oi ON oi.order_id = o.id WHERE extract(dow FROM o.created_at) = 2;
+SELECT id, amount, created_at FROM orders WHERE created_at < '2025-01-15' ORDER BY id DESC LIMIT 10;
+SELECT id, amount, created_at FROM orders WHERE created_at < '2025-01-20' ORDER BY id DESC LIMIT 10;
+SELECT id, amount, created_at FROM orders WHERE created_at < '2025-01-25' ORDER BY id DESC LIMIT 10;
+SELECT o.id, o.amount, c.email FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.email = 'c4242@example.com' OR o.id = 777777;
+SELECT o.id, o.amount, c.email FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.email = 'c17@example.com' OR o.id = 5;
+SELECT id, amount FROM orders WHERE customer_id = 4242;
+SELECT id, amount FROM orders WHERE customer_id = 17;
+SELECT id, amount FROM orders WHERE customer_id = 99;
+\o
+SELECT calls, round(total_exec_time::numeric, 1) AS total_ms, round(mean_exec_time::numeric, 1) AS mean_ms, rows,
+       shared_blks_hit + shared_blks_read AS buffers, left(regexp_replace(query, '\s+', ' ', 'g'), 80) AS query
+FROM pg_stat_statements
+WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) AND query ~* 'orders'
+ORDER BY total_exec_time DESC LIMIT 5;
+```
+
+Lab: the weekday report first (3 calls, 93.3 ms mean, 1,739,904 buffers in all), then the LIMIT query (57.5 ms mean, 44,281 buffers), the OR query (38.3 ms mean, 25,716), the customer lookups last (0.0 ms, 48 buffers).
+
+**b. Read and fix.**
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT count(*), sum(oi.price * oi.qty) FROM orders o JOIN order_items oi ON oi.order_id = o.id
+WHERE extract(dow FROM o.created_at) = 0;
+SET enable_nestloop = off;    -- price the rejected plan, then:
+EXPLAIN SELECT count(*), sum(oi.price * oi.qty) FROM orders o JOIN order_items oi ON oi.order_id = o.id
+WHERE extract(dow FROM o.created_at) = 0;
+RESET enable_nestloop;
+CREATE STATISTICS orders_dow_stats ON (extract(dow FROM created_at)) FROM orders;
+ANALYZE orders;
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT count(*), sum(oi.price * oi.qty) FROM orders o JOIN order_items oi ON oi.order_id = o.id
+WHERE extract(dow FROM o.created_at) = 0;
+```
+
+Lab: before, `Parallel Seq Scan … rows=2083` (× 2.4 = 5,000) with `actual rows=47488 loops=3` (142,465), Nested Loop (cost 31,180.25; the hash join cost 44,607.79), inner index scan `loops=142465`, 579,964 buffers, median 73.8 ms. After, `rows=58917` per process, Parallel Hash Join (cost 46,454.88), 26,935 buffers, median 70.9 ms.
+
+**c. MySQL and MongoDB.** Run the digest query of Concept 1 (`WHERE SCHEMA_NAME = 'qe'`) after the other exercises, and the MongoDB profiler in Exercise 5c.
+
+## Exercise 2: OR and NOT IN (Concept 2)
+
+**a. OR across a join, and its UNION ALL.** Run in `qpg` and `qmy`:
+
+```sql
+SELECT o.id, o.amount, c.email FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE c.email = 'c4242@example.com' OR o.id = 777777;
+
+SELECT o.id, o.amount, c.email FROM orders o JOIN customers c ON c.id = o.customer_id WHERE c.email = 'c4242@example.com'
+UNION ALL
+SELECT o.id, o.amount, c.email FROM orders o JOIN customers c ON c.id = o.customer_id
+WHERE o.id = 777777 AND c.email <> 'c4242@example.com';
+
+SELECT id, amount FROM orders WHERE customer_id = 4242 OR id = 777777;   -- same-table OR
+```
+
+Lab: PostgreSQL 50.9 ms (Hash Join, `Rows Removed by Join Filter: 333328` per process, 12,858 buffers) vs 0.2 ms (Append, 32 buffers), same-table OR 0.036 ms (BitmapOr). MySQL 83.7 ms (7 rounds; nested loop over 100,000 customers) vs 0.1 ms, same-table OR 1.25 ms (index merge). 16 rows in PostgreSQL, 11 in MySQL.
+
+In `qmg`, run both pipelines from Concept 2. Lab: 4,619 ms (median of 3) vs 1 ms.
+
+**b. NOT IN with a NULL.** In `qpg` and `qmy`:
+
+```sql
+SELECT count(*) FROM orders o WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-02'
+  AND o.id NOT IN (SELECT order_id FROM refund_requests);
+SELECT count(*) FROM orders o WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-02'
+  AND NOT EXISTS (SELECT 1 FROM refund_requests r WHERE r.order_id = o.id);
+SELECT count(*) FROM orders o WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-02'
+  AND o.id NOT IN (SELECT order_id FROM refund_requests WHERE order_id IS NOT NULL);
+```
+
+Lab: 0, 2,737, 2,737 in both engines.
+
+**c. NOT IN that does not fit in memory** (PostgreSQL; the first statement is cancelled after a minute):
+
+```sql
+SET statement_timeout = '60s';
+SELECT count(*) FROM customers c WHERE c.id NOT IN (SELECT customer_id FROM orders);
+RESET statement_timeout;
+EXPLAIN SELECT count(*) FROM customers c WHERE c.id NOT IN (SELECT customer_id FROM orders);
+SET work_mem = '16MB';
+EXPLAIN (ANALYZE, TIMING OFF) SELECT count(*) FROM customers c WHERE c.id NOT IN (SELECT customer_id FROM orders);
+RESET work_mem;
+EXPLAIN (ANALYZE, TIMING OFF) SELECT count(*) FROM customers c WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.customer_id = c.id);
+```
+
+Lab: `ERROR:  canceling statement due to statement timeout`; plan cost 656,440,677 with `SubPlan 1 → Materialize`; at 16 MB `hashed SubPlan`, 152.3 ms; `NOT EXISTS` Parallel Hash Right Anti Join, 30.8 ms; 6 customers. Find the smallest `work_mem` that gives `hashed SubPlan` (lab: 8 MB no, 16 MB yes). In MySQL the same two queries gave the same antijoin plan (57.4 and 65.3 ms).
+
+## Exercise 3: CTEs, LATERAL, correlated subqueries (Concept 3)
+
+**a. CTE materialization** (PostgreSQL):
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS) WITH recent AS (SELECT * FROM orders WHERE created_at >= '2025-07-01')
+SELECT id, amount FROM recent WHERE customer_id = 4242;
+EXPLAIN (ANALYZE, BUFFERS) WITH recent AS MATERIALIZED (SELECT * FROM orders WHERE created_at >= '2025-07-01')
+SELECT id, amount FROM recent WHERE customer_id = 4242;
+EXPLAIN (ANALYZE) WITH per_cust AS (SELECT customer_id, sum(amount) AS gmv FROM orders GROUP BY customer_id)
+SELECT count(*) FROM per_cust WHERE gmv > (SELECT avg(gmv) * 2 FROM per_cust);
+-- and the same with AS NOT MATERIALIZED
+```
+
+Lab: 0.1 ms vs 45.7 ms (504,110 rows materialized, `temp written=3944`); 389.3 ms vs 654.3 ms. In MySQL, run the `recent` query plain, with `/*+ NO_MERGE(recent) */`, and with `/*+ NO_MERGE(recent) NO_DERIVED_CONDITION_PUSHDOWN(recent) */` after `SELECT`. Lab: 0.2, 0.1 and 485.5 ms.
+
+**b. LATERAL** (PostgreSQL and MySQL): run the two top-3 queries of Concept 3 for `country = 'VN' AND tier = 'basic'` and for `'SG'` / `'gold'`. Lab: PostgreSQL 116.4 vs 45.1 ms (VN basic, 30,074 customers) and 17.7 vs 5.7 ms (SG gold, 513); MySQL 90.0 vs 51.3 ms (VN basic, medians of 3).
+
+**c. Correlated subquery** (PostgreSQL and MySQL):
+
+```sql
+SELECT count(*), sum(o.amount) FROM orders o
+WHERE o.created_at = (SELECT max(o2.created_at) FROM orders o2 WHERE o2.customer_id = o.customer_id);
+SELECT count(*), sum(o.amount) FROM orders o
+JOIN (SELECT customer_id, max(created_at) AS last_at FROM orders GROUP BY customer_id) l
+  ON l.customer_id = o.customer_id AND o.created_at = l.last_at;
+-- MySQL only: the first query with /*+ SET_VAR(optimizer_switch = 'subquery_to_derived=on') */ after SELECT
+```
+
+Lab (medians of 3): PostgreSQL 849.8 vs 84.2 ms (99,994 rows, `loops=1000000` on the SubPlan); MySQL 1,508.5 ms, 155.5 ms with `SET_VAR`, 152.9 ms for the join (100,000 rows).
+
+## Exercise 4: hints (Concept 4)
+
+**a. PostgreSQL diagnosis.**
+
+```sql
+EXPLAIN (ANALYZE, BUFFERS) SELECT id, amount, created_at FROM orders WHERE created_at < '2025-01-15' ORDER BY id DESC LIMIT 10;
+SET enable_indexscan = off;
+EXPLAIN (ANALYZE, BUFFERS) SELECT id, amount, created_at FROM orders WHERE created_at < '2025-01-15' ORDER BY id DESC LIMIT 10;
+RESET enable_indexscan;
+SELECT name FROM pg_available_extensions WHERE name = 'pg_hint_plan';
+```
+
+Lab: Index Scan Backward on `orders_pkey`, cost 10.27, `Rows Removed by Filter: 961644`, 42.3 ms; with the switch off a bitmap scan plus top-N sort, cost 12,175.72, 3.6 ms; no row for `pg_hint_plan`.
+
+**b. MySQL hints.** Time each statement:
+
+```sql
+SELECT id, amount FROM orders WHERE status = 'cancelled' AND created_at >= '2025-06-01' AND created_at < '2025-06-08';
+SELECT /*+ INDEX(orders orders_created_at_idx) */ id, amount FROM orders
+WHERE status = 'cancelled' AND created_at >= '2025-06-01' AND created_at < '2025-06-08';
+SELECT /*+ NO_INDEX(orders orders_status_idx) */ id, amount FROM orders
+WHERE status = 'cancelled' AND created_at >= '2025-06-01' AND created_at < '2025-06-08';
+-- the same three for the whole year: created_at >= '2025-01-01' AND created_at < '2026-01-01'
+SELECT count(*), sum(o.amount) FROM customers c JOIN orders o ON o.customer_id = c.id
+WHERE c.country = 'VN' AND c.tier = 'basic' AND o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08';
+-- and with /*+ JOIN_ORDER(o, c) */ after SELECT
+SELECT id, amount, created_at FROM orders WHERE created_at < '2025-01-15' ORDER BY id DESC LIMIT 10;
+-- and with /*+ SET_VAR(optimizer_switch = 'prefer_ordering_index=off') */ after SELECT
+```
+
+Lab: week 45.7 → 8.4 ms (`INDEX`) and 8.1 ms (`NO_INDEX`); year 47.8 → 465.7 ms with `INDEX`; join 40.1 → 15.8 ms; LIMIT 85.0 → 14.7 ms. Run the join with the optimizer trace on (`SET optimizer_trace = 'enabled=on'`, then `SELECT TRACE FROM information_schema.OPTIMIZER_TRACE`) and find `considered_execution_plans` (lab: customers first 13,500.6, orders first 31,044.6).
+
+**c. MongoDB.**
+
+```js
+const q = (from, to) => ({ status: 'cancelled', created_at: { $gte: ISODate(from), $lt: ISODate(to) } });
+const time = (from, to, h) => { const t = []; for (let i = 0; i < 5; i++) { const s = Date.now();
+  let c = db.orders.find(q(from, to), { amount: 1 }); if (h) c = c.hint(h); c.toArray(); t.push(Date.now() - s); } return t; };
+db.orders.getPlanCache().clear(); time('2025-06-01', '2025-06-08');
+print(time('2025-06-01', '2025-06-08'), time('2025-01-01', '2026-01-01'));
+print(time('2025-06-01', '2025-06-08', { status: 1 }), time('2025-01-01', '2026-01-01', { status: 1 }));
+db.adminCommand({ setQuerySettings: { find: 'orders', filter: q('2025-06-01', '2025-06-08'), projection: { amount: 1 }, $db: 'qe' },
+  settings: { indexHints: { ns: { db: 'qe', coll: 'orders' }, allowedIndexes: ['status_1'] } } });
+db.runCommand({ planCacheSetFilter: 'orders', query: q('2025-06-01', '2025-06-08'), projection: { amount: 1 }, indexes: [{ status: 1 }] });
+print(db.orders.find(q('2025-06-01', '2025-06-08'), { amount: 1 }).explain().queryPlanner.indexFilterSet);
+db.runCommand({ planCacheClearFilters: 'orders' });
+```
+
+Lab: cached plan week 8 ms, year 374 ms; hinted week 22 ms, year 57 ms; `MongoServerError: setQuerySettings can only run on replica sets or sharded clusters`; the index filter `{ ok: 1 }` and `true`.
+
+## Exercise 5: the three case studies (Concept 5)
+
+**a. The LIMIT trap.** In `qpg` and `qmy`, run the LIMIT query as in Exercise 4 and with `ORDER BY created_at DESC, id DESC`; in PostgreSQL also with `ORDER BY id + 0 DESC`. Check that all versions return the same 10 ids. In `qmg`:
+
+```js
+db.orders.find({ created_at: { $lt: ISODate('2025-01-15') } }).sort({ _id: -1 }).limit(10).explain('allPlansExecution')
+```
+
+Lab: all versions returned ids 38,356 down to 38,347; PostgreSQL 42.3 → 0.04 ms (11 rows read) and 3.9 ms (`id + 0`); MySQL 94.3 → 0.4 ms; MongoDB chose `created_at_1` (the `_id_` plan returned 0 documents in the trial), 30–57 ms.
+
+**b. Histograms** (MySQL):
+
+```sql
+EXPLAIN SELECT count(*) FROM customers c WHERE c.country = 'VN' AND c.tier = 'basic';   -- filtered 1.00
+ANALYZE TABLE customers UPDATE HISTOGRAM ON country, tier;
+EXPLAIN SELECT count(*) FROM customers c WHERE c.country = 'VN' AND c.tier = 'basic';   -- filtered 30.35
+EXPLAIN ANALYZE SELECT count(*), sum(o.amount) FROM customers c JOIN orders o ON o.customer_id = c.id
+WHERE c.country = 'VN' AND c.tier = 'basic' AND o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08';
+```
+
+Lab: orders first without a hint, 15.2 ms (from 40.1 ms).
+
+**c. One shape, two ranges.** In `qmg`, profile the week and year queries of Exercise 4c three times each, then group the profile by cursor as in Concept 1:
+
+```js
+db.setProfilingLevel(2);
+db.orders.getPlanCache().clear();
+for (let i = 0; i < 3; i++) db.orders.find(q('2025-06-01', '2025-06-08'), { amount: 1 }).toArray();
+for (let i = 0; i < 3; i++) db.orders.find(q('2025-01-01', '2026-01-01'), { amount: 1 }).toArray();
+db.setProfilingLevel(0);
+// group system.profile by cursorid (Concept 1), then:
+db.orders.createIndex({ status: 1, created_at: 1 });
+db.orders.getPlanCache().clear();
+print(time('2025-06-01', '2025-06-08'), time('2025-01-01', '2026-01-01'));
+```
+
+```sql
+-- qmy
+CREATE INDEX orders_status_created_idx ON orders (status, created_at);
+-- time the week and the year query without hints
+```
+
+Lab: profile year queries 373–394 ms, 999,999 keys, `fromPlanCache: true`; after the compound index MongoDB week 1 ms and year 52 ms; MySQL 0.8 and 38.8 ms.
+
+## Clean up
+
+```sql
+-- qpg
+DROP STATISTICS IF EXISTS orders_dow_stats;
+DROP INDEX orders_customer_created_idx, order_items_order_id_idx, customers_email_idx, orders_status_idx, orders_created_at_idx;
+DROP TABLE refund_requests;
+DROP EXTENSION pg_stat_statements;
+ANALYZE orders;
+```
+
+```sql
+-- qmy
+DROP INDEX orders_customer_created_idx ON orders;  DROP INDEX orders_status_idx ON orders;
+DROP INDEX orders_created_at_idx ON orders;        DROP INDEX orders_status_created_idx ON orders;
+DROP INDEX order_items_order_id_idx ON order_items; DROP INDEX customers_email_idx ON customers;
+ANALYZE TABLE customers DROP HISTOGRAM ON country, tier;
+DROP TABLE refund_requests;
+```
+
+```js
+// qmg
+db.orders.dropIndex({ customer_id: 1, created_at: 1 }); db.orders.dropIndex({ status: 1 });
+db.orders.dropIndex({ created_at: 1 }); db.orders.dropIndex({ status: 1, created_at: 1 });
+db.order_items.dropIndex({ order_id: 1 }); db.customers.dropIndex({ email: 1 });
+db.system.profile.drop();
+```
+
+## Session quiz
+
+1. You have one hour for a slow application. Describe the four steps of the workflow and the tool you use for each in PostgreSQL.
+2. A plan's leaf node shows `rows=2083` and `actual rows=47488 loops=3`. How big is the error, and why does it matter more than an error near the top of the plan?
+3. Why can't any index make `WHERE c.email = … OR o.id = …` fast, and what must the UNION ALL rewrite take care of?
+4. A colleague replaces every `NOT EXISTS` with `NOT IN` "because it reads better". Give one correctness and one performance reason against it.
+5. When is `AS MATERIALIZED` the right choice for a CTE, and when is it a trap?
+6. The row estimates in a plan are all within 3% of reality, yet the query reads 96% of the table to return 10 rows. What happened, and how did you fix it in this lab?
+7. You can fix a misestimated MySQL join with `JOIN_ORDER` or with histograms, both 15 ms. Which do you ship, and why?
+8. One MongoDB query shape serves a one-week and a one-year view. Compare `hint()`, `setQuerySettings` and a compound index, with the lab's numbers.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-8-fixing-bad-plans/lab/answers">Answers to the session quiz</DeepDive>
