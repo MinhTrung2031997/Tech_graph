@@ -1,0 +1,262 @@
+---
+title: "Lab and session quiz: Exchanges, bindings and queues"
+description: "Run RabbitMQ 4.3.8 in Docker with the management UI, set up a small Node.js project, then open 100 channels and trigger channel and connection errors, route messages through default, direct, topic, fanout and headers exchanges, catch unroutable messages with an alternate exchange, and measure routing cost per exchange type."
+type: "how-to"
+tags: ["rabbitmq", "exchanges", "bindings", "channels", "lab"]
+status: "draft"
+sources:
+  - "https://hub.docker.com/_/rabbitmq"
+  - "https://www.rabbitmq.com/docs/management#http-api"
+  - "https://amqp-node.github.io/amqplib/channel_api.html"
+---
+
+<Tldr>
+Every session of the RabbitMQ course uses one broker in Docker, `mq-rabbit` (image `rabbitmq:4.3.8-management`), AMQP on `localhost:5672`, management UI and HTTP API on `localhost:15672` (user `guest`, password `guest`), and a Node.js 24 project with `amqplib`. The numbers quoted on the concept pages come from the same scripts run on one laptop with other containers running; message counts, error texts and byte sizes should match yours exactly, timings will not.
+</Tldr>
+
+## Setup script
+
+Save as `mq-rabbit.sh` and run `bash mq-rabbit.sh`. It is the RabbitMQ part of the lab script shared by the message-queue courses, with the standard ports:
+
+```bash
+#!/bin/bash
+# Message-queue courses lab: RabbitMQ broker with the management plugin.
+#   mq-rabbit   AMQP localhost:5672, management UI http://localhost:15672 (guest/guest)
+# Lab only: default guest user, no TLS, 512 MB memory limit.
+set -e
+# A fixed Erlang cookie passed as arguments: without it the container sometimes failed its first start in the lab
+# with "Error when reading /var/lib/rabbitmq/.erlang.cookie: eacces".
+docker run -d --name mq-rabbit --memory 512m -p 5672:5672 -p 15672:15672 \
+  -e RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS="-setcookie mqlab" -e RABBITMQ_CTL_ERL_ARGS="-setcookie mqlab" \
+  rabbitmq:4.3.8-management >/dev/null
+for i in $(seq 60); do
+  docker exec mq-rabbit rabbitmq-diagnostics -q check_port_connectivity >/dev/null 2>&1 && break; sleep 2
+done
+docker exec mq-rabbit rabbitmqctl -q version
+echo "mq-rabbit up: amqp://localhost:5672, UI http://localhost:15672"
+```
+
+Expected output: `4.3.8`. Without the two `-setcookie` settings, the container exited during its first start several times in the lab with `Error when reading /var/lib/rabbitmq/.erlang.cookie: eacces` in `docker logs mq-rabbit`; with them it started every time.
+
+Shortcuts used in every session:
+
+```bash
+alias rmq='docker exec mq-rabbit rabbitmqctl -q'              # e.g. rmq list_queues name messages
+alias rmqd='docker exec mq-rabbit rabbitmq-diagnostics -q'    # e.g. rmqd memory_breakdown
+```
+
+## Node.js project
+
+Create a folder `mq-lab` with this `package.json` and run `npm install` (Node.js 24). It is the same project for the Kafka, RabbitMQ and BullMQ courses; this course uses only `amqplib`.
+
+```json
+{
+  "name": "mq-lab",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@confluentinc/kafka-javascript": "1.11.0",
+    "amqplib": "2.4.2",
+    "bullmq": "6.7.10",
+    "ioredis": "5.8.2"
+  }
+}
+```
+
+Put this helper in `mq-lab/lib.mjs`; every exercise imports it:
+
+```js
+// Helpers for the RabbitMQ lab: AMQP connection, management HTTP API, timing.
+import amqp from 'amqplib';
+export const URL = process.env.AMQP_URL ?? 'amqp://localhost:5672';
+export const API = 'http://localhost:15672/api';
+export const connect = () => amqp.connect(URL);
+export const sleep = ms => new Promise(r => setTimeout(r, ms));
+export async function api(path, method = 'GET', body) {
+  const r = await fetch(API + path, { method, body: body && JSON.stringify(body), headers: {
+    authorization: 'Basic ' + Buffer.from('guest:guest').toString('base64'), 'content-type': 'application/json' } });
+  return r.status === 204 ? null : r.json();
+}
+export const now = () => process.hrtime.bigint();
+export const ms = t => Number(process.hrtime.bigint() - t) / 1e6;
+```
+
+## Exercise 1: channels and errors (Concept 1)
+
+**Predict:** you open 100 channels on one connection, then cause a 406 on channel 1. How many channels are left? Then a 404 on channel 5?
+
+Save as `ex1-channels.mjs` and run `node ex1-channels.mjs`:
+
+```js
+// One connection, 100 channels; a channel error closes only its channel.
+import { connect, sleep, api } from './lib.mjs';
+import { execSync } from 'node:child_process';
+const conn = await connect();
+const chans = [];
+for (let i = 0; i < 100; i++) chans.push(await conn.createChannel());
+await sleep(6000);   // the management API samples every 5 s
+console.log(execSync('docker exec mq-rabbit rabbitmqctl -q list_connections name channels recv_oct send_oct').toString());
+await chans[0].assertQueue('s1.orders', { durable: true });
+chans[1].on('error', e => console.log('channel 2 error:', e.message));
+await chans[1].assertQueue('s1.orders', { durable: false }).catch(() => {});        // 406
+console.log('channel 3 still works:', await chans[2].checkQueue('s1.orders'));
+chans[5].on('error', e => console.log('channel 6 error:', e.message));
+chans[5].publish('no.such.exchange', 'x', Buffer.from('x')); await sleep(6000);     // 404
+console.log('channels now:', (await api('/overview')).object_totals.channels);
+await chans[0].deleteQueue('s1.orders'); await conn.close();
+```
+
+**Compare:** `list_connections` showed `100` channels and `recv_oct` 1,667 in the lab; the 406 text was `PRECONDITION_FAILED - inequivalent arg 'durable' for queue 's1.orders' in vhost '/': received 'false' but current is 'true'`; the 404 text `NOT_FOUND - no exchange 'no.such.exchange' in vhost '/'`; 98 channels at the end.
+
+Now the connection error, in a separate script `ex1-transient.mjs`:
+
+```js
+// A denied feature closes the whole connection.
+import { connect } from './lib.mjs';
+const conn = await connect(); conn.on('error', e => console.log('connection error:', e.message.split('\n')[0]));
+const a = await conn.createChannel(), b = await conn.createChannel();
+await a.assertQueue('s1.transient', { durable: false, exclusive: false }).catch(() => {});
+await b.assertQueue('s1.ok', { durable: true }).catch(e => console.log('channel b:', e.message));
+```
+
+**Compare:** `541 (INTERNAL-ERROR) … Feature 'transient_nonexcl_queues' is deprecated`, and channel b fails with `Channel closed` / `Connection closed`. List the deprecated features with `rmq list_deprecated_features`.
+
+Memory per connection and per channel: run `rmqd memory_breakdown --unit bytes` before and after opening 100 connections (lab: +6.36 MB, about 63.5 KB each) and 1,000 channels on one connection (lab: +19.3 MB, about 19.3 KB each). Look at `connection_readers`, `connection_writers`, `connection_channels` and `connection_other`.
+
+## Exercise 2: default and direct exchanges (Concept 2)
+
+**Predict:** with bindings `shopee → d.shopee`, `tiktok → d.tiktok`, `shopee → d.audit`, `tiktok → d.audit`, what are the three queue depths after publishing `shopee`, `tiktok`, `lazada`, `Shopee`?
+
+```js
+// ex2-direct.mjs: default and direct routing, and the drop counter.
+import { connect, sleep, api } from './lib.mjs';
+const conn = await connect(); const ch = await conn.createChannel();
+const drops = async () => { await sleep(5500); return (await api('/overview')).message_stats?.drop_unroutable ?? 0; };
+const depth = async qs => Object.fromEntries(await Promise.all(qs.map(async q => [q, (await ch.checkQueue(q)).messageCount])));
+await ch.assertQueue('orders.shopee', { durable: true });
+ch.publish('', 'orders.shopee', Buffer.from('{"id":1}'));
+ch.publish('', 'orders.nonexistent', Buffer.from('{"id":2}')); await sleep(300);   // publishes are asynchronous
+console.log('default exchange', await depth(['orders.shopee']), 'drop_unroutable', await drops());
+await ch.assertExchange('orders.direct', 'direct', { durable: true });
+for (const q of ['d.shopee', 'd.tiktok', 'd.audit']) await ch.assertQueue(q, { durable: true });
+await ch.bindQueue('d.shopee', 'orders.direct', 'shopee'); await ch.bindQueue('d.tiktok', 'orders.direct', 'tiktok');
+await ch.bindQueue('d.audit', 'orders.direct', 'shopee'); await ch.bindQueue('d.audit', 'orders.direct', 'tiktok');
+for (const k of ['shopee', 'tiktok', 'lazada', 'Shopee']) ch.publish('orders.direct', k, Buffer.from(k));
+await sleep(300);
+console.log('direct', await depth(['d.shopee', 'd.tiktok', 'd.audit']), 'drop_unroutable', await drops());
+await conn.close();
+```
+
+**Compare:** lab output `default exchange { 'orders.shopee': 1 } drop_unroutable 1`, then `direct { 'd.shopee': 1, 'd.tiktok': 1, 'd.audit': 2 } drop_unroutable 3` (your counter starts from whatever your broker dropped before). Open the UI at `http://localhost:15672`, Exchanges → `orders.direct` → Bindings to see the four rows.
+
+## Exercise 3: topic, fanout and headers (Concept 3)
+
+**Predict** for each key which of `order.*.created`, `order.#`, `#.cancelled`, `order.shopee.*` match: `order.shopee.created`, `order.tiktok.cancelled`, `order.created`, `order`, `order.shopee.vn.created`, `refund.shopee.cancelled`, `cancelled`, `refund.shopee.created`.
+
+```js
+// ex3-topic.mjs: which queues receive each key, one key at a time.
+import { connect, sleep } from './lib.mjs';
+const conn = await connect(); const ch = await conn.createChannel();
+const binds = { 't.created': 'order.*.created', 't.all': 'order.#', 't.cancelled': '#.cancelled', 't.shopee': 'order.shopee.*' };
+await ch.assertExchange('orders.topic', 'topic', { durable: true });
+for (const [q, key] of Object.entries(binds)) { await ch.assertQueue(q, { durable: true }); await ch.bindQueue(q, 'orders.topic', key); }
+const keys = ['order.shopee.created', 'order.tiktok.cancelled', 'order.created', 'order', 'order.shopee.vn.created',
+  'refund.shopee.cancelled', 'cancelled', 'refund.shopee.created'];
+for (const k of keys) {
+  for (const q of Object.keys(binds)) await ch.purgeQueue(q);
+  ch.publish('orders.topic', k, Buffer.from(k)); await sleep(150);
+  const got = []; for (const q of Object.keys(binds)) if ((await ch.checkQueue(q)).messageCount) got.push(q);
+  console.log(k.padEnd(26), got.join(', ') || '(dropped)');
+}
+await conn.close();
+```
+
+**Compare:** lab result: `order.shopee.created` → `t.created, t.all, t.shopee`; `order.tiktok.cancelled` → `t.all, t.cancelled`; `order.created`, `order`, `order.shopee.vn.created` → `t.all`; `refund.shopee.cancelled` and `cancelled` → `t.cancelled`; `refund.shopee.created` → dropped.
+
+Fanout and headers, `ex3-fanout-headers.mjs`:
+
+```js
+import { connect, sleep } from './lib.mjs';
+const conn = await connect(); const ch = await conn.createChannel();
+const depth = async qs => Object.fromEntries(await Promise.all(qs.map(async q => [q, (await ch.checkQueue(q)).messageCount])));
+await ch.assertExchange('orders.fanout', 'fanout', { durable: true });
+for (const q of ['f.email', 'f.push', 'f.erp']) { await ch.assertQueue(q, { durable: true }); await ch.bindQueue(q, 'orders.fanout', 'ignored-' + q); }
+ch.publish('orders.fanout', 'anything', Buffer.from('x')); ch.publish('orders.fanout', '', Buffer.from('y')); await sleep(300);
+console.log('fanout', await depth(['f.email', 'f.push', 'f.erp']));
+await ch.assertExchange('orders.headers', 'headers', { durable: true });
+for (const q of ['h.all', 'h.any']) await ch.assertQueue(q, { durable: true });
+await ch.bindQueue('h.all', 'orders.headers', '', { 'x-match': 'all', marketplace: 'shopee', country: 'VN' });
+await ch.bindQueue('h.any', 'orders.headers', '', { 'x-match': 'any', marketplace: 'shopee', country: 'VN' });
+for (const h of [{ marketplace: 'shopee', country: 'VN' }, { marketplace: 'shopee', country: 'TH' }, { marketplace: 'lazada', country: 'TH' }]) {
+  await ch.purgeQueue('h.all'); await ch.purgeQueue('h.any');
+  ch.publish('orders.headers', 'ignored', Buffer.from('x'), { headers: h }); await sleep(150);
+  console.log('headers', JSON.stringify(h), await depth(['h.all', 'h.any']));
+}
+await conn.close();
+```
+
+**Compare:** fanout `{ 'f.email': 2, 'f.push': 2, 'f.erp': 2 }`; headers `{1,1}`, `{0,1}`, `{0,0}`.
+
+Routing cost (optional, takes about a minute): publish 50,000 transient 1 KB messages with confirms through each exchange and time `waitForConfirms()`:
+
+```js
+// ex3-bench.mjs: one route; change ex/key/queue to compare.
+import { connect, now, ms } from './lib.mjs';
+const conn = await connect(); const ch = await conn.createConfirmChannel();
+const [ex, key, queue] = process.argv.slice(2); const body = Buffer.alloc(1024, 'x'); const N = 50000;
+await ch.purgeQueue(queue); const t = now();
+for (let i = 0; i < N; i++) if (!ch.publish(ex, key, body)) await new Promise(r => ch.once('drain', r));
+await ch.waitForConfirms(); console.log(`${ex || "''"} ${key}: ${(N / ms(t) * 1000).toFixed(0)} msg/s`); await conn.close();
+```
+
+`node ex3-bench.mjs '' orders.shopee orders.shopee`, `node ex3-bench.mjs orders.direct shopee d.shopee`, `node ex3-bench.mjs orders.fanout x f.email`. Lab medians of 3: default 103,155, direct 92,919, fanout to 3 queues 52,309, headers 19,119 msg/s (the headers run needs `{ headers }` in the publish options).
+
+## Exercise 4: catch unroutable messages (Concept 4)
+
+**Predict:** on a confirm channel, does an unroutable message get an ack, a nack or nothing? With `mandatory`?
+
+```js
+// ex4-unroutable.mjs: default drop vs mandatory vs alternate exchange.
+import { connect, sleep } from './lib.mjs';
+const conn = await connect(); const ch = await conn.createChannel(); const cc = await conn.createConfirmChannel();
+cc.on('return', m => console.log('basic.return', m.fields.replyCode, m.fields.replyText, m.fields.routingKey));
+cc.on('ack', f => console.log('basic.ack tag', f.deliveryTag, 'multiple', f.multiple));
+await ch.assertExchange('n.direct', 'direct', { durable: true });
+await ch.assertQueue('n.shopee', { durable: true }); await ch.bindQueue('n.shopee', 'n.direct', 'shopee');
+cc.publish('n.direct', 'lazada', Buffer.from('a'), { mandatory: true });   // returned, then acked
+cc.publish('n.direct', 'lazada', Buffer.from('b'));                        // dropped, acked
+cc.publish('n.direct', 'shopee', Buffer.from('c'), { mandatory: true });   // routed, acked
+await cc.waitForConfirms();
+await ch.assertExchange('orders.ae', 'fanout', { durable: true });
+await ch.assertQueue('unrouted', { durable: true }); await ch.bindQueue('unrouted', 'orders.ae', '');
+await ch.assertExchange('orders.with-ae', 'direct', { durable: true, alternateExchange: 'orders.ae' });
+await ch.assertQueue('ae.shopee', { durable: true }); await ch.bindQueue('ae.shopee', 'orders.with-ae', 'shopee');
+for (const k of ['shopee', 'lazada', 'tiktok']) ch.publish('orders.with-ae', k, Buffer.from(k));
+await sleep(300);
+console.log('ae.shopee', (await ch.checkQueue('ae.shopee')).messageCount, 'unrouted', (await ch.checkQueue('unrouted')).messageCount);
+const m = await ch.get('unrouted', { noAck: true }); console.log('caught:', m.fields.exchange, m.fields.routingKey);
+await conn.close();
+```
+
+**Compare:** one `basic.return 312 NO_ROUTE lazada` before the acks, three acks; `ae.shopee 1 unrouted 2`; `caught: orders.with-ae lazada`. Then watch the counter: `curl -s -u guest:guest localhost:15672/api/overview | jq .message_stats.drop_unroutable`.
+
+## Reset
+
+```bash
+docker rm -f mq-rabbit && bash mq-rabbit.sh   # a fresh broker; the anonymous volume goes with the container
+```
+
+Sessions 2 and 3 start from a fresh `mq-rabbit` and the same `mq-lab` project.
+
+## Session quiz
+
+1. What does a channel cost compared with a connection, and what is the practical rule that follows?
+2. Which errors close only a channel and which close the connection? Give one example of each from the lab.
+3. Why does `publish('', 'orders.shopee', …)` reach the queue `orders.shopee`, and what happens with a misspelled queue name?
+4. With the four direct bindings of Exercise 2, explain the final depths 1, 1, 2.
+5. Which topic bindings match `order.shopee.vn.created`, and why is that a risk when producers change key formats?
+6. Fanout to 3 queues ran at about half the throughput of a single queue. Why?
+7. A confirm channel received an ack for every message, yet a queue is missing messages. Give two causes from this session and how to detect each.
+8. What does an alternate exchange keep from the original message, and why does that matter?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-1-exchanges-and-queues/lab/answers">Answers to the session quiz</DeepDive>
