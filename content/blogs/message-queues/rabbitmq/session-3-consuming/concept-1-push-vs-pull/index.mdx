@@ -1,0 +1,199 @@
+---
+title: "Concept 1: Push (basic.consume) vs pull (basic.get)"
+description: "RabbitMQ can push messages to a registered consumer (basic.consume) or hand out one message per request (basic.get). Pulling 5,000 persistent 1 KB messages one at a time ran at 5,182 msg/s; a consumer with prefetch 100 received 20,000 at 90,395 msg/s. Polling an empty queue costs a round trip per poll: 1,000 basic.get calls returned 1,000 get-empty replies in 153 ms."
+type: "concept"
+tags: ["rabbitmq", "basic-consume", "basic-get", "push", "pull", "consumers"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/consumers"
+  - "https://www.rabbitmq.com/docs/consumers#fetching"
+  - "https://amqp-node.github.io/amqplib/channel_api.html#channel_consume"
+---
+
+<Tldr>
+There are two ways to take messages from a queue. **Pull**: `basic.get` asks for one message and gets `get-ok` with the message (or `get-empty`), one round trip per message. **Push**: `basic.consume` registers a **consumer**; the queue then sends `basic.deliver` frames on its own, as many as the channel's **prefetch** allows before acks come back (Concept 2). Measured with persistent 1 KB messages and manual acks, median of 3: pulling one at a time **5,182 msg/s**; a consumer with prefetch 100 **90,395 msg/s**, about 17 times more. Pulling also means polling when the queue is empty: **1,000** `basic.get` calls on an empty queue took **153 ms** and returned **1,000** `get-empty` replies, work and latency spent on nothing. The documentation calls `basic.get` "highly discouraged" for this reason; use it for tools and one-off inspection, not for workers.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `basic.get` | Client → broker: "give me one message from queue Q". Reply `get-ok` (message, delivery tag, remaining message count) or `get-empty` |
+| `basic.consume` | Register a consumer on queue Q; reply `consume-ok` with a consumer tag (`amq.ctag-…`) |
+| `basic.deliver` | Broker → consumer: one message, with consumer tag, delivery tag, `redelivered` flag |
+| Consumer tag | Identifies one subscription; used to cancel it (`basic.cancel`) |
+| Delivery tag (consumer side) | Per-channel number of each delivered message (1, 2, 3 …), used to ack it |
+| Prefetch | Maximum number of unacknowledged deliveries on a channel (or consumer); 0 = unlimited |
+| **✓ / ✗** | A message was delivered / the queue was empty or the slot is taken |
+
+| 20,000 (or 5,000) persistent 1 KB messages, manual ack | Median of 3 | Runs |
+|---|---|---|
+| `basic.get` + ack, one at a time (5,000) | 5,182 msg/s | 957 / 965 / 1,264 ms |
+| `basic.consume`, prefetch 100 | 90,395 msg/s | 212 / 221 / 227 ms |
+| `basic.consume`, prefetch unlimited | 127,383 msg/s | 155 / 157 / 228 ms |
+| 1,000 `basic.get` on an empty queue | 153 ms total | 1,000 `get-empty` |
+
+## Pull: one request, one message
+
+<Flow
+  title="RabbitMQ basic.get: one round trip per message"
+  height={300}
+  nodes={[
+    { id: 'w', label: 'Worker', sub: 'polling loop', x: 10, y: 110, w: 140 },
+    { id: 'ch', label: 'Channel', sub: 'basic.get', x: 210, y: 110, w: 140 },
+    { id: 'q', label: 'pp.orders', sub: '5,000 ready', x: 410, y: 110, w: 150 },
+    { id: 'ok', label: '✓ get-ok', sub: 'msg + tag + count', x: 630, y: 30, w: 160 },
+    { id: 'empty', label: '✗ get-empty', sub: 'nothing to do', x: 630, y: 200, w: 160 },
+  ]}
+  edges={[
+    { id: 'w-ch', from: 'w', to: 'ch', label: 'get' },
+    { id: 'ch-q', from: 'ch', to: 'q' },
+    { id: 'q-ok', from: 'q', to: 'ok' },
+    { id: 'q-empty', from: 'q', to: 'empty' },
+  ]}
+  cases={[
+    {
+      title: 'Queue has messages',
+      path: 'basic.get → queue ✓ → get-ok (message, tag) → ack → next basic.get',
+      summary: 'Every message costs a request and a reply before work can start.',
+      steps: [
+        {
+          title: 'Ask for one message',
+          note: 'The worker sends basic.get on its channel. The queue removes the head message from "ready", marks it unacknowledged on this channel, and replies.',
+          code: "const m = await ch.get('pp.orders');   // { fields: { deliveryTag, messageCount, redelivered }, content }",
+          active: ['w', 'ch', 'q'],
+          edges: ['w-ch', 'ch-q'],
+          subs: { q: '4,999 + 1 unacked' },
+        },
+        {
+          title: 'get-ok, then ack, then ask again',
+          note: 'get-ok carries the message, its delivery tag and the number of messages left. The worker processes, acks, and only then sends the next basic.get. Measured: 5,000 messages in 965 ms, 5,182 msg/s.',
+          code: 'ch.ack(m);',
+          active: ['q', 'ok', 'w'],
+          edges: ['q-ok'],
+          subs: { ok: '✓ 5,182 msg/s', q: '4,999 ready' },
+        },
+      ],
+    },
+    {
+      title: 'Queue is empty',
+      path: 'basic.get → queue ✗ empty → get-empty → sleep or ask again',
+      summary: 'Polling pays a round trip for every empty answer.',
+      steps: [
+        {
+          title: 'Nothing to hand out',
+          note: 'On an empty queue the reply is get-empty (amqplib returns false). 1,000 calls took 153 ms and returned 1,000 get-empty replies. A worker polling every 10 ms adds up to 10 ms of latency to each new message and sends 100 requests per second while idle; polling faster wastes more.',
+          code: 'if (!(await ch.get(Q))) await sleep(10);   // poll',
+          active: ['w', 'ch', 'q', 'empty'],
+          edges: ['w-ch', 'ch-q', 'q-empty'],
+          subs: { q: '0 ready', empty: '✗ 1,000 replies, 153 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Push: register once, receive continuously
+
+<Flow
+  title="RabbitMQ basic.consume: the queue pushes deliveries up to the prefetch"
+  height={300}
+  nodes={[
+    { id: 'w', label: 'Consumer', sub: 'callback', x: 10, y: 110, w: 140 },
+    { id: 'ch', label: 'Channel', sub: 'prefetch 100', x: 210, y: 110, w: 140 },
+    { id: 'q', label: 'pp.orders', sub: '20,000 ready', x: 410, y: 110, w: 150 },
+    { id: 'dl', label: '✓ basic.deliver', sub: 'up to 100 unacked', x: 630, y: 30, w: 160 },
+    { id: 'full', label: '✗ Slots full', sub: 'wait for acks', x: 630, y: 200, w: 160 },
+  ]}
+  edges={[
+    { id: 'w-ch', from: 'w', to: 'ch', label: 'consume' },
+    { id: 'ch-q', from: 'ch', to: 'q' },
+    { id: 'q-dl', from: 'q', to: 'dl' },
+    { id: 'q-full', from: 'q', to: 'full' },
+  ]}
+  cases={[
+    {
+      title: 'Messages flow while acks come back',
+      path: 'basic.consume ✓ → deliver 1–100 ✓ → acks free slots → deliver 101… ✓',
+      summary: 'The broker keeps up to 100 messages in flight to this consumer, so no time is lost waiting.',
+      steps: [
+        {
+          title: 'Register the consumer',
+          note: 'basic.consume returns a consumer tag (amq.ctag-…). From now on the queue sends messages without being asked.',
+          code: "await ch.prefetch(100);\nawait ch.consume('pp.orders', m => ch.ack(m));",
+          active: ['w', 'ch', 'q'],
+          edges: ['w-ch', 'ch-q'],
+          subs: { ch: 'consumer registered' },
+        },
+        {
+          title: 'Up to 100 deliveries in flight',
+          note: 'The queue pushes basic.deliver frames with delivery tags 1, 2, 3 … until 100 are unacknowledged on the channel. Each ack frees one slot and the next delivery follows at once.',
+          active: ['q', 'dl', 'w'],
+          edges: ['q-dl'],
+          subs: { dl: '✓ tags 1–100 in flight', q: '19,900 + 100 unacked' },
+        },
+        {
+          title: 'Throughput',
+          note: '20,000 messages in 221 ms: 90,395 msg/s, about 17 times the basic.get loop. With unlimited prefetch: 127,383 msg/s (Concept 2 shows the cost of that).',
+          active: ['w', 'ch', 'q', 'dl'],
+          edges: ['q-dl'],
+          subs: { w: '90,395 msg/s' },
+        },
+      ],
+    },
+    {
+      title: 'The consumer is slower than the queue',
+      path: '100 unacked ✗ no free slot → queue holds the rest → each ack releases one delivery',
+      summary: 'Prefetch is the back-pressure: the broker never pushes beyond it.',
+      steps: [
+        {
+          title: 'All slots taken',
+          note: 'If the consumer has not acked, the queue stops at 100 unacknowledged and keeps the remaining messages ready for other consumers. rabbitmqctl list_queues shows messages_ready and messages_unacknowledged separately.',
+          code: 'docker exec mq-rabbit rabbitmqctl -q list_queues name messages_ready messages_unacknowledged consumers',
+          active: ['q', 'full'],
+          edges: ['q-full'],
+          subs: { full: '✗ 100 unacked, waiting' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## When to pull
+
+| Use `basic.get` for | Use `basic.consume` for |
+|---|---|
+| A CLI or admin tool that inspects a few messages | Every long-running worker |
+| Draining a queue once in a script, where throughput does not matter | Anything latency-sensitive: a new message is delivered immediately |
+| Tests | High throughput: 90,395 vs 5,182 msg/s here |
+
+## Real-world scenario: a cron job that polled for orders
+
+A team ran a scheduled job every minute that called `basic.get` in a loop until `get-empty`, processing marketplace order-cancellation messages. Average delay before a cancellation was handled: 30 seconds, and up to a minute, during which the warehouse kept picking items for cancelled orders. Turning the job into a long-running consumer with `basic.consume` delivered each cancellation within milliseconds of publication, and the broker stopped answering empty polls. The same worker, unchanged otherwise, moved from 5,000 to 90,000 msg/s of capacity in the lab measurement.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | How prefetch trades throughput against fairness |
+| Concept 3 | What happens to delivered-but-unacked messages when the consumer fails |
+| [Kafka Session 3](/blogs/message-queues/kafka/session-3-consumers-and-groups/lab) | Kafka consumers always pull (poll), but in batches, with the position kept by the consumer |
+
+## Key takeaways
+
+1. `basic.get` is pull: one request, one message, one round trip; `basic.consume` is push, limited by prefetch.
+2. Measured: 5,182 msg/s pulling one at a time vs 90,395 msg/s consuming with prefetch 100.
+3. Polling an empty queue costs a round trip each time: 1,000 empty polls took 153 ms.
+4. Push delivers new messages immediately; polling adds up to one poll interval of latency.
+5. Use `basic.get` for tools and inspection, `basic.consume` for workers.
+
+## Check questions
+
+1. Why is `basic.get` one at a time about 17 times slower than a consumer with prefetch 100?
+2. What does `get-ok` tell you besides the message itself?
+3. A worker polls with `basic.get` every 50 ms. What latency does that add, and what does it cost the broker when the queue is idle?
+4. What stops the broker from pushing all 20,000 messages to a consumer at once?
+5. Where can you see how many messages are ready and how many are delivered but unacknowledged?
+6. Name two situations where `basic.get` is a reasonable choice.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-3-consuming/concept-1-push-vs-pull/answers">Worked answers to Q1–Q6</DeepDive>

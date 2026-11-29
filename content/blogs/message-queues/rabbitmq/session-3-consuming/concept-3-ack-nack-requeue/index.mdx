@@ -1,0 +1,295 @@
+---
+title: "Concept 3: ack, nack, reject and redelivery"
+description: "A consumer acknowledges each delivery; until then RabbitMQ keeps the message as unacked. Killing a manual-ack consumer (prefetch 50) mid-run returned its 50 unacked messages to the queue, redelivered with redelivered=true: 0 lost in every run, and 1 duplicate in one of three runs where the ack came 10 ms after the side effect. Killing an auto-ack consumer lost 788 and 829 of 1,000 messages. nack with requeue puts a message back at the head; a poison message requeued 11,589 times in 2 seconds."
+type: "concept"
+tags: ["rabbitmq", "acknowledgements", "nack", "reject", "requeue", "redelivery", "at-least-once"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/confirms#consumer-acknowledgements"
+  - "https://www.rabbitmq.com/docs/confirms#consumer-nacks-requeue"
+  - "https://www.rabbitmq.com/docs/reliability#consumer-side"
+---
+
+<Tldr>
+Every delivery is **unacked** until the consumer settles it: **`ack`** (done, delete it), **`nack`/`reject` with requeue** (put it back), or **`nack`/`reject` without requeue** (drop it, or dead-letter it, Session 5). If the channel or connection closes first, every unacked message goes back to the queue and is **redelivered** with `redelivered = true`. Measured with 1,000 messages and a consumer killed with `SIGKILL` after 1 s. **Manual ack, prefetch 50**: at the kill 842 ready + 50 unacked, a moment later 890 ready + 0 unacked; the second consumer processed 890, 50 of them flagged redelivered: **0 lost, 0 duplicates** (twice). When the ack came 10 ms after the side effect, one run of three had **1 duplicate**: at-least-once. **Auto-ack**: the broker had pushed everything at once (0 ready, 0 unacked at the kill) and **788 and 829** messages died with the process. `nack(requeue)` put `m1` back **at the head**, ahead of m3; a consumer that always nacks spun one poison message **11,589 times in 2 s**. Acking a tag twice closed the channel with **406 PRECONDITION_FAILED - unknown delivery tag 1**.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Manual ack | `consume(q, cb, { noAck: false })` (amqplib default): the consumer must call `ack` for each message |
+| Auto-ack | `noAck: true`: the broker considers a message done as soon as it is sent; no prefetch limit applies |
+| Unacked | Delivered, not yet settled; tied to the channel that received it |
+| `ack(m, allUpTo)` | Settle this delivery tag, or with `allUpTo = true` every tag up to it (`multiple`) |
+| `nack(m, allUpTo, requeue)` | Negative ack; `requeue = true` puts it back, `false` drops or dead-letters it. `reject` is the single-message form |
+| `redelivered` | Flag on a delivery: this message was delivered before and not acked |
+| At-least-once | Every message is processed, some possibly twice, e.g. after a crash between the side effect and the ack |
+| **✓ / ✗** | Settled or processed / lost, duplicated, or not settled |
+
+## Manual ack: a consumer dies mid-batch
+
+<Flow
+  title="Manual ack, prefetch 50: unacked messages return to the queue when the consumer dies"
+  height={360}
+  nodes={[
+    { id: 'q', label: 'crash.orders', sub: '1,000 ready', x: 10, y: 150, w: 150 },
+    { id: 'unacked', label: 'Unacked on channel', sub: '0 of 50', x: 220, y: 40, w: 170 },
+    { id: 'w1', label: 'Worker 1', sub: 'work, then ack', x: 450, y: 40, w: 150 },
+    { id: 'done', label: 'Side effect', sub: 'processed', x: 660, y: 40, w: 130 },
+    { id: 'kill', label: '✗ SIGKILL', sub: 'after 1 s', x: 450, y: 160, w: 150 },
+    { id: 'w2', label: 'Worker 2', sub: 'starts after kill', x: 220, y: 270, w: 170 },
+    { id: 'dup', label: '✗ Duplicate', sub: 'done twice', x: 660, y: 270, w: 130 },
+  ]}
+  edges={[
+    { id: 'q-unacked', from: 'q', to: 'unacked', label: 'deliver' },
+    { id: 'unacked-w1', from: 'unacked', to: 'w1' },
+    { id: 'w1-done', from: 'w1', to: 'done' },
+    { id: 'w1-kill', from: 'w1', to: 'kill' },
+    { id: 'kill-q', from: 'kill', to: 'q', label: 'requeue' },
+    { id: 'q-w2', from: 'q', to: 'w2', label: 'redeliver' },
+    { id: 'w2-dup', from: 'w2', to: 'dup', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Killed between acks: nothing lost, nothing doubled',
+      path: '50 unacked ✓ → kill ✗ → 50 requeued ✓ → worker 2 gets them, redelivered = true ✓ → 0 lost, 0 duplicates',
+      summary: 'The broker only forgets a message when it is acked.',
+      steps: [
+        {
+          title: 'Worker 1 runs with 50 in flight',
+          note: 'Each message: 10 ms of work, write the id to a file (the side effect), then ack. Prefetch 50 keeps 50 unacked on worker 1\'s channel.',
+          code: "await ch.prefetch(50);\nawait ch.consume('crash.orders', m => chain = chain.then(async () => {\n  await sleep(10); fs.writeSync(fd, m.content + '\\n');   // side effect\n  ch.ack(m);                                              // then ack\n}));",
+          active: ['q', 'unacked', 'w1', 'done'],
+          edges: ['q-unacked', 'unacked-w1', 'w1-done'],
+          subs: { unacked: '50 of 50', done: '✓ 110 written', q: '842 ready' },
+        },
+        {
+          title: 'SIGKILL after 1 s',
+          note: 'rabbitmqctl list_queues just before the kill: 842 ready, 50 unacknowledged. Worker 1 had written 110 ids. The process dies without closing anything.',
+          code: "w1.kill('SIGKILL');",
+          active: ['w1', 'kill', 'unacked'],
+          edges: ['w1-kill'],
+          subs: { kill: '✗ 50 unacked orphaned', w1: '✗ dead' },
+        },
+        {
+          title: 'The broker requeues the 50',
+          note: 'The TCP connection closes, the broker closes the channel and returns its unacked messages to the queue. 300 ms later: 890 ready, 0 unacked (1,000 − 110 processed = 890).',
+          active: ['kill', 'q'],
+          edges: ['kill-q'],
+          subs: { q: '890 ready, 0 unacked', unacked: '0' },
+        },
+        {
+          title: 'Worker 2 finishes the job',
+          note: 'Worker 2 processed the remaining 890 messages; 50 arrived with redelivered = true. Union of both workers\' files: 1,000 distinct ids, 0 missing, 0 duplicates. Same result in a second run (269 + 731).',
+          active: ['q', 'w2'],
+          edges: ['q-w2'],
+          subs: { w2: '✓ 890, 50 redelivered', dup: '0' },
+        },
+      ],
+    },
+    {
+      title: 'Killed after the side effect, before the ack',
+      path: 'side effect ✓ → kill ✗ before ack → message requeued → worker 2 processes it again ✗ duplicate',
+      summary: 'At-least-once: a crash in that window repeats the side effect.',
+      steps: [
+        {
+          title: 'A 10 ms gap between side effect and ack',
+          note: 'Variant: wait 10 ms after writing the id, then ack, so a kill can land between the two. Three runs.',
+          code: "fs.writeSync(fd, m.content + '\\n');   // side effect done\nawait sleep(10);                       // window\nch.ack(m);",
+          active: ['unacked', 'w1', 'done'],
+          edges: ['unacked-w1', 'w1-done'],
+          subs: { done: '✓ id written' },
+        },
+        {
+          title: 'The kill lands in the window',
+          note: 'Run 2: worker 1 wrote 61 ids but only 60 were acked; the queue had 940 ready after the kill (1,000 − 60). Worker 2 processed 940, including the one already written: 61 + 940 = 1,001 lines, 1 duplicate. Runs 1 and 3: 0 duplicates. 0 lost in all three.',
+          active: ['w1', 'kill', 'q', 'w2', 'dup'],
+          edges: ['w1-kill', 'kill-q', 'q-w2', 'w2-dup'],
+          subs: { dup: '✗ 1 (run 2)', q: '940 ready' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Auto-ack: the broker forgets on send
+
+<Flow
+  title="Auto-ack: messages are gone from the broker as soon as they are pushed"
+  height={300}
+  nodes={[
+    { id: 'q', label: 'crash.orders', sub: '1,000 ready', x: 10, y: 110, w: 150 },
+    { id: 'buf', label: 'Worker buffer', sub: 'in process memory', x: 230, y: 110, w: 170 },
+    { id: 'w', label: 'Worker 1', sub: '10 ms per msg', x: 470, y: 20, w: 150 },
+    { id: 'kill', label: '✗ SIGKILL', sub: 'after 1 s', x: 470, y: 200, w: 150 },
+    { id: 'lost', label: '✗ Lost', sub: 'never processed', x: 670, y: 200, w: 120 },
+  ]}
+  edges={[
+    { id: 'q-buf', from: 'q', to: 'buf', label: 'push all' },
+    { id: 'buf-w', from: 'buf', to: 'w' },
+    { id: 'buf-kill', from: 'buf', to: 'kill' },
+    { id: 'kill-lost', from: 'kill', to: 'lost' },
+  ]}
+  cases={[
+    {
+      title: 'Consumer killed after 1 s',
+      path: 'queue ✓ pushes all 1,000 (no prefetch limit) → acked on send ✓ → kill ✗ → 788 lost',
+      summary: 'With auto-ack, the queue is empty while the work is still in a process that can die.',
+      steps: [
+        {
+          title: 'Everything is pushed and forgotten',
+          note: 'With noAck: true the broker treats each delivery as settled and prefetch does not apply, so it pushes the whole queue into the worker\'s socket buffer. At the kill: 0 ready, 0 unacked.',
+          code: "await ch.consume('crash.orders', handler, { noAck: true });",
+          active: ['q', 'buf', 'w'],
+          edges: ['q-buf', 'buf-w'],
+          subs: { q: '0 ready, 0 unacked', buf: '1,000 waiting' },
+        },
+        {
+          title: 'The process dies',
+          note: 'Worker 1 had processed 212 messages (171 in the second run). The rest existed only in its memory: 788 and 829 lost. A second worker received nothing.',
+          active: ['buf', 'kill', 'lost'],
+          edges: ['buf-kill', 'kill-lost'],
+          subs: { lost: '✗ 788 / 829', w: '212 done' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## nack, reject and the requeue position
+
+<Flow
+  title="RabbitMQ nack/reject: requeue to the head, poison loops, drops and double acks"
+  height={330}
+  nodes={[
+    { id: 'q', label: 'ack.orders', sub: 'm1 … m5', x: 10, y: 130, w: 150 },
+    { id: 'c', label: 'Consumer', sub: 'holds tags', x: 230, y: 130, w: 150 },
+    { id: 'ack', label: '✓ ack', sub: 'deleted', x: 450, y: 20, w: 150 },
+    { id: 'requeue', label: 'nack, requeue', sub: 'back to head', x: 230, y: 250, w: 150 },
+    { id: 'drop', label: '✗ reject', sub: 'no requeue: dropped', x: 450, y: 250, w: 150 },
+    { id: 'err', label: '✗ 406', sub: 'channel closed', x: 660, y: 20, w: 130 },
+  ]}
+  edges={[
+    { id: 'q-c', from: 'q', to: 'c', label: 'deliver' },
+    { id: 'c-ack', from: 'c', to: 'ack' },
+    { id: 'c-requeue', from: 'c', to: 'requeue' },
+    { id: 'c-drop', from: 'c', to: 'drop' },
+    { id: 'requeue-q', from: 'requeue', to: 'q', quiet: true },
+    { id: 'ack-err', from: 'ack', to: 'err' },
+  ]}
+  cases={[
+    {
+      title: 'nack with requeue: back at the head',
+      path: 'get m1, m2 → nack(m1, requeue) → m1 redelivered first ✓ (tag 3) → m3, m4, m5',
+      summary: 'A requeued message keeps its place at the front, it is not sent to the back.',
+      steps: [
+        {
+          title: 'Two deliveries held',
+          note: 'basic.get twice: m1 (tag 1, redelivered false) and m2 (tag 2). Both unacked.',
+          code: "const m1 = await ch.get(Q), m2 = await ch.get(Q);",
+          active: ['q', 'c'],
+          edges: ['q-c'],
+          subs: { c: 'm1 tag 1, m2 tag 2', q: 'm3, m4, m5 ready' },
+        },
+        {
+          title: 'nack m1 with requeue',
+          note: 'm1 goes back to the queue. Draining the queue afterwards delivered: m1 (redelivered, tag 3), m3, m4, m5. m1 is back at the head, ahead of messages published after it. m2, nacked later, also came back with redelivered = true.',
+          code: 'ch.nack(m1, false, true);',
+          active: ['c', 'requeue', 'q'],
+          edges: ['c-requeue', 'requeue-q'],
+          subs: { requeue: 'm1 → head', q: 'm1(R), m3, m4, m5' },
+        },
+      ],
+    },
+    {
+      title: 'A poison message that always fails',
+      path: 'deliver → nack(requeue) → head of queue → deliver again … 11,589 times in 2 s',
+      summary: 'Requeue without a limit turns one bad message into a hot loop.',
+      steps: [
+        {
+          title: 'Always nack with requeue',
+          note: 'One message, a consumer with prefetch 1 that nacks with requeue every time. In 2 s it was delivered 11,589 times (5,795 per second), each time with redelivered = true, using CPU on both sides and blocking nothing else only because the queue had one message. On a classic queue nothing stops this loop; quorum queues have a delivery limit (Session 4), and dead-lettering (Session 5) parks such messages.',
+          code: "await loop.consume(Q, m => loop.nack(m, false, true));",
+          active: ['q', 'c', 'requeue'],
+          edges: ['q-c', 'c-requeue', 'requeue-q'],
+          subs: { requeue: '11,589 in 2 s', c: 'nack every time' },
+        },
+      ],
+    },
+    {
+      title: 'reject without requeue, ack multiple, double ack',
+      path: 'reject(requeue=false) ✗ dropped · ack(tag 3, multiple) ✓ settles 1–3 · ack twice ✗ 406',
+      summary: 'Dropping, settling in bulk, and the error for settling twice.',
+      steps: [
+        {
+          title: 'reject without requeue',
+          note: 'Queue with 3 messages; get one and reject it with requeue = false. Depth went from 3 to 2: with no dead-letter exchange configured, the message is simply deleted.',
+          code: 'rj.reject(r1, false);',
+          active: ['q', 'c', 'drop'],
+          edges: ['q-c', 'c-drop'],
+          subs: { drop: '✗ depth 3 → 2' },
+        },
+        {
+          title: 'ack with multiple',
+          note: 'Get three messages (tags 1, 2, 3) and ack only tag 3 with allUpTo = true: all three are settled, depth 0.',
+          code: 'mu.ack(c, true);   // tags 1..3',
+          active: ['c', 'ack'],
+          edges: ['c-ack'],
+          subs: { ack: '✓ tags 1–3, depth 0' },
+        },
+        {
+          title: 'ack the same tag twice',
+          note: 'The second ack for tag 1 is a protocol error: 406 PRECONDITION_FAILED - unknown delivery tag 1. The channel closes, and every other unacked message on it is requeued.',
+          code: 'da.ack(d1); da.ack(d1);   // channel closed',
+          active: ['ack', 'err'],
+          edges: ['ack-err'],
+          subs: { err: '✗ unknown tag 1' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Rules for consumers
+
+| Rule | Measured reason |
+|---|---|
+| Use manual ack for anything that matters | Auto-ack lost 788–829 of 1,000 messages on one kill |
+| Ack after the work, not before | Acking first turns a crash into a loss; acking after turns it into a possible duplicate |
+| Make the side effect idempotent | 1 duplicate in 3 runs when the ack came 10 ms after the side effect; keyed upserts, unique constraints or a processed-ids table absorb it |
+| Use `redelivered` as a hint, not a guarantee | It says "maybe processed before"; the first delivery of a duplicate published twice has it false |
+| Never requeue blindly on failure | One poison message looped 11,589 times in 2 s |
+| Settle each tag exactly once, on the channel that received it | A second ack closes the channel with 406 and requeues everything else on it |
+
+## Real-world scenario: double-shipped orders after a deploy
+
+A fulfilment consumer creates a shipment at the carrier's API, then acks the order message. During a rolling deploy, pods are killed with SIGKILL after a 5-second grace period; any order whose carrier call had succeeded but whose ack had not been sent is redelivered to a new pod, which creates a second shipment. This is the lab's duplicate case at production scale. Fixes, in order: make the carrier call idempotent (send the order id as an idempotency key, or check for an existing shipment first), handle SIGTERM by cancelling the consumer and finishing in-flight messages before exit, and keep prefetch small so fewer messages are in flight at a kill.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | Prefetch sets how many messages are unacked, and so how many are redelivered after a crash |
+| Concept 4 | The consumer timeout reclaims unacked messages from a consumer that is alive but stuck |
+| [Session 5 lab](/blogs/message-queues/rabbitmq/session-5-failures-and-scheduling/lab) | Dead-letter exchanges for rejected messages, instead of dropping or looping |
+| [Comparing Session 2](/blogs/message-queues/comparing/session-2-delivery-under-consumer-crash/lab) | The same crash test on Kafka and BullMQ |
+
+## Key takeaways
+
+1. A message stays unacked until settled; if the channel closes first, it is requeued and redelivered with `redelivered = true`.
+2. Manual ack + kill: 0 lost; a crash between side effect and ack gives a duplicate (1 in 3 runs): at-least-once.
+3. Auto-ack + kill: 788–829 of 1,000 lost, because everything had been pushed and forgotten.
+4. `nack` with requeue puts a message back at the head; without a limit, a poison message loops (11,589 times in 2 s).
+5. `reject` without requeue deletes the message unless a dead-letter exchange is set; acking a tag twice closes the channel with 406.
+
+## Check questions
+
+1. At the kill, the queue showed 842 ready and 50 unacked; 300 ms later 890 ready. Where did the numbers come from?
+2. Why did the auto-ack consumer lose 788 messages, when the queue showed 0 unacked at the kill?
+3. How did a duplicate appear in one run, and why not in the others?
+4. After `nack(m1, requeue = true)`, which message is delivered next, and with which flag?
+5. Why is "nack and requeue on any error" dangerous, and what limits it?
+6. A consumer acks tag 7 twice. What happens to tag 8, which it had not acked yet?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-3-consuming/concept-3-ack-nack-requeue/answers">Worked answers to Q1–Q6</DeepDive>
