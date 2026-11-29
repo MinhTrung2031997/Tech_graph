@@ -1,0 +1,203 @@
+---
+title: "Concept 1: Join order search"
+description: "PostgreSQL plans a join bottom-up: the best way to read each table, then the best plan for every joinable pair, then every set of three, keeping the cheapest plan per set (dynamic programming). For a three-table report it found orders ⋈ customers first, then order items by index: cost 8,018, median 8 ms. The same query with join_collapse_limit = 1 kept the written order (order items first): cost 46,506, median 111 ms. A subquery with from_collapse_limit = 1 did the same. Both limits default to 8."
+type: "concept"
+tags: ["query-planner", "joins", "join-order", "dynamic-programming", "postgresql"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/planner-optimizer.html"
+  - "https://www.postgresql.org/docs/17/explicit-joins.html"
+  - "https://www.postgresql.org/docs/17/runtime-config-query.html#GUC-JOIN-COLLAPSE-LIMIT"
+  - "https://github.com/postgres/postgres/blob/REL_17_STABLE/src/backend/optimizer/README"
+---
+
+<Tldr>
+For a join, the planner picks **an order** (which tables are joined first) as well as a method for each join. PostgreSQL searches for the order bottom-up with **dynamic programming**. It plans each table alone (level 1), then every pair of tables that has a join condition (level 2), then every set of three (level 3), and so on. For each set it keeps only the cheapest plan (and any plan with a useful sort order). For the report "gold customers' order items in one week", it joined `orders` (19,178 rows in the week) to `customers` (4,912 gold) by hash first, then probed `order_items` by index for the 929 surviving orders: cost **8,018**, median **8 ms**. Written as `order_items JOIN orders JOIN customers` with **`join_collapse_limit = 1`**, the planner keeps the written order instead. It hashed the week's orders and scanned all 2,000,000 order items: cost **46,506**, median **111 ms**. A subquery in `FROM` with **`from_collapse_limit = 1`** froze the order in the same way. Both limits default to 8. Above that, PostgreSQL plans the query in pieces (Concept 2).
+</Tldr>
+
+## What the planner searches
+
+| Term | Meaning |
+|---|---|
+| Join order | The sequence in which tables are combined; for three tables, e.g. (orders ⋈ customers) ⋈ order_items |
+| Join relation | A set of tables already joined, e.g. `{o, c}`; the planner keeps its cheapest plan(s) |
+| Dynamic programming | Build the best plan for every 2-table set from 1-table plans, every 3-table set from smaller sets, and so on; reuse, never recompute |
+| Clauseless join | A pair with no join condition between them (`order_items` and `customers` here); the planner skips these unless nothing else is possible |
+| `join_collapse_limit` | Up to this many tables written with explicit `JOIN`s are flattened into one search problem (default 8); `1` keeps the written order |
+| `from_collapse_limit` | Up to this many items, subqueries in `FROM` are merged into the outer query's search (default 8) |
+| **✓ / ✗** | Plan close to / far from the cheapest one the planner can find |
+
+The three tables of this course: `orders` (1,000,000), `customers` (100,000), `order_items` (2,000,000), with indexes on `orders (created_at)`, `orders (customer_id)` and `order_items (order_id)`. Settings for every run in this session: `max_parallel_workers_per_gather = 0` and `jit = off` (session level), so plans and times stay comparable. Times are medians of 5 on a server shared with other databases.
+
+```sql
+SELECT count(*), sum(i.price * i.qty)
+FROM order_items i JOIN orders o ON o.id = i.order_id JOIN customers c ON c.id = o.customer_id
+WHERE c.tier = 'gold' AND o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08';
+```
+
+## The search, level by level
+
+For three tables the levels look like this. The level structure is from the PostgreSQL optimizer README. The estimates and costs are from this lab's EXPLAIN output.
+
+| Level | Sets planned | Example of what is kept |
+|---|---|---|
+| 1 | `{i}`, `{o}`, `{c}` | `o`: index scan on `created_at`, 19,551 rows estimated; `c`: seq scan with `tier = 'gold'`, 4,743 rows; `i`: seq scan or index on `order_id` |
+| 2 | `{o, c}`, `{o, i}` (`{i, c}` has no join condition) | `{o, c}`: hash join, 927 rows; `{o, i}`: hash join, 38,314 rows |
+| 3 | `{o, c, i}` from `{o, c}` + `i` or `{o, i}` + `c` | `{o, c}` + `i` by nested loop on `order_items_order_id_idx`: 8,018 |
+
+<Flow
+  title="PostgreSQL: dynamic programming over join orders, and how to switch it off"
+  height={400}
+  nodes={[
+    { id: 'q', label: 'items, orders, customers', sub: 'JOINs written in this order', x: 20, y: 20, w: 240 },
+    { id: 'l1', label: 'Level 1: each table', sub: 'scan paths + estimates', x: 290, y: 20, w: 220 },
+    { id: 'l2', label: 'Level 2: joinable pairs', sub: '{o,c} and {o,i}', x: 560, y: 20, w: 220 },
+    { id: 'l3', label: 'Level 3: all three', sub: 'two ways to get there', x: 560, y: 160, w: 220 },
+    { id: 'best', label: 'Cheapest plan', sub: 'kept for the set', x: 290, y: 160, w: 220 },
+    { id: 'rej', label: '(i ⋈ o) ⋈ c', sub: 'order as written', x: 20, y: 300, w: 240 },
+    { id: 'run', label: 'Execution', sub: 'buffers, time', x: 560, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-l1', from: 'q', to: 'l1' },
+    { id: 'l1-l2', from: 'l1', to: 'l2' },
+    { id: 'l2-l3', from: 'l2', to: 'l3' },
+    { id: 'l3-best', from: 'l3', to: 'best' },
+    { id: 'best-rej', from: 'best', to: 'rej' },
+    { id: 'best-run', from: 'best', to: 'run' },
+  ]}
+  cases={[
+    {
+      title: 'Free search (join_collapse_limit = 8)',
+      path: 'level 1 ✓ o 19,551, c 4,743 → level 2 ✓ {o,c} 927 rows → level 3 ✓ + i by index, cost 8,018 → median 8 ms',
+      summary: 'The written order does not matter; the cheapest set wins at every level.',
+      steps: [
+        {
+          title: 'Each table alone',
+          note: 'orders: index scan on orders_created_at_idx, 19,551 rows estimated (19,178 real). customers: seq scan with tier = gold, 4,743 (4,912 real). order_items has no filter.',
+          active: ['q', 'l1'],
+          edges: ['q-l1'],
+          subs: { l1: '✓ o 19,551, c 4,743' },
+        },
+        {
+          title: 'Pairs with a join condition',
+          note: '{o, c}: hash join on customer_id, 927 rows (929 real). {o, i}: hash join, 38,314 rows. {i, c} is skipped: there is no condition between them, so it would be a cross product.',
+          active: ['l1', 'l2'],
+          edges: ['l1-l2'],
+          subs: { l2: '✓ {o,c} 927 rows' },
+        },
+        {
+          title: 'All three',
+          note: '{o, c} + i: 927 index probes into order_items_order_id_idx, cost 8,018. {o, i} + c would carry 38,314 rows into the last join. The planner keeps 8,018.',
+          active: ['l2', 'l3', 'best'],
+          edges: ['l2-l3', 'l3-best'],
+          subs: { l3: '{o,c}+i or {o,i}+c', best: '✓ cost 8,018' },
+        },
+        {
+          title: 'Run it',
+          note: 'Hash join (orders, customers) → nested loop into order_items: 929 orders, 1,858 items, 6,074 buffers. 6.3–13.6 ms, median 8.0 over 5 runs. Planning: 0.24 ms (median).',
+          active: ['best', 'run'],
+          edges: ['best-run'],
+          subs: { run: '✓ median 8 ms' },
+        },
+      ],
+    },
+    {
+      title: 'join_collapse_limit = 1 (written order)',
+      path: 'no search ✗ (i ⋈ o) then ⋈ c → cost 46,506 → all 2,000,000 items scanned, median 111 ms',
+      summary: 'Explicit JOINs are treated as an instruction instead of a list of tables.',
+      steps: [
+        {
+          title: 'Keep the JOIN tree as written',
+          note: 'With join_collapse_limit = 1 the planner does not flatten explicit JOINs: order_items JOIN orders is planned first, then customers. It still chooses methods and the inner and outer side of each join.',
+          code: 'SET join_collapse_limit = 1;',
+          active: ['q', 'best', 'rej'],
+          edges: ['best-rej'],
+          subs: { rej: '✗ cost 46,506' },
+        },
+        {
+          title: 'Run it',
+          note: 'Hash join: the week\'s orders hashed, all 2,000,000 order_items scanned (16,667 pages) to find 38,356 items, then hash join with gold customers. 110–115 ms, median 111 over 5 runs. Planning: 0.17 ms.',
+          active: ['rej', 'run'],
+          edges: ['best-rej', 'best-run'],
+          subs: { run: '✗ median 111 ms' },
+        },
+      ],
+    },
+    {
+      title: 'from_collapse_limit = 1 (subquery kept apart)',
+      path: 'subquery {i, o} planned alone ✗ → then ⋈ c → cost 46,506, median 112 ms (merged: 4.9 ms)',
+      summary: 'A subquery in FROM is normally merged into the search; at the limit it becomes a fixed block.',
+      steps: [
+        {
+          title: 'The same join, written with a subquery',
+          note: 'The week\'s order items are computed in a subquery and then joined to customers. By default the subquery is pulled up and the three tables are searched together: the same plan as the free search, median 4.9 ms.',
+          code: "SELECT count(*), sum(x.price * x.qty)\nFROM (SELECT i.price, i.qty, o.customer_id FROM order_items i JOIN orders o ON o.id = i.order_id\n      WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08') x\nJOIN customers c ON c.id = x.customer_id WHERE c.tier = 'gold';",
+          active: ['q', 'l1', 'l2', 'l3', 'best'],
+          edges: ['q-l1', 'l1-l2', 'l2-l3', 'l3-best'],
+          subs: { best: '✓ merged: 4.9 ms' },
+        },
+        {
+          title: 'from_collapse_limit = 1',
+          note: 'The subquery is planned as its own join problem ({i, o} only) and the outer query joins its result to customers: the same cost, 46,506, as the written order. 110–116 ms, median 112 over 5 runs.',
+          code: 'SET from_collapse_limit = 1;',
+          active: ['best', 'rej', 'run'],
+          edges: ['best-rej', 'best-run'],
+          subs: { rej: '✗ cost 46,506', run: '✗ median 112 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Setting | Join order | Total cost | Planning (median) | Execution (median of 5) |
+|---|---|---|---|---|
+| default (`join_collapse_limit = 8`) | (o ⋈hash c) ⋈nl i | 8,018 | 0.24 ms | ✓ 8.0 ms (6.3–13.6) |
+| `join_collapse_limit = 1`, written `i, o, c` | (i ⋈hash o) ⋈hash c | 46,506 | 0.17 ms | ✗ 110.9 ms (110–115) |
+| `join_collapse_limit = 1`, written `c, o, i` | (o ⋈hash c) ⋈nl i | 8,018 | 0.19 ms | ✓ 5.6 ms (one run) |
+| subquery, default | merged: same as free search | 8,018 | 0.11 ms | ✓ 4.9 ms |
+| subquery, `from_collapse_limit = 1` | (i ⋈hash o) ⋈hash c | 46,506 | 0.15 ms | ✗ 111.7 ms |
+
+With `join_collapse_limit = 1` the written order works as a hint. Write `customers, orders, order_items` and the plan is the good one again. Searching three tables took about 0.07 ms more planning than not searching. Concept 2 shows how that grows with the number of tables.
+
+<Pitfall>
+`join_collapse_limit = 1` (or a low value set in a connection pool's defaults) makes the order of JOINs in the SQL text part of the plan. Code generated by an ORM writes joins in whatever order the model defines them, which is rarely the cheapest. If someone sets it to "pin" one query, scope it to that transaction (`SET LOCAL`) and re-check the plan after every data change. PostgreSQL has no per-query join-order hint in core.
+</Pitfall>
+
+## Real-world scenario: an ORM report that is slow only on one server
+
+A brand dashboard runs an ORM query that joins line items, orders and customers in that order. On most servers it takes a few milliseconds. On one reporting replica it takes over 100 ms. Someone had set `join_collapse_limit = 1` in that server's role defaults years ago to stop a planning-time problem. The planner obeys the ORM's text order and scans every line item.
+
+| Fix | Effect in the lab |
+|---|---|
+| Reset `join_collapse_limit` to the default 8 | 111 ms → 8 ms (cost 46,506 → 8,018) |
+| If the limit must stay: write the join starting from the most selective tables | written `c, o, i`: 5.6 ms |
+| Check role and database settings: `SELECT * FROM pg_db_role_setting` | finds the forgotten override |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) | The dataset and containers |
+| [Session 3: bad estimates](/blogs/databases/query-execution/session-3-bad-estimates/concept-1-correlated-columns) | The search is only as good as the row estimates at level 1 |
+| [Concept 2](/blogs/databases/query-execution/session-4-join-planning/concept-2-geqo-and-many-tables) | What happens when there are 8, 12 or 14 tables to order |
+| [Concept 3](/blogs/databases/query-execution/session-4-join-planning/concept-3-join-methods) | The method chosen for each join inside the order |
+| [Indexing: join order and filters](/blogs/databases/indexing/session-9-indexes-for-joins/concept-4-join-order-and-filters) | Which indexes make a join order cheap (Indexing course) |
+
+## Key takeaways
+
+1. PostgreSQL searches join orders bottom-up: best plan per table, per joinable pair, per triple, keeping the cheapest per set.
+2. Pairs with no join condition are skipped, so the search follows the join graph.
+3. The free search found (orders ⋈ customers) ⋈ order_items: cost 8,018, median 8 ms.
+4. `join_collapse_limit = 1` kept the written order: cost 46,506, median 111 ms; `from_collapse_limit = 1` froze a subquery the same way.
+5. Both limits default to 8; up to that, the order you write JOINs in does not matter.
+
+## Check questions
+
+1. Which sets does the planner build at level 2 for this three-table query, and why is `{order_items, customers}` not one of them?
+2. Why did the free search put `order_items` last?
+3. What does `join_collapse_limit = 1` change, and what does the planner still decide?
+4. Why did the subquery version run in 4.9 ms by default and 112 ms with `from_collapse_limit = 1`?
+5. With `join_collapse_limit = 1`, how would you write this query to get the fast plan back?
+6. What did searching cost in planning time here, and why is that not the whole story?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-4-join-planning/concept-1-join-order-search/answers">Worked answers to Q1–Q6</DeepDive>

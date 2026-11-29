@@ -1,0 +1,301 @@
+---
+title: "Lab and session quiz: Join planning"
+description: "Watch PostgreSQL search join orders and switch it off with join_collapse_limit and from_collapse_limit, measure planning time for 8, 12 and 14 tables with and without GEQO, cost and time nested loop, hash and merge joins over growing date ranges, force MySQL join orders with STRAIGHT_JOIN and JOIN_ORDER, vary optimizer_search_depth, trigger a MySQL hash join, and reorder MongoDB $lookup pipelines."
+type: "how-to"
+tags: ["query-execution", "joins", "join-order", "postgresql", "mysql", "mongodb", "lab"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/explicit-joins.html"
+  - "https://www.postgresql.org/docs/17/geqo.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/controlling-query-plan-evaluation.html"
+  - "https://www.mongodb.com/docs/manual/reference/operator/aggregation/lookup/"
+---
+
+<Tldr>
+Uses the containers and the database `qe` from the [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) (`orders` 1,000,000, `customers` 100,000, `order_items` 2,000,000) and the `city` and `currency` columns from the [Session 3 lab](/blogs/databases/query-execution/session-3-bad-estimates/lab). This lab adds small lookup tables for a 14-table report, a `products` collection in MongoDB, and a few indexes. The quoted results come from database `qe34` on one laptop, with other databases busy on the same servers. Compare ratios, costs and plan shapes; your times will differ. All PostgreSQL runs use `SET max_parallel_workers_per_gather = 0; SET jit = off;`.
+</Tldr>
+
+## Setup
+
+```bash
+alias qpg='docker exec -it idx-pg psql -U postgres -d qe'
+alias qmy='docker exec -it idx-mysql mysql -uroot -plab qe'
+alias qmg='docker exec -it idx-mongo mongosh --quiet qe'
+```
+
+**Indexes** (skip any that already exist from earlier sessions):
+
+```sql
+-- qpg
+CREATE INDEX IF NOT EXISTS orders_created_at_idx ON orders (created_at);
+CREATE INDEX IF NOT EXISTS orders_customer_id_idx ON orders (customer_id);
+CREATE INDEX IF NOT EXISTS order_items_order_id_idx ON order_items (order_id);
+-- qmy (no IF NOT EXISTS for indexes in MySQL: ignore "Duplicate key name")
+CREATE INDEX orders_created_at_idx ON orders (created_at);
+CREATE INDEX orders_customer_id_idx ON orders (customer_id);
+CREATE INDEX order_items_order_id_idx ON order_items (order_id);
+```
+
+In the measured database PostgreSQL also had `orders (status)`, and MySQL had `orders (status)` and `customers (country, city, currency)` from earlier sessions. No MySQL histograms existed on `orders` or `customers` during this session's MySQL runs (drop them if you made them in Session 3).
+
+**Lookup tables for the 14-table report.** PostgreSQL:
+
+```sql
+-- qpg
+CREATE TABLE categories (category int PRIMARY KEY, name text NOT NULL);
+INSERT INTO categories SELECT g, 'Category ' || g FROM generate_series(0, 19) g;
+CREATE TABLE products (sku text PRIMARY KEY, category int NOT NULL, name text NOT NULL);
+INSERT INTO products SELECT 'SKU-' || lpad(g::text, 6, '0'), g % 20, 'Product ' || g FROM generate_series(0, 4999) g;
+CREATE TABLE dim_status (status text PRIMARY KEY, label text NOT NULL);
+INSERT INTO dim_status VALUES ('pending','Pending'),('paid','Paid'),('shipped','Shipped'),('delivered','Delivered'),('cancelled','Cancelled');
+CREATE TABLE dim_channel (channel text PRIMARY KEY, label text NOT NULL);
+INSERT INTO dim_channel VALUES ('web','Website'),('app','Mobile app'),('store','Store');
+CREATE TABLE dim_region (region text PRIMARY KEY, label text NOT NULL);
+INSERT INTO dim_region VALUES ('mainland','Mainland SEA'),('maritime','Maritime SEA');
+CREATE TABLE dim_country (country text PRIMARY KEY, name text NOT NULL, region text NOT NULL);
+INSERT INTO dim_country VALUES ('VN','Vietnam','mainland'),('TH','Thailand','mainland'),('SG','Singapore','maritime'),
+  ('MY','Malaysia','maritime'),('PH','Philippines','maritime');
+CREATE TABLE dim_tier (tier text PRIMARY KEY, label text NOT NULL);
+INSERT INTO dim_tier VALUES ('basic','Basic'),('silver','Silver'),('gold','Gold');
+CREATE TABLE dim_city (city text PRIMARY KEY, timezone text NOT NULL);
+INSERT INTO dim_city SELECT DISTINCT city, 'Asia/' || replace(city, ' ', '_') FROM customers;
+CREATE TABLE dim_currency (currency text PRIMARY KEY, usd_rate numeric NOT NULL);
+INSERT INTO dim_currency VALUES ('VND',0.00004),('THB',0.028),('SGD',0.74),('MYR',0.21),('PHP',0.017);
+ANALYZE categories, products, dim_status, dim_channel, dim_region, dim_country, dim_tier, dim_city, dim_currency;
+```
+
+MySQL (same tables and rows):
+
+```sql
+-- qmy
+CREATE TABLE categories (category INT PRIMARY KEY, name VARCHAR(20) NOT NULL);
+CREATE TABLE products (sku VARCHAR(12) PRIMARY KEY, category INT NOT NULL, name VARCHAR(20) NOT NULL);
+SET SESSION cte_max_recursion_depth = 5000;
+INSERT INTO categories WITH RECURSIVE s(g) AS (SELECT 0 UNION ALL SELECT g + 1 FROM s WHERE g < 19)
+  SELECT g, CONCAT('Category ', g) FROM s;
+INSERT INTO products WITH RECURSIVE s(g) AS (SELECT 0 UNION ALL SELECT g + 1 FROM s WHERE g < 4999)
+  SELECT CONCAT('SKU-', LPAD(g, 6, '0')), g % 20, CONCAT('Product ', g) FROM s;
+CREATE TABLE dim_status (status VARCHAR(16) PRIMARY KEY, label VARCHAR(20) NOT NULL);
+INSERT INTO dim_status VALUES ('pending','Pending'),('paid','Paid'),('shipped','Shipped'),('delivered','Delivered'),('cancelled','Cancelled');
+CREATE TABLE dim_channel (channel VARCHAR(8) PRIMARY KEY, label VARCHAR(20) NOT NULL);
+INSERT INTO dim_channel VALUES ('web','Website'),('app','Mobile app'),('store','Store');
+CREATE TABLE dim_region (region VARCHAR(10) PRIMARY KEY, label VARCHAR(20) NOT NULL);
+INSERT INTO dim_region VALUES ('mainland','Mainland SEA'),('maritime','Maritime SEA');
+CREATE TABLE dim_country (country CHAR(2) PRIMARY KEY, name VARCHAR(20) NOT NULL, region VARCHAR(10) NOT NULL);
+INSERT INTO dim_country VALUES ('VN','Vietnam','mainland'),('TH','Thailand','mainland'),('SG','Singapore','maritime'),
+  ('MY','Malaysia','maritime'),('PH','Philippines','maritime');
+CREATE TABLE dim_tier (tier VARCHAR(8) PRIMARY KEY, label VARCHAR(20) NOT NULL);
+INSERT INTO dim_tier VALUES ('basic','Basic'),('silver','Silver'),('gold','Gold');
+CREATE TABLE dim_city (city VARCHAR(20) PRIMARY KEY, timezone VARCHAR(40) NOT NULL);
+INSERT INTO dim_city SELECT DISTINCT city, CONCAT('Asia/', REPLACE(city, ' ', '_')) FROM customers;
+CREATE TABLE dim_currency (currency CHAR(3) PRIMARY KEY, usd_rate DECIMAL(12,6) NOT NULL);
+INSERT INTO dim_currency VALUES ('VND',0.00004),('THB',0.028),('SGD',0.74),('MYR',0.21),('PHP',0.017);
+ANALYZE TABLE categories, products, dim_status, dim_channel, dim_region, dim_country, dim_tier, dim_city, dim_currency;
+```
+
+**The 14-table report** (the same text runs in both engines). The 8-table version stops after `dim_tier`; the 12-table version after `categories cat`:
+
+```sql
+SELECT count(*), sum(i.price * i.qty) FROM orders o
+JOIN customers c ON c.id = o.customer_id
+JOIN order_items i ON i.order_id = o.id
+JOIN products p ON p.sku = i.sku
+JOIN dim_status s ON s.status = o.status
+JOIN dim_channel ch ON ch.channel = o.channel
+JOIN dim_country co ON co.country = c.country
+JOIN dim_tier t ON t.tier = c.tier
+JOIN dim_city ci ON ci.city = c.city
+JOIN dim_currency cu ON cu.currency = c.currency
+JOIN products op ON op.sku = o.sku
+JOIN categories cat ON cat.category = p.category
+JOIN categories ocat ON ocat.category = op.category
+JOIN dim_region r ON r.region = co.region
+WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08' AND t.label = 'Gold';
+```
+
+For the comma form, list the same tables in `FROM` separated by commas and move every `ON` condition into the `WHERE` clause.
+
+## Extra objects created in this session
+
+| Engine | Object | Used in |
+|---|---|---|
+| PostgreSQL | tables `categories`, `products`, `dim_status`, `dim_channel`, `dim_region`, `dim_country`, `dim_tier`, `dim_city`, `dim_currency` | Concept 2 |
+| MySQL | the same nine tables | Concept 4 |
+| MongoDB | `order_items { order_id: 1 }`, `orders { customer_id: 1 }`, collection `products` with `{ sku: 1 }` | Concept 5 |
+
+## Exercise 1: join order search (Concept 1)
+
+```sql
+-- qpg
+SET max_parallel_workers_per_gather = 0; SET jit = off;
+EXPLAIN (ANALYZE, BUFFERS) SELECT count(*), sum(i.price * i.qty)
+FROM order_items i JOIN orders o ON o.id = i.order_id JOIN customers c ON c.id = o.customer_id
+WHERE c.tier = 'gold' AND o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08';
+SET join_collapse_limit = 1;
+-- the same EXPLAIN; then rewrite FROM as customers c JOIN orders o … JOIN order_items i … and repeat
+RESET join_collapse_limit;
+SET from_collapse_limit = 1;
+EXPLAIN (ANALYZE) SELECT count(*), sum(x.price * x.qty)
+FROM (SELECT i.price, i.qty, o.customer_id FROM order_items i JOIN orders o ON o.id = i.order_id
+      WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08') x
+JOIN customers c ON c.id = x.customer_id WHERE c.tier = 'gold';
+RESET from_collapse_limit;
+```
+
+Run each EXPLAIN 5 times and take the median of `Execution Time`. Lab: free search cost 8,018, median 8.0 ms; written order with the limit at 1: cost 46,506, median 110.9 ms; written `c, o, i`: cost 8,018, 5.6 ms; subquery 4.9 ms merged, 111.7 ms with `from_collapse_limit = 1`.
+
+## Exercise 2: many tables and GEQO (Concept 2)
+
+```sql
+-- qpg
+SET max_parallel_workers_per_gather = 0; SET jit = off;
+-- 1. the 14-table report as written (explicit JOINs, defaults): read Planning Time and the top cost
+EXPLAIN (ANALYZE, SUMMARY) <14-table report>;
+SET join_collapse_limit = 14;               -- one problem of 14: GEQO
+EXPLAIN (ANALYZE, SUMMARY) <14-table report>;
+SET geqo = off;                             -- exhaustive
+EXPLAIN (ANALYZE, SUMMARY) <14-table report>;
+RESET ALL; SET max_parallel_workers_per_gather = 0; SET jit = off;
+SET join_collapse_limit = 1;                -- written order
+EXPLAIN (ANALYZE, SUMMARY) <14-table report>;
+```
+
+Lab (medians of 5): defaults 0.75 ms planning, cost 32,181, 10.7 ms; GEQO 12.1 ms, 32,155, 11.1 ms; exhaustive 10.0 ms, 32,020, 10.8 ms; written order 0.37 ms, 51,735, 132 ms. With the comma form: 8 tables 0.49 ms; 12 tables 3.9 ms exhaustive vs 11.2 ms GEQO; 14 tables 10.1 ms vs 13.5 ms.
+
+The dense case generates its SQL; run it from a shell:
+
+```bash
+# n self-joined copies of customers, every pair joinable through c_k.id = c_(k-1).id
+dense() { python3 -c "
+n=$1
+print('EXPLAIN (SUMMARY) SELECT count(*) FROM ' + ', '.join(f'customers c{k}' for k in range(1, n+1))
+      + ' WHERE ' + ' AND '.join(f'c{k}.id = c{k-1}.id' for k in range(2, n+1)) + \" AND c1.tier = 'gold';\")"; }
+for n in 8 10 12 14; do
+  for g in on off; do
+    echo "n=$n geqo=$g"
+    { echo "SET max_parallel_workers_per_gather = 0; SET geqo = $g;"; dense $n; } \
+      | docker exec -i idx-pg psql -U postgres -d qe -qAt | grep -E '^Aggregate|^Planning'
+  done
+done
+```
+
+Lab: exhaustive 6.4 ms (8), 42 ms (10), 337 ms (12), 7.0–16.8 s (14); GEQO 34 ms (12), 45 ms (14), with the same top cost as exhaustive search (28,477 and 32,812). Below 12 tables both settings run the exhaustive search.
+
+## Exercise 3: join methods (Concept 3)
+
+```sql
+-- qpg
+SET max_parallel_workers_per_gather = 0; SET jit = off;
+-- for each end date: 2025-06-02, 2025-06-08, 2025-07-01, 2025-09-01 (and 2025-01-01 .. 2026-01-01)
+EXPLAIN (ANALYZE, BUFFERS) SELECT count(*), sum(i.price * i.qty)
+FROM orders o JOIN order_items i ON i.order_id = o.id
+WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08';
+SET enable_hashjoin = off; SET enable_mergejoin = off;   -- nested loop only
+-- repeat; then RESET both and switch off the other pairs in turn
+RESET ALL; SET max_parallel_workers_per_gather = 0; SET jit = off;
+SET random_page_cost = 1.1;                               -- repeat the default EXPLAIN for each range
+RESET random_page_cost;
+EXPLAIN (ANALYZE) SELECT o.id, sum(i.price * i.qty) FROM orders o JOIN order_items i ON i.order_id = o.id GROUP BY o.id;
+SET enable_mergejoin = off;
+EXPLAIN (ANALYZE) SELECT o.id, sum(i.price * i.qty) FROM orders o JOIN order_items i ON i.order_id = o.id GROUP BY o.id;
+```
+
+Fill in cost and time per method and range. Lab: chosen nested loop for 1 day (3.3 ms), hash join from 1 week (week 145 ms) while the forced nested loop took 21 ms; `random_page_cost = 1.1` chose the nested loop for the week (18 ms). Grouped by order: merge join 817 ms, hash join plus hash aggregate 1,427 ms.
+
+## Exercise 4: MySQL join order, search depth, hash join (Concept 4)
+
+```sql
+-- qmy
+EXPLAIN ANALYZE SELECT count(*), sum(i.price * i.qty)
+FROM order_items i JOIN orders o ON o.id = i.order_id JOIN customers c ON c.id = o.customer_id
+WHERE c.tier = 'gold' AND o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08';
+-- the same with STRAIGHT_JOIN instead of each JOIN, and with SELECT /*+ JOIN_ORDER(c, o, i) */
+SET optimizer_trace = 'enabled=on', optimizer_trace_max_mem_size = 100000000;
+EXPLAIN <the same query>;
+SELECT (LENGTH(TRACE) - LENGTH(REPLACE(TRACE, '"plan_prefix"', ''))) / LENGTH('"plan_prefix"') FROM information_schema.OPTIMIZER_TRACE;
+SET optimizer_trace = 'enabled=off';
+SET profiling = 1;
+SET optimizer_search_depth = 62; EXPLAIN <14-table report>;
+SET optimizer_search_depth = 0;  EXPLAIN <14-table report>;
+SET optimizer_search_depth = 1;  EXPLAIN <14-table report>;
+SET optimizer_search_depth = 62; SET optimizer_prune_level = 0; EXPLAIN <14-table report>;
+SHOW PROFILES;
+SET optimizer_prune_level = 1;
+SET optimizer_search_depth = 1;
+SELECT /*+ MAX_EXECUTION_TIME(10000) */ count(*), sum(i.price * i.qty) FROM <8-table report>;
+SET optimizer_search_depth = 62;
+EXPLAIN ANALYZE SELECT count(*), sum(i.price * i.qty) FROM orders o JOIN order_items i ON i.order_id = o.id
+WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08';
+EXPLAIN ANALYZE SELECT count(*), sum(i.price * i.qty)
+FROM orders o JOIN order_items i IGNORE INDEX (order_items_order_id_idx) ON i.order_id = o.id
+WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08';
+EXPLAIN ANALYZE SELECT count(*), sum(i.price * i.qty)
+FROM orders o IGNORE INDEX (PRIMARY) JOIN order_items i IGNORE INDEX (order_items_order_id_idx) ON i.order_id = o.id
+WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08';
+```
+
+Lab: optimizer's order median 21.6 ms, `STRAIGHT_JOIN` 877 ms, `JOIN_ORDER(c, o, i)` 63.7 ms; 9 plan prefixes traced. 14 tables planned in 55 ms (depth 62), 25 ms (depth 0), 0.88 ms (depth 1, cost 1.58 × 10¹⁵), 516 ms (no pruning). Depth 1 on 8 tables: `ERROR 3024 (HY000): Query execution was interrupted, maximum statement execution time exceeded`. Joins: index nested loop 26 ms, nested loop over the primary key 799 ms, hash join 245 ms.
+
+## Exercise 5: MongoDB $lookup (Concept 5)
+
+```js
+// qmg
+const five = { created_at: { $gte: ISODate('2025-06-01T00:00:00Z'), $lt: ISODate('2025-06-01T00:05:00Z') } };
+const week = { $gte: ISODate('2025-06-01T00:00:00Z'), $lt: ISODate('2025-06-08T00:00:00Z') };
+const items = m => [{ $match: m }, { $lookup: { from: 'order_items', localField: '_id', foreignField: 'order_id', as: 'items' } },
+  { $unwind: '$items' }, { $group: { _id: null, n: { $sum: 1 } } }];
+const med = f => { const a = []; for (let i = 0; i < 5; i++) { const s = Date.now(); f(); a.push(Date.now() - s); } return a.sort((x, y) => x - y)[2]; };
+db.orders.explain('executionStats').aggregate(items(five)).stages[1];   // collectionScans, totalDocsExamined (takes seconds)
+db.order_items.createIndex({ order_id: 1 });
+db.orders.explain('executionStats').aggregate(items(five)).stages[1];
+print(med(() => db.orders.aggregate(items({ created_at: week })).toArray()));
+// products: hash join vs indexed loop join
+db.products.insertMany(Array.from({ length: 5000 }, (_, g) => ({ _id: g, sku: 'SKU-' + String(g).padStart(6, '0'), category: g % 20 })));
+const prod = [{ $match: { created_at: week } }, { $lookup: { from: 'products', localField: 'sku', foreignField: 'sku', as: 'prod' } },
+  { $group: { _id: { $first: '$prod.category' }, n: { $sum: 1 } } }];
+db.orders.explain().aggregate(prod).queryPlanner.winningPlan.queryPlan.strategy; print(med(() => db.orders.aggregate(prod).toArray()));
+db.products.createIndex({ sku: 1 });
+db.orders.explain().aggregate(prod).queryPlanner.winningPlan.queryPlan.strategy; print(med(() => db.orders.aggregate(prod).toArray()));
+// direction
+db.orders.createIndex({ customer_id: 1 });
+const fromOrders = [{ $match: { created_at: week } }, { $lookup: { from: 'customers', localField: 'customer_id', foreignField: '_id', as: 'c' } },
+  { $unwind: '$c' }, { $match: { 'c.country': 'SG', 'c.tier': 'gold' } }, { $group: { _id: null, n: { $sum: 1 }, gmv: { $sum: '$amount' } } }];
+const fromCustomers = [{ $match: { country: 'SG', tier: 'gold' } }, { $lookup: { from: 'orders', localField: '_id', foreignField: 'customer_id',
+  as: 'o', pipeline: [{ $match: { created_at: week } }] } }, { $unwind: '$o' }, { $group: { _id: null, n: { $sum: 1 }, gmv: { $sum: '$o.amount' } } }];
+print(med(() => db.orders.aggregate(fromOrders).toArray()), med(() => db.customers.aggregate(fromCustomers).toArray()));
+// position: top 10 customers with their country
+const early = [{ $match: { created_at: week } }, { $lookup: { from: 'customers', localField: 'customer_id', foreignField: '_id', as: 'c' } },
+  { $unwind: '$c' }, { $group: { _id: '$customer_id', country: { $first: '$c.country' }, gmv: { $sum: '$amount' } } },
+  { $sort: { gmv: -1, _id: 1 } }, { $limit: 10 }];
+const late = [{ $match: { created_at: week } }, { $group: { _id: '$customer_id', gmv: { $sum: '$amount' } } },
+  { $sort: { gmv: -1, _id: 1 } }, { $limit: 10 },
+  { $lookup: { from: 'customers', localField: '_id', foreignField: '_id', as: 'c' } }, { $set: { country: { $first: '$c.country' } } }, { $unset: 'c' }];
+print(med(() => db.orders.aggregate(early).toArray()), med(() => db.orders.aggregate(late).toArray()));
+```
+
+Lab: no index 22,000,000 documents examined (2.7–2.9 s), with the index 22 keys (1 ms) and the week 254 ms; products `HashJoin` 35 ms, then `IndexedLoopJoin` 69 ms; from orders 314 ms, from customers 18 ms (99 orders both ways); early lookup 168 ms, late lookup 20 ms.
+
+## Reset
+
+```sql
+-- qpg and qmy
+DROP TABLE categories, products, dim_status, dim_channel, dim_region, dim_country, dim_tier, dim_city, dim_currency;
+```
+
+```js
+// qmg
+db.products.drop(); db.order_items.dropIndex('order_id_1'); db.orders.dropIndex('customer_id_1');
+```
+
+## Session quiz
+
+1. How does PostgreSQL's dynamic-programming search avoid trying every permutation of three tables, and which order did it pick for the gold-customer report?
+2. What do `join_collapse_limit = 1` and `from_collapse_limit = 1` change, and what did each cost in the lab?
+3. Why did 14 snowflake tables plan in 10 ms and 14 self-joined tables in 8 s, and what did GEQO do in each case?
+4. Why did the default 14-table JOIN query never use GEQO, and what did that cost in plan quality?
+5. For one week of orders the planner chose a hash join, but a forced nested loop was 7× faster. Why, and what setting changed the choice?
+6. When did a merge join win, and why?
+7. Compare MySQL's join-order search with PostgreSQL's, and name two ways in which forcing an order with hints or search depth went wrong in the lab.
+8. A MongoDB report starts from orders and looks up customers. Name three changes that made `$lookup` pipelines faster in the lab, with their numbers.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-4-join-planning/lab/answers">Answers to the session quiz</DeepDive>

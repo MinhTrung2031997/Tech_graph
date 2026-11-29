@@ -1,0 +1,228 @@
+---
+title: "Concept 3: Nested loop, hash and merge: when each is picked"
+description: "The same join of orders to order items, over 1 day to 1 year of orders, costed and timed with each method. PostgreSQL chose a nested loop for one day (3 ms) and a hash join from one week on. On this warm cache the nested loop stayed faster up to three months (21 ms vs 145 ms for one week), because random_page_cost = 4 charges every index probe as a disk read; at 1.1 the week flipped to a nested loop. A merge join won when both inputs were already in order_id order and the result had to be grouped by order: 817 ms against 1,427 ms for hash join plus hash aggregate."
+type: "concept"
+tags: ["query-planner", "joins", "nested-loop", "hash-join", "merge-join", "postgresql"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/planner-optimizer.html"
+  - "https://www.postgresql.org/docs/17/runtime-config-query.html#RUNTIME-CONFIG-QUERY-CONSTANTS"
+  - "https://www.postgresql.org/docs/17/runtime-config-query.html#RUNTIME-CONFIG-QUERY-ENABLE"
+---
+
+<Tldr>
+For each join in the chosen order, PostgreSQL costs every method it can use and keeps the cheapest. A **nested loop** probes the inner table's index once per outer row, so its cost grows with the number of outer rows. A **hash join** reads the inner table once and builds a hash table on the smaller side, so its cost is mostly fixed. A **merge join** walks two inputs that are already sorted on the join key. On `orders ⋈ order_items`, the planner picked a nested loop for **one day** of orders (cost 21,367, 3 ms) and a hash join from **one week** on (cost 43,353). Measured, the nested loop was faster up to **three months** on this warm cache: **21 ms** against **145 ms** for one week. The cost model's `random_page_cost = 4` charges each index probe like a disk read, but the probed pages were consecutive and cached. At `random_page_cost = 1.1` the week flipped to a nested loop (18 ms). A **merge join** won when both inputs came sorted by index and the result was grouped by order: **817 ms** against **1,427 ms** for hash join plus a spilling hash aggregate.
+</Tldr>
+
+## Three ways to join two tables
+
+| Method | How it works | Cost grows with | Needs |
+|---|---|---|---|
+| Nested loop | For each outer row, find matching inner rows (best with an index on the inner join key) | outer rows × cost of one probe | nothing; fast only with an inner index or a tiny inner side |
+| Hash join | Build a hash table on one input, scan the other once and probe the hash table | size of both inputs, once | an equality condition; memory (`work_mem` × `hash_mem_multiplier`) |
+| Merge join | Read both inputs sorted on the key and advance them together | size of both inputs, plus sorting if not already sorted | sortable equality condition; sorted input (index or Sort) |
+| `random_page_cost` | Planner's cost of fetching one page out of order (default 4, against 1 for a sequential page) | — | — |
+| **✓ / ✗** | The planner's pick was / was not the fastest method in the measurement | | |
+
+The join, with a date range on `orders` that grows from one day to the whole year. `order_items` is stored in `order_id` order and has an index on `order_id`. `orders` is stored in `created_at` order, so one day of orders is a run of consecutive ids.
+
+```sql
+SELECT count(*), sum(i.price * i.qty)
+FROM orders o JOIN order_items i ON i.order_id = o.id
+WHERE o.created_at >= '2025-06-01' AND o.created_at < '2025-06-08';   -- 1 day … 1 year
+```
+
+Each method was forced by switching the other two off for the session (`SET enable_hashjoin = off; SET enable_mergejoin = off;` and so on). The `enable_*` switches are for diagnosis only: they add a large penalty to a method's cost rather than removing it.
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: one join, three methods, the cheapest cost wins"
+  height={400}
+  nodes={[
+    { id: 'q', label: 'orders ⋈ order_items', sub: 'orders in a date range', x: 20, y: 20, w: 240 },
+    { id: 'est', label: 'Outer estimate', sub: 'orders in the range', x: 290, y: 20, w: 220 },
+    { id: 'rpc', label: 'Cost settings', sub: 'random_page_cost', x: 560, y: 20, w: 220 },
+    { id: 'nl', label: 'Nested loop', sub: 'probe index per order', x: 20, y: 160, w: 240 },
+    { id: 'hash', label: 'Hash join', sub: 'hash orders, scan items', x: 290, y: 160, w: 220 },
+    { id: 'merge', label: 'Merge join', sub: 'both by order_id', x: 560, y: 160, w: 220 },
+    { id: 'pick', label: 'Chosen plan', sub: 'lowest total cost', x: 290, y: 300, w: 220 },
+    { id: 'run', label: 'Measured', sub: 'median of 3', x: 560, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'q-est', from: 'q', to: 'est' },
+    { id: 'est-rpc', from: 'est', to: 'rpc' },
+    { id: 'est-nl', from: 'est', to: 'nl' },
+    { id: 'est-hash', from: 'est', to: 'hash' },
+    { id: 'est-merge', from: 'est', to: 'merge' },
+    { id: 'nl-pick', from: 'nl', to: 'pick' },
+    { id: 'hash-pick', from: 'hash', to: 'pick' },
+    { id: 'merge-pick', from: 'merge', to: 'pick' },
+    { id: 'pick-run', from: 'pick', to: 'run' },
+  ]}
+  cases={[
+    {
+      title: 'One day (2,740 orders)',
+      path: 'nested loop ✓ cost 21,367 → hash ✗ 42,139 → merge ✗ 71,884 → chosen nested loop ✓ 3.3 ms',
+      summary: 'Few outer rows: a few thousand index probes beat reading 2,000,000 items.',
+      steps: [
+        {
+          title: 'Estimate',
+          note: 'Index scan on orders_created_at_idx: one day of orders, 5,726 order items expected.',
+          active: ['q', 'est'],
+          edges: ['q-est'],
+          subs: { est: '✓ 1 day, 5,726 items' },
+        },
+        {
+          title: 'Three costs',
+          note: 'Nested loop 21,367 (probe order_items_order_id_idx per order). Hash join 42,139: it must scan all of order_items. Merge join 71,884: it walks order_items_order_id_idx from the start up to June.',
+          active: ['est', 'nl', 'hash', 'merge'],
+          edges: ['est-nl', 'est-hash', 'est-merge'],
+          subs: { nl: '✓ 21,367', hash: '✗ 42,139', merge: '✗ 71,884' },
+        },
+        {
+          title: 'Chosen and measured',
+          note: 'Nested loop: median 3.3 ms. Forced hash join 138 ms, forced merge join 69 ms (medians of 3).',
+          active: ['nl', 'pick', 'run'],
+          edges: ['nl-pick', 'pick-run'],
+          subs: { pick: '✓ nested loop', run: '✓ 3.3 ms' },
+        },
+      ],
+    },
+    {
+      title: 'One week (19,178 orders)',
+      path: 'hash ✓ cost 43,353 → nested loop ✗ 79,709 → chosen hash ✗ 145 ms, while the nested loop runs in 21 ms',
+      summary: 'The cheapest cost was not the fastest plan on a warm cache.',
+      steps: [
+        {
+          title: 'Three costs',
+          note: 'Hash 43,353; merge 74,524; nested loop 79,709. 19,178 probes at random_page_cost = 4 each look more expensive than one sequential scan of 16,667 pages.',
+          active: ['est', 'rpc', 'nl', 'hash', 'merge'],
+          edges: ['est-rpc', 'est-nl', 'est-hash', 'est-merge'],
+          subs: { rpc: 'random_page_cost 4', nl: '✗ cost 79,709', hash: '✓ cost 43,353' },
+        },
+        {
+          title: 'Chosen: hash join',
+          note: 'Seq scan of all 2,000,000 order items (16,667 buffers) against a hash of 19,178 orders: median 145 ms (144–168).',
+          active: ['hash', 'pick'],
+          edges: ['hash-pick'],
+          subs: { pick: '✗ hash, 145 ms' },
+        },
+        {
+          title: 'The rejected nested loop',
+          note: 'Forced: 19,178 probes, 76,962 buffer accesses but only 418 reads. Consecutive order ids land on consecutive index and heap pages, which stay in cache. Median 21 ms (19–25). Merge join: 85 ms.',
+          active: ['nl', 'run'],
+          edges: ['nl-pick', 'pick-run'],
+          subs: { run: '✓ forced NL 21 ms' },
+        },
+      ],
+    },
+    {
+      title: 'One week, random_page_cost = 1.1',
+      path: 'cost settings ✓ probes cheaper → nested loop ✓ cost 29,080 → chosen nested loop ✓ 18 ms',
+      summary: 'Tell the cost model that random reads are cheap, and it agrees with the stopwatch.',
+      steps: [
+        {
+          title: 'Lower random_page_cost',
+          note: 'A session-level setting. 1.1 is a common value for SSDs or data that fits in memory.',
+          code: 'SET random_page_cost = 1.1;',
+          active: ['est', 'rpc'],
+          edges: ['est-rpc'],
+          subs: { rpc: 'random_page_cost 1.1' },
+        },
+        {
+          title: 'Nested loop chosen',
+          note: 'Nested loop cost 29,080, now below the hash join. Median 18 ms. One month still chooses a hash join (172 ms; the nested loop measured 82 ms).',
+          active: ['rpc', 'nl', 'pick', 'run'],
+          edges: ['est-nl', 'nl-pick', 'pick-run'],
+          subs: { nl: '✓ cost 29,080', run: '✓ 18 ms' },
+        },
+      ],
+    },
+    {
+      title: 'All orders, grouped by order',
+      path: 'merge ✓ both inputs in order_id order, output grouped by o.id → 816 ms; hash + hash aggregate ✗ 1,427 ms',
+      summary: 'Merge join wins when the sort order is free and useful.',
+      steps: [
+        {
+          title: 'Sorted inputs for free',
+          note: 'Index only scan on orders_pkey and index scan on order_items_order_id_idx both deliver rows in order_id order. GroupAggregate can then group by o.id without sorting.',
+          code: 'SELECT o.id, sum(i.price * i.qty)\nFROM orders o JOIN order_items i ON i.order_id = o.id GROUP BY o.id;',
+          active: ['q', 'est', 'merge'],
+          edges: ['q-est', 'est-merge'],
+          subs: { merge: '✓ cost 119,533' },
+        },
+        {
+          title: 'Chosen and measured',
+          note: 'Merge join + GroupAggregate, cost 151,631: 777–820 ms (median 817). With merge joins off: hash join + HashAggregate planned with 64 partitions (it spills), cost 291,889: median 1,427 ms.',
+          active: ['merge', 'hash', 'pick', 'run'],
+          edges: ['merge-pick', 'pick-run'],
+          subs: { pick: '✓ merge join', run: '✓ 817 vs 1,427 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+Costs and times for every range (`random_page_cost = 4`; medians of 3 forced runs; ✓ marks the planner's choice):
+
+| Orders in range | Nested loop cost / time | Hash join cost / time | Merge join cost / time |
+|---|---|---|---|
+| 1 day | ✓ 21,367 / 3.9 ms | 42,139 / 138 ms | 71,884 / 69 ms |
+| 1 week | 79,709 / 21 ms | ✓ 43,353 / 145 ms | 74,524 / 85 ms |
+| 1 month (June) | 131,521 / 82 ms | ✓ 47,993 / 186 ms | 85,316 / 125 ms |
+| 3 months | 222,037 / 223 ms | ✓ 85,577 / 328 ms | 118,538 / 235 ms |
+| 1 year | 613,655 / 1,106 ms | ✓ 130,368 / 719 ms | 154,234 / 571 ms |
+
+| Range | Chosen at `random_page_cost = 4` | Chosen at 1.1 | Fastest measured |
+|---|---|---|---|
+| 1 day | nested loop | nested loop | nested loop |
+| 1 week | hash | ✓ nested loop (18 ms) | nested loop |
+| 1 month | hash | hash (172 ms) | nested loop (82 ms) |
+| 3 months | hash | hash (328 ms) | nested loop (223 ms) |
+| 1 year | hash | hash (713 ms) | merge (571 ms) |
+
+The table shows two things. The cost model's crossover from nested loop to hash join sat between one day and one week. The real crossover on this machine, with everything cached and the inner rows physically clustered, was beyond three months. The cost model does not know that consecutive outer rows probe consecutive inner pages, and `random_page_cost` is the only setting that tells it random reads are cheap. On a cold or larger-than-memory table the 76,962 buffer accesses of the week's nested loop become real reads, and the hash join's single sequential scan wins.
+
+<Pitfall>
+Do not "fix" join methods with `enable_nestloop = off` or `enable_hashjoin = off` in production settings: they apply to every join in every query of the session, and they penalize a method instead of removing it, so plans can still use it. Use them in a session to see the rejected plan's cost and time, then fix the input: the row estimate (Session 3), the cost settings that describe your hardware (`random_page_cost`, `effective_cache_size`), or an index.
+</Pitfall>
+
+## Real-world scenario: the weekly sell-through report
+
+A brand's weekly report joins a week of orders to their line items. On the production server, with SSDs and most data in memory, it runs a hash join over all line items, and the report gets slower every month as the line-item table grows. The plan does not change; the scan just gets longer. A nested loop over the week's orders stays the same size.
+
+| Fix | Effect in the lab |
+|---|---|
+| `random_page_cost = 1.1` for the database (hardware-appropriate) | week: hash 145 ms → nested loop 18 ms |
+| Check with `enable_hashjoin = off` in a session first | forced nested loop 21 ms: confirms the gain before changing settings |
+| Keep the index on `order_items (order_id)` | the nested loop is impossible without it (see the Indexing course) |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1 lab](/blogs/databases/query-execution/session-1-how-a-query-runs/lab) | The dataset and containers |
+| [Indexing: join algorithms](/blogs/databases/indexing/session-9-indexes-for-joins/concept-1-join-algorithms) | How each algorithm works and which indexes it uses |
+| [Session 1: cost units](/blogs/databases/query-execution/session-1-how-a-query-runs/concept-3-cost-units) | Where `random_page_cost` enters a cost |
+| [Concept 4](/blogs/databases/query-execution/session-4-join-planning/concept-4-mysql-join-order) | MySQL's nested loop and hash join |
+| [Concept 5](/blogs/databases/query-execution/session-4-join-planning/concept-5-mongodb-lookup) | MongoDB's three `$lookup` strategies |
+
+## Key takeaways
+
+1. Nested loop cost grows with outer rows; hash join reads both inputs once; merge join needs both inputs sorted on the key.
+2. PostgreSQL chose a nested loop for one day and a hash join from one week to one year.
+3. On a warm cache with clustered data the nested loop was faster up to three months (week: 21 vs 145 ms); `random_page_cost = 4` overcharged its index probes.
+4. `random_page_cost = 1.1` moved the week to a nested loop (18 ms); it did not move the month.
+5. A merge join won when both inputs came sorted by index and the output was grouped by the join key: 817 vs 1,427 ms.
+
+## Check questions
+
+1. Why is a nested loop the cheapest choice for one day of orders?
+2. Why did the planner choose a hash join for one week when the nested loop ran 7× faster?
+3. What changed when `random_page_cost` was set to 1.1, and why not for one month?
+4. Why did the merge join cost 71,884 for a single day of orders?
+5. When did the merge join win, and what made it cheap there?
+6. Why are `enable_*` switches a diagnostic tool and not a fix?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/query-execution/session-4-join-planning/concept-3-join-methods/answers">Worked answers to Q1–Q6</DeepDive>
