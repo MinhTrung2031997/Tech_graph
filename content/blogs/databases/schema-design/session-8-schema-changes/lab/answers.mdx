@@ -1,0 +1,88 @@
+---
+title: "Answers: Schema changes without downtime session quiz"
+description: "Worked answers to the Session 8 quiz, with the lab's measured values."
+companion: "answers"
+tags: ["schema-design", "migrations", "lab", "answers"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/sql-altertable.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html"
+  - "https://www.mongodb.com/docs/manual/core/schema-validation/"
+---
+
+<Tldr>
+Downtime from schema changes comes from three places: code that does not match the schema, locks held or waited for, and rewrites. Expand/contract handles the first, lock timeouts and small transactions the second, and choosing metadata-only operations (or a new column and a backfill) the third.
+</Tldr>
+
+## Q1. A rename during a rolling deploy
+
+**Question:** a rolling deploy renames a column. List what fails, in which order, and how expand/contract avoids each failure.
+
+If the migration runs first: every old instance fails its queries at once (`column "total_vnd" does not exist`, `ERROR 1054`) until it is replaced. If the code goes first: new instances fail because the new name does not exist yet. If the deploy is rolled back after the migration: the old code fails again. Expand/contract adds the new column next to the old one (both versions work), keeps them equal by dual writes, backfills, switches reads in a release that still writes both, and drops the old column only when no running or rollback version uses it.
+
+> **Common mistake:** "we deploy in a maintenance window". Webhooks, workers and scheduled jobs still run old code during the window.
+
+## Q2. Which ADD COLUMNs rewrite
+
+**Question:** which of these ADD COLUMN statements rewrite the table in PostgreSQL, and which are refused or forced to COPY in MySQL: nullable; `DEFAULT 'VND'`; `DEFAULT now()`; `DEFAULT gen_random_uuid()`?
+
+| Statement | PostgreSQL 17 | MySQL 8.4 |
+|---|---|---|
+| Nullable | metadata, 4.3 ms | INSTANT, 7 ms |
+| `DEFAULT 'VND'` | metadata (fast default), 1.8 ms | INSTANT, 7 ms |
+| `DEFAULT now()` / `CURRENT_TIMESTAMP` | metadata, 22 ms, one value for old rows | INSTANT, one value for old rows |
+| Random per-row default | **rewrite**, 1,060 ms (`gen_random_uuid()`) | expression default: COPY only (`JSON_OBJECT()`); `UUID()` refused with ERROR 1674 |
+
+> **Common mistake:** assuming `NOT NULL DEFAULT …` is expensive. With a constant default it is metadata in both engines; the volatility of the default is what matters.
+
+## Q3. SET NOT NULL on a large table
+
+**Question:** why can `SET NOT NULL` block reads for a long time on a large PostgreSQL table, and what three-step sequence avoids it?
+
+It scans the whole table for NULLs while holding ACCESS EXCLUSIVE, which blocks even SELECT; inside a migration transaction the lock lasts until commit (a SELECT waited 2,073 ms in the lab; on a large table the scan alone takes minutes). The sequence: `ADD CONSTRAINT … CHECK (col IS NOT NULL) NOT VALID` (1.9 ms), `VALIDATE CONSTRAINT` in its own transaction (60 ms scan under SHARE UPDATE EXCLUSIVE: reads and writes continue), then `SET NOT NULL` (2.1 ms; the validated check proves there are no NULLs), and drop the check.
+
+> **Common mistake:** running the three steps in one transaction, which holds the first step's ACCESS EXCLUSIVE through the scan.
+
+## Q4. COPY versus INPLACE in MySQL
+
+**Question:** in MySQL, what happens to concurrent INSERTs under COPY and under INPLACE with `LOCK=NONE`, and why does `INT → BIGINT` never get INPLACE?
+
+Under COPY, MySQL builds a new table and allows only reads: INSERTs waited until the copy finished (2.4, 9.3 and 8.7 s). Under INPLACE with `LOCK=NONE`, InnoDB rebuilds while recording concurrent changes and applying them at the end: INSERTs took 12–56 ms during 3.4–5.9 s rebuilds. A type change alters how every value is encoded, which InnoDB's in-place path does not support: `ERROR 1846 … Cannot change column type INPLACE. Try ALGORITHM=COPY.` (and INSTANT: "Need to rebuild the table to change column type").
+
+> **Common mistake:** trusting "online DDL" as a blanket property. It is per operation; name `ALGORITHM` and `LOCK` so MySQL refuses instead of silently copying.
+
+## Q5. A 7 ms ALTER, a 4 s wait
+
+**Question:** a 7 ms ALTER made a SELECT wait 4 s. Explain the lock queue and two independent fixes.
+
+Transaction A had read the table and stayed open, holding a shared table lock (ACCESS SHARE in PostgreSQL, a shared metadata lock in MySQL). The ALTER needs an exclusive lock for a moment, so it waited for A. The SELECT arrived after the ALTER and may not overtake the waiting exclusive request, so it waited too: 4,126 ms (PostgreSQL) and 4,067 ms (MySQL). Fix 1: bound the ALTER's wait (`lock_timeout = '1s'`, `lock_wait_timeout = 1`) and retry: the ALTER failed after 1 s and the SELECT ran in 8 ms / 3 ms. Fix 2: remove the long transactions (idle-in-transaction timeouts for ad-hoc and BI sessions, a pre-flight check for old transactions before migrating).
+
+> **Common mistake:** scheduling the migration "at night" without a timeout. Nightly batch jobs are exactly the long transactions that block it.
+
+## Q6. Foreign keys on a large child table
+
+**Question:** compare adding a foreign key to a large child table in PostgreSQL and MySQL: locks, duration, and what happens to existing orphans.
+
+PostgreSQL direct `ADD FOREIGN KEY`: validates all rows under SHARE ROW EXCLUSIVE on both tables, blocking writes (an insert waited 2,312 ms in a held transaction); with an orphan it fails. `NOT VALID` (3 ms) + `VALIDATE` (223–280 ms on 2,000,000 rows under a lock that allows writes): inserts 2 ms; an orphan makes VALIDATE fail and names the key, and new orphans are rejected from the moment of `NOT VALID`. MySQL: INPLACE is refused unless `foreign_key_checks=0`; COPY validates while blocking writes (7,125 ms, insert waited 6,633 ms) and fails on orphans (ERROR 1452); with checks off INPLACE takes 9 ms but keeps existing orphans silently, so run an orphan query first.
+
+> **Common mistake:** concluding from a successful `foreign_key_checks=0` ALTER that the data is consistent.
+
+## Q7. One-shot versus batched backfill
+
+**Question:** why did the one-shot backfill hurt users while the batched one did not, and what does batching not fix in PostgreSQL?
+
+A single UPDATE of 1,000,000 rows holds the lock on every row it changed until it commits; a user updating one of those rows waits for the rest of the backfill (medians 3.4 s PostgreSQL, 6.1 s MySQL). Batches of 10,000 commit after each, so a row's lock lasts one batch and users waited 5–19 ms, for about 20% more total time. Batching does not stop PostgreSQL from doubling the table (98 → 200 MB in both modes) unless VACUUM runs between batches so later batches reuse the space; it also still generates the same WAL for replicas, which is why backfills are throttled.
+
+> **Common mistake:** batching with `LIMIT` on an unindexed predicate, which rescans finished rows each batch; walk the primary key.
+
+## Q8. Making total required in MongoDB
+
+**Question:** you must make `total` required in a MongoDB collection where 999,999 documents still have the old shape. Give the sequence of validator settings and the checks between them.
+
+1. Deploy readers that accept both shapes and writers that produce v2 only.
+2. `collMod` with the `$jsonSchema`, `validationAction: "warn"`: nothing fails; the log ("Document would fail validation") shows writers still producing v1.
+3. `validationAction: "error"`, `validationLevel: "moderate"`: new and valid documents must pass; updates to old v1 documents still succeed (they failed under strict in the lab).
+4. Backfill to v2 in `_id` batches; check `countDocuments({ $nor: [{ $jsonSchema: schema }] })` until it is 0 (999,999 at the start, a 2-second scan).
+5. `validationLevel: "strict"`: every write must pass.
+
+> **Common mistake:** going straight to strict/error: routine status updates on old orders fail with code 121.

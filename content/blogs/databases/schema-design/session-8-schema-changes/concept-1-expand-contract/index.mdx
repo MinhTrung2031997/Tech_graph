@@ -1,0 +1,334 @@
+---
+title: "Concept 1: Expand and contract"
+description: "A rename takes milliseconds and breaks every running copy of the old code: column \"total_vnd\" does not exist in PostgreSQL, Unknown column in MySQL. Expand/contract replaces one breaking change with several compatible ones: add the new column, write both, backfill, switch reads, then drop the old. The backfill is where the risk sits: one UPDATE of 1,000,000 orders made a single-row update wait 3.4 s in PostgreSQL and 6.1 s in MySQL; batches of 10,000 kept it at 5–19 ms for about 20% more total time. MongoDB carries both shapes with a schema_version field."
+type: "concept"
+tags: ["schema-design", "migrations", "expand-contract", "backfill", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/sql-altertable.html"
+  - "https://www.postgresql.org/docs/17/plpgsql-transactions.html"
+  - "https://dev.mysql.com/doc/refman/8.4/en/commit.html"
+  - "https://www.mongodb.com/docs/manual/data-modeling/design-patterns/data-versioning/schema-versioning/"
+---
+
+<Tldr>
+During a deploy, old and new versions of the application run side by side, so every schema change must work with **both**. A rename is fast and still breaks the old code at once: after `RENAME COLUMN total_vnd TO total_minor`, the old query failed with `column "total_vnd" does not exist` (PostgreSQL) and `ERROR 1054 … Unknown column 'total_vnd'` (MySQL). **Expand/contract** splits the change into compatible steps: **expand** (add `total_minor` and `currency`, nullable or with a constant default: milliseconds), **dual write** (a trigger or the application keeps old and new columns equal), **backfill** existing rows, **switch reads**, and only when no old code is left, **contract** (enforce NOT NULL, drop the old column). The backfill is the dangerous step. One `UPDATE` of 1,000,000 orders held every row lock until it committed: an unrelated single-row update **waited 3.4 s** in PostgreSQL and **6.1 s** in MySQL (medians of 3). In batches of 10,000 with a commit after each, the same update took **5–19 ms**, and the backfill took about 20% longer in total (5.3 s vs 4.4 s; 8.5 s vs 7.1 s). MongoDB has no schema to change: documents carry a `schema_version`, readers accept both shapes, and a 1,000,000-document `updateMany` never blocked other writers (worst probe 22 ms) but is not atomic either.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Breaking change | A change that the currently deployed code cannot work with (rename, drop, type change, new NOT NULL without default) |
+| Expand | Add new structures alongside the old ones; nothing existing changes meaning |
+| Dual write | Every write updates both old and new structures, by trigger or by application code |
+| Backfill | Copy existing data into the new structure |
+| Contract | Remove the old structure once no reader or writer uses it |
+| **✓ Compatible** / **✗ Broken** | Old and new code both keep working / one of them fails |
+
+The lab migration: orders were VND only (`total_vnd`). Thai marketplaces need baht, so the order gets `total_minor` (amount in minor units) and `currency`. The table is `orders` with 1,000,000 rows (98 MB in PostgreSQL); seed in the [lab](/blogs/databases/schema-design/session-8-schema-changes/lab).
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: replacing total_vnd with total_minor + currency"
+  height={300}
+  nodes={[
+    { id: 'old', label: 'Old app version', sub: 'reads total_vnd', x: 20, y: 20, w: 190 },
+    { id: 'tbl', label: 'orders', sub: '1,000,000 rows', x: 290, y: 20, w: 200 },
+    { id: 'new', label: 'New app version', sub: 'reads total_minor', x: 570, y: 20, w: 210 },
+    { id: 'broken', label: '✗ Broken', sub: 'column missing', x: 20, y: 200, w: 190 },
+    { id: 'wait', label: 'Row update waits', sub: 'backfill holds locks', x: 270, y: 200, w: 180 },
+    { id: 'ok', label: '✓ Compatible', sub: 'both versions work', x: 530, y: 200, w: 180 },
+  ]}
+  edges={[
+    { id: 'old-tbl', from: 'old', to: 'tbl', label: 'SQL' },
+    { id: 'new-tbl', from: 'new', to: 'tbl', label: 'SQL' },
+    { id: 'old-broken', from: 'old', to: 'broken' },
+    { id: 'tbl-wait', from: 'tbl', to: 'wait' },
+    { id: 'tbl-ok', from: 'tbl', to: 'ok' },
+  ]}
+  cases={[
+    {
+      title: 'Big bang: rename',
+      path: 'RENAME COLUMN ✓ (ms) → old app SELECT total_vnd ✗ column does not exist',
+      summary: 'The DDL is instant; the outage lasts until every old instance is gone.',
+      steps: [
+        {
+          title: 'Rename while the old version runs',
+          note: 'ERROR: column "total_vnd" does not exist. Every request from an old instance fails until the deploy finishes; a rollback of the code is now broken too.',
+          code: "ALTER TABLE orders RENAME COLUMN total_vnd TO total_minor;\nSELECT total_vnd FROM orders WHERE id = 5;   -- old code",
+          active: ['old', 'tbl', 'broken'],
+          edges: ['old-tbl', 'old-broken'],
+          subs: { broken: 'column does not exist' },
+        },
+      ],
+    },
+    {
+      title: 'Expand and dual write',
+      path: 'ADD COLUMN currency DEFAULT, total_minor NULL ✓ → trigger copies between columns → old and new inserts ✓',
+      summary: 'Nothing the old code uses has changed.',
+      steps: [
+        {
+          title: 'Expand',
+          note: 'Both columns are metadata-only additions (constant default, nullable): 145 ms here, most of it waiting for the lock (Concept 2 measures 2–4 ms). total_vnd loses NOT NULL (8 ms, metadata only) so new code may omit it.',
+          code: "ALTER TABLE orders ADD COLUMN currency char(3) NOT NULL DEFAULT 'VND',\n                   ADD COLUMN total_minor bigint;\nALTER TABLE orders ALTER COLUMN total_vnd DROP NOT NULL;",
+          active: ['tbl'],
+          edges: [],
+          subs: { tbl: '+2 columns, no rewrite' },
+        },
+        {
+          title: 'Dual write by trigger',
+          note: 'Old code inserted total_vnd = 150,000: the row got total_minor 150,000, VND. New code inserted only total_minor = 99,000, VND: the trigger filled total_vnd with 99,000. Both versions see consistent data.',
+          code: "CREATE FUNCTION orders_sync_total() RETURNS trigger LANGUAGE plpgsql AS $$\nBEGIN\n  IF NEW.total_minor IS NULL THEN\n    NEW.total_minor := NEW.total_vnd;                      -- old writer\n  ELSIF NEW.currency = 'VND' AND (TG_OP = 'INSERT' OR NEW.total_minor IS DISTINCT FROM OLD.total_minor) THEN\n    NEW.total_vnd := NEW.total_minor;                      -- new writer\n  END IF;\n  RETURN NEW;\nEND $$;\nCREATE TRIGGER orders_sync_total BEFORE INSERT OR UPDATE ON orders\n  FOR EACH ROW EXECUTE FUNCTION orders_sync_total();",
+          active: ['old', 'new', 'tbl', 'ok'],
+          edges: ['old-tbl', 'new-tbl', 'tbl-ok'],
+          subs: { ok: '150,000 / 99,000 synced' },
+        },
+      ],
+    },
+    {
+      title: 'Backfill in one statement',
+      path: 'UPDATE 1,000,000 rows (one transaction) → order 5 updated by a user ✗ waits 3.4 s (median)',
+      summary: 'Every row the backfill touched stays locked until it commits.',
+      steps: [
+        {
+          title: 'One UPDATE',
+          note: 'Backfill 3,831 / 6,086 / 4,387 ms. A user\'s update of order 5, issued 1 s in, waited 2,828 / 4,973 / 3,411 ms: the backfill had already locked row 5 and kept the lock until its commit.',
+          code: 'UPDATE orders SET total_minor = total_vnd WHERE total_minor IS NULL;',
+          active: ['tbl', 'wait'],
+          edges: ['tbl-wait'],
+          subs: { wait: 'order 5: 3.4 s' },
+        },
+      ],
+    },
+    {
+      title: 'Backfill in batches',
+      path: '100 batches of 10,000 ids, COMMIT after each → order 5 update ✓ 5–19 ms',
+      summary: 'Locks live for one batch; total time grows a little.',
+      steps: [
+        {
+          title: 'Batched DO block',
+          note: 'PostgreSQL 11+ allows COMMIT inside a DO block run outside a transaction. Backfill 6,875 / 5,311 / 4,701 ms (median 5,311 vs 4,387 one-shot); order 5 updated in 13 / 5 / 19 ms. The table still grew from 98 MB to 200 MB in both cases: without VACUUM between batches, the old row versions cannot be reused.',
+          code: "DO $$ DECLARE lo bigint := 0; BEGIN\n  WHILE lo < 1000000 LOOP\n    UPDATE orders SET total_minor = total_vnd\n    WHERE id > lo AND id <= lo + 10000 AND total_minor IS NULL;\n    COMMIT;                -- releases this batch's row locks\n    lo := lo + 10000;\n  END LOOP; END $$;",
+          active: ['old', 'new', 'tbl', 'ok'],
+          edges: ['old-tbl', 'new-tbl', 'tbl-ok'],
+          subs: { ok: 'order 5: 5–19 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Contract',
+      path: 'all instances on the new version → CHECK NOT VALID ✓ → VALIDATE ✓ → SET NOT NULL ✓ → DROP trigger, DROP COLUMN total_vnd ✓',
+      summary: 'Only after no old code is left; each step is short or non-blocking.',
+      steps: [
+        {
+          title: 'Enforce and drop',
+          note: 'CHECK NOT VALID 13 ms, VALIDATE 1,291 ms (reads the table without blocking writes, Concept 2), SET NOT NULL 9 ms (uses the validated check), DROP COLUMN 10 ms. DROP COLUMN only hides the column; the space comes back as rows are rewritten.',
+          code: "ALTER TABLE orders ADD CONSTRAINT total_minor_nn CHECK (total_minor IS NOT NULL) NOT VALID;\nALTER TABLE orders VALIDATE CONSTRAINT total_minor_nn;\nALTER TABLE orders ALTER COLUMN total_minor SET NOT NULL;\nDROP TRIGGER orders_sync_total ON orders;\nALTER TABLE orders DROP COLUMN total_vnd;",
+          active: ['new', 'tbl', 'ok'],
+          edges: ['new-tbl', 'tbl-ok'],
+          subs: { old: 'retired' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MySQL InnoDB
+
+<Flow
+  title="MySQL: the same migration"
+  height={300}
+  nodes={[
+    { id: 'old', label: 'Old app version', sub: 'reads total_vnd', x: 20, y: 20, w: 190 },
+    { id: 'tbl', label: 'orders (InnoDB)', sub: '1,000,000 rows', x: 290, y: 20, w: 200 },
+    { id: 'new', label: 'New app version', sub: 'reads total_minor', x: 570, y: 20, w: 210 },
+    { id: 'broken', label: '✗ Broken', sub: 'ERROR 1054', x: 20, y: 200, w: 190 },
+    { id: 'wait', label: 'Row update waits', sub: 'backfill holds locks', x: 270, y: 200, w: 180 },
+    { id: 'ok', label: '✓ Compatible', sub: 'both versions work', x: 530, y: 200, w: 180 },
+  ]}
+  edges={[
+    { id: 'old-tbl', from: 'old', to: 'tbl', label: 'SQL' },
+    { id: 'new-tbl', from: 'new', to: 'tbl', label: 'SQL' },
+    { id: 'old-broken', from: 'old', to: 'broken' },
+    { id: 'tbl-wait', from: 'tbl', to: 'wait' },
+    { id: 'tbl-ok', from: 'tbl', to: 'ok' },
+  ]}
+  cases={[
+    {
+      title: 'Big bang: rename',
+      path: 'RENAME COLUMN ✓ → old SELECT ✗ ERROR 1054 Unknown column',
+      summary: 'Same failure as PostgreSQL.',
+      steps: [
+        {
+          title: 'Rename',
+          note: "ERROR 1054 (42S22): Unknown column 'total_vnd' in 'field list'.",
+          code: "ALTER TABLE orders RENAME COLUMN total_vnd TO total_minor;\nSELECT total_vnd FROM orders WHERE id = 5;",
+          active: ['old', 'tbl', 'broken'],
+          edges: ['old-tbl', 'old-broken'],
+          subs: { broken: 'Unknown column' },
+        },
+      ],
+    },
+    {
+      title: 'Expand',
+      path: 'ADD COLUMN currency DEFAULT, total_minor NULL, ALGORITHM=INSTANT ✓',
+      summary: 'Instant: only the data dictionary changes.',
+      steps: [
+        {
+          title: 'Instant add',
+          note: 'Both columns in one INSTANT ALTER (Concept 2: 7 ms). Dual writes use the same idea as PostgreSQL, with BEFORE INSERT and BEFORE UPDATE triggers or application code.',
+          code: "ALTER TABLE orders ADD COLUMN currency CHAR(3) NOT NULL DEFAULT 'VND',\n                   ADD COLUMN total_minor BIGINT NULL, ALGORITHM=INSTANT;",
+          active: ['old', 'new', 'tbl', 'ok'],
+          edges: ['old-tbl', 'new-tbl', 'tbl-ok'],
+          subs: { tbl: '+2 columns, instant' },
+        },
+      ],
+    },
+    {
+      title: 'Backfill in one statement',
+      path: 'UPDATE 1,000,000 rows → order 5 update ✗ waits 6.1 s (median)',
+      summary: 'InnoDB row locks are held to commit, exactly like PostgreSQL.',
+      steps: [
+        {
+          title: 'One UPDATE',
+          note: 'Backfill 7,510 / 7,100 / 6,550 ms; the update of order 5 issued 1 s in waited 6,539 / 6,084 / 5,536 ms. Waits longer than innodb_lock_wait_timeout (50 s by default) fail with ERROR 1205 instead.',
+          code: 'UPDATE orders SET total_minor = total_vnd WHERE total_minor IS NULL;',
+          active: ['tbl', 'wait'],
+          edges: ['tbl-wait'],
+          subs: { wait: 'order 5: 6.1 s' },
+        },
+      ],
+    },
+    {
+      title: 'Backfill in batches',
+      path: 'procedure: 100 batches of 10,000 ids, COMMIT each → order 5 update ✓ 5–11 ms',
+      summary: 'About 20% slower in total, invisible to users.',
+      steps: [
+        {
+          title: 'Stored procedure loop',
+          note: 'Backfill 8,484 / 8,715 / 8,423 ms (median 8,484 vs 7,100); order 5 updated in 11 / 5 / 8 ms.',
+          code: "CREATE PROCEDURE backfill_total_minor(IN batch INT)\nBEGIN\n  DECLARE lo BIGINT DEFAULT 0;\n  WHILE lo < 1000000 DO\n    UPDATE orders SET total_minor = total_vnd\n    WHERE id > lo AND id <= lo + batch AND total_minor IS NULL;\n    COMMIT;\n    SET lo = lo + batch;\n  END WHILE;\nEND",
+          active: ['old', 'new', 'tbl', 'ok'],
+          edges: ['old-tbl', 'new-tbl', 'tbl-ok'],
+          subs: { ok: 'order 5: 5–11 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB: schema versioning
+
+<Flow
+  title="MongoDB: two document shapes during the migration"
+  height={300}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'reads both shapes', x: 20, y: 20, w: 190 },
+    { id: 'coll', label: 'orders', sub: 'v1 and v2 documents', x: 290, y: 20, w: 200 },
+    { id: 'job', label: 'Backfill job', sub: 'updateMany to v2', x: 570, y: 20, w: 210 },
+    { id: 'v1', label: 'v1 document', sub: '{ total_vnd }', x: 240, y: 200, w: 180 },
+    { id: 'v2', label: '✓ v2 document', sub: '{ total, schema_version: 2 }', x: 460, y: 200, w: 210 },
+  ]}
+  edges={[
+    { id: 'app-coll', from: 'app', to: 'coll', label: 'read' },
+    { id: 'job-coll', from: 'job', to: 'coll', label: 'update' },
+    { id: 'coll-v1', from: 'coll', to: 'v1' },
+    { id: 'coll-v2', from: 'coll', to: 'v2' },
+  ]}
+  cases={[
+    {
+      title: 'Readers accept both shapes',
+      path: 'findOne → v1 { total_vnd } or v2 { total: { amount, currency } } → orderTotal() normalises ✓',
+      summary: 'The schema change lives in the reader until the data is migrated.',
+      steps: [
+        {
+          title: 'Read either version',
+          note: 'Order 8 (v1) and order 9 (migrated to v2 on its last write) both come back as { amount, currency }: 57,000 and 58,000 VND. New orders are written as v2.',
+          code: "function orderTotal(o) {\n  return o.schema_version === 2 ? o.total : { amount: o.total_vnd, currency: 'VND' };\n}",
+          active: ['app', 'coll', 'v1', 'v2'],
+          edges: ['app-coll', 'coll-v1', 'coll-v2'],
+          subs: { v1: 'order 8: 57,000' },
+        },
+      ],
+    },
+    {
+      title: 'Backfill with updateMany',
+      path: 'updateMany 999,999 documents (pipeline $set + $unset) ✓ → concurrent single updates ✓ max 22 ms',
+      summary: 'No long locks, and no atomicity: a crash leaves a mix of v1 and v2.',
+      steps: [
+        {
+          title: 'One updateMany, and in batches',
+          note: 'One updateMany: 5,838 and 14,186 ms (two runs on a busy server). Batches of 10,000 _ids: 7,572 and 10,327 ms. Ten single-document updates issued during each run took 1–22 ms (one-shot) and 1–29 ms (batched): updateMany updates documents one by one and yields, so it never blocks other writers. It is also not one transaction; readers must keep handling v1 until a count says zero remain.',
+          code: "const toV2 = [{ $set: { total: { amount: '$total_vnd', currency: 'VND' }, schema_version: 2 } },\n              { $unset: 'total_vnd' }];\ndb.orders.updateMany({ schema_version: { $exists: false } }, toV2);",
+          active: ['job', 'coll', 'v2'],
+          edges: ['job-coll', 'coll-v2'],
+          subs: { v2: 'all 999,999 + new' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Comparison
+
+| | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Rename, old code | ✗ column does not exist | ✗ ERROR 1054 | field silently missing (null) |
+| Expand | metadata-only ADD COLUMN | `ALGORITHM=INSTANT` | nothing to change |
+| Dual write | trigger or application | trigger or application | application writes v2 |
+| One-shot backfill, other writer waits | 3.4 s | 6.1 s | ✓ never (max 22 ms) |
+| Batched backfill, other writer waits | 5–19 ms | 5–11 ms | max 29 ms |
+| Batched total time vs one-shot | 5.3 s vs 4.4 s | 8.5 s vs 7.1 s | 7.6–10.3 s vs 5.8–14.2 s |
+
+## The sequence
+
+| Step | Deploy | Database change | Reversible? |
+|---|---|---|---|
+| 1 Expand | — | Add new column(s), nullable or constant default | Yes: drop them |
+| 2 Dual write | App v2 writes both (or trigger) | Optional trigger | Yes |
+| 3 Backfill | — | Batched UPDATE, throttled | Yes: old column untouched |
+| 4 Switch reads | App v3 reads new column | — | Yes: redeploy v2 |
+| 5 Contract | App v4 stops writing old column | NOT NULL, drop trigger, drop old column | **No**: data in the old column is gone |
+
+<Pitfall>
+MongoDB does not fail on a missing field; it returns nothing for it. An old service that reads `total_vnd` from a v2 document gets `undefined`, which becomes 0 in arithmetic or NaN in a report, without an error. In SQL the rename at least fails loudly. When the database cannot refuse old code, the reader-side version switch (and a `$jsonSchema` validator, Concept 4) is the only guard.
+</Pitfall>
+
+## Real-world scenario: the Thai baht column
+
+The marketplace team ships the THB change as one migration: rename `total_vnd` to `total_minor`, add `currency`, deploy. The rolling deploy takes 9 minutes. For those minutes, half the order-sync workers (old version) fail every query; Shopee webhooks retry, Lazada's do not, and 1,400 Lazada orders never arrive. A one-statement backfill run at the same time holds row locks on every order for 40 seconds, and checkout times out.
+
+| Fix | Effect |
+|---|---|
+| Expand first (new columns), contract a week later | Old and new workers run side by side |
+| Trigger keeps `total_vnd` and `total_minor` equal | Old readers stay correct during the switch |
+| Backfill in batches of 10,000, with a pause between | Checkout updates wait milliseconds |
+| Contract only after logs show no old reader | Rollback stays possible until the last step |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Transactions Session 8, Concept 3](/blogs/databases/transactions/session-8-when-transactions-hurt/concept-3-big-transactions) | Why one huge UPDATE hurts locks, undo and replicas |
+| [Session 5, Concept 2](/blogs/databases/schema-design/session-5-orders-and-money/concept-2-money-types) | Minor units and currencies for VND and THB |
+| Concept 4 | Why even a millisecond ALTER can stall the site |
+
+## Key takeaways
+
+1. Old and new code run at the same time during every deploy; each schema step must work with both.
+2. Expand (add), dual write, backfill, switch reads, contract (drop): only the last step is irreversible.
+3. A one-statement backfill holds every row lock to commit (users waited 3.4 s / 6.1 s); batches with commits cut that to milliseconds at about 20% more total time.
+4. Batching does not prevent PostgreSQL table growth by itself; VACUUM must run between batches.
+5. MongoDB migrations live in the reader (`schema_version`) and in non-atomic `updateMany` backfills.
+
+## Check questions
+
+1. Why does a rename that takes milliseconds still cause an outage?
+2. Why did the user's update of order 5 wait during the one-shot backfill but not during the batched one?
+3. The batched PostgreSQL backfill still doubled the table to 200 MB. Why, and how would you avoid it?
+4. Which step of expand/contract cannot be rolled back, and what must you check before it?
+5. Why must a MongoDB reader keep handling v1 documents even after the backfill script finished without errors?
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-8-schema-changes/concept-1-expand-contract/answers">Worked answers to Q1–Q5</DeepDive>

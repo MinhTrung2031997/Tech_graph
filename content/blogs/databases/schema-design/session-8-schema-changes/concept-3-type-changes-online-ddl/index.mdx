@@ -1,0 +1,289 @@
+---
+title: "Concept 3: Type changes and MySQL online DDL"
+description: "Changing a column's type usually rewrites the table. On 1,000,000 orders, PostgreSQL's int to bigint rewrote the table and its indexes in 794 ms (best of 3) while a primary-key SELECT waited up to 713 ms; widening varchar or switching to text took 3–6 ms without a rewrite, narrowing back to varchar(20) took 1,146 ms. MySQL refused INSTANT and INPLACE for INT to BIGINT; COPY took 2.8–10 s and made an INSERT wait until it finished (up to 9.3 s), while an INPLACE rebuild with LOCK=NONE let inserts through in 14–56 ms. VARCHAR(60) widened in 6 ms; VARCHAR(64) needed COPY because utf8mb4 crossed 255 bytes. MongoDB changes types document by document."
+type: "concept"
+tags: ["schema-design", "migrations", "online-ddl", "type-change", "postgresql", "mysql", "mongodb"]
+status: "draft"
+sources:
+  - "https://www.postgresql.org/docs/17/sql-altertable.html#SQL-ALTERTABLE-NOTES"
+  - "https://dev.mysql.com/doc/refman/8.4/en/innodb-online-ddl-operations.html#online-ddl-column-operations"
+  - "https://dev.mysql.com/doc/refman/8.4/en/alter-table.html"
+  - "https://www.mongodb.com/docs/manual/reference/operator/aggregation/toLong/"
+---
+
+<Tldr>
+A type change is safe without a rewrite only when the stored bytes stay valid as they are: widening `varchar(20)` to `varchar(50)` or to `text` took **3–6 ms** in PostgreSQL with the same file. Everything else rewrites: `int → bigint` on 1,000,000 orders took **794 ms** (best of 3, table and both indexes rebuilt) under ACCESS EXCLUSIVE, and a primary-key SELECT issued during it **waited 713 ms**; `text → varchar(20)` took **1,146 ms**. MySQL names the algorithm: `INT → BIGINT` was refused with `ALGORITHM=INSTANT` ("Need to rebuild the table to change column type") and `ALGORITHM=INPLACE` ("Cannot change column type INPLACE. Try ALGORITHM=COPY."). **COPY** took 2.8 s on a quiet server and 9–10 s on a busy one; reads went through, but an INSERT **waited until the copy finished** (2.4 s, 9.3 s, 8.7 s). An **INPLACE** rebuild with `LOCK=NONE` (here a NULL/NOT NULL change, 4.9–5.9 s) let inserts through in **14–56 ms**. Widening `VARCHAR(20) → VARCHAR(60)` was INPLACE metadata (6 ms), but `VARCHAR(64)` needed COPY: in utf8mb4, 64 characters can exceed 255 bytes, so the length prefix grows from 1 to 2 bytes. For any rewrite of a large table, the safe route is expand/contract: a new column, a batched backfill, a switch. MongoDB has no column type: an `int → long` conversion is a document-by-document update (1,000,000 in 6.3 s in batches), and equality queries matched both types meanwhile.
+</Tldr>
+
+## Terms
+
+| Term | Meaning |
+|---|---|
+| Binary-coercible change | New type reads the existing bytes unchanged (PostgreSQL `varchar(n)` → larger `n` or `text`) |
+| `ALGORITHM=INSTANT` | Dictionary only |
+| `ALGORITHM=INPLACE` | InnoDB changes or rebuilds the table itself; with `LOCK=NONE`, concurrent writes are logged and applied at the end |
+| `ALGORITHM=COPY` | MySQL builds a new table row by row; concurrent writes are blocked (`LOCK=SHARED`) |
+| ACCESS EXCLUSIVE | PostgreSQL's strongest table lock; even SELECT waits |
+| **✓ No rewrite** / **✗ Rewrite** | Existing rows stay / every row is copied |
+
+Measurements on the lab's 1,000,000-row `orders` with an index on `shop_id`; best of 3 unless noted. Several MySQL runs overlapped with other users' load on the shared server, which is why COPY varied from 2.8 to 10 s.
+
+## PostgreSQL
+
+<Flow
+  title="PostgreSQL: ALTER COLUMN TYPE on 1,000,000 orders"
+  height={300}
+  nodes={[
+    { id: 'mig', label: 'Migration', sub: 'ALTER COLUMN TYPE', x: 20, y: 20, w: 190 },
+    { id: 'cat', label: 'Catalog', sub: 'column type', x: 290, y: 20, w: 200 },
+    { id: 'heap', label: 'orders + indexes', sub: 'PK, orders_shop_id', x: 570, y: 20, w: 210 },
+    { id: 'meta', label: '✓ No rewrite', sub: 'same file', x: 240, y: 200, w: 180 },
+    { id: 'rw', label: '✗ Rewrite', sub: 'new file + indexes', x: 460, y: 200, w: 180 },
+    { id: 'wait', label: 'SELECT waits', sub: 'ACCESS EXCLUSIVE', x: 660, y: 200, w: 130 },
+  ]}
+  edges={[
+    { id: 'mig-cat', from: 'mig', to: 'cat', label: 'DDL' },
+    { id: 'cat-heap', from: 'cat', to: 'heap', label: 'rows' },
+    { id: 'cat-meta', from: 'cat', to: 'meta' },
+    { id: 'heap-rw', from: 'heap', to: 'rw' },
+    { id: 'heap-wait', from: 'heap', to: 'wait' },
+  ]}
+  cases={[
+    {
+      title: 'Widening a string',
+      path: 'varchar(20) → varchar(50) ✓ 4.1 ms; varchar(50) → text ✓ 2.9 ms; same filenode',
+      summary: 'Every existing value is already valid for the new type.',
+      steps: [
+        {
+          title: 'Binary-coercible',
+          note: 'varchar(20) → varchar(50): 5.8 / 6.0 / 4.1 ms; varchar(50) → text: 6.1 / 4.3 / 2.9 ms. pg_relation_filenode unchanged: only the catalog changed.',
+          code: 'ALTER TABLE orders ALTER COLUMN status TYPE varchar(50);\nALTER TABLE orders ALTER COLUMN status TYPE text;',
+          active: ['mig', 'cat', 'meta'],
+          edges: ['mig-cat', 'cat-meta'],
+          subs: { meta: '3–6 ms' },
+        },
+      ],
+    },
+    {
+      title: 'int to bigint',
+      path: 'ALTER COLUMN shop_id TYPE bigint → every row re-encoded → ✗ rewrite 794 ms + index rebuild → SELECT by id waits 713 ms',
+      summary: 'Different storage size means a new copy of every row.',
+      steps: [
+        {
+          title: 'The rewrite',
+          note: 'int → bigint: 794 / 872 / 1,068 ms; bigint → int: 608 / 1,083 / 950 ms. New filenode each time. Both indexes are rebuilt, the one on shop_id because its keys change, the primary key because row addresses change.',
+          code: 'ALTER TABLE orders ALTER COLUMN shop_id TYPE bigint;',
+          active: ['mig', 'cat', 'heap', 'rw'],
+          edges: ['mig-cat', 'cat-heap', 'heap-rw'],
+          subs: { rw: '794 ms, new filenode' },
+        },
+        {
+          title: 'Everyone waits',
+          note: 'A SELECT status FROM orders WHERE id = 5 started 0.3 s into the ALTER took 713 ms (ALTER 1,032 ms) and 430 ms (ALTER 770 ms) in two runs. On a 100 GB table, the same wait is the length of the outage.',
+          code: "SELECT status FROM orders WHERE id = 5;   -- during the ALTER",
+          active: ['heap', 'wait'],
+          edges: ['heap-wait'],
+          subs: { wait: '713 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Narrowing a string',
+      path: 'text → varchar(20) → every value must be checked and the column re-typed → ✗ rewrite 1,146 ms',
+      summary: 'Narrowing is never free.',
+      steps: [
+        {
+          title: 'Check and rewrite',
+          note: '1,919 / 1,146 / 1,181 ms, new filenode each time. A value longer than 20 characters would make the ALTER fail after doing most of the work.',
+          code: 'ALTER TABLE orders ALTER COLUMN status TYPE varchar(20);',
+          active: ['mig', 'cat', 'heap', 'rw'],
+          edges: ['mig-cat', 'cat-heap', 'heap-rw'],
+          subs: { rw: '1,146 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MySQL InnoDB: INSTANT, INPLACE, COPY
+
+Name the algorithm (and `LOCK=NONE` where you expect writes to continue) in every production ALTER: MySQL then fails immediately instead of silently choosing a blocking one.
+
+<Flow
+  title="MySQL: which algorithm a type change gets"
+  height={300}
+  nodes={[
+    { id: 'mig', label: 'Migration', sub: 'MODIFY column', x: 20, y: 20, w: 190 },
+    { id: 'dd', label: 'Algorithm check', sub: 'INSTANT, INPLACE, COPY', x: 290, y: 20, w: 200 },
+    { id: 'tbl', label: 'orders', sub: '1,000,000 rows', x: 570, y: 20, w: 210 },
+    { id: 'meta', label: '✓ Metadata', sub: 'INPLACE, ms', x: 240, y: 200, w: 180 },
+    { id: 'online', label: '✓ Online rebuild', sub: 'INPLACE LOCK=NONE', x: 460, y: 200, w: 180 },
+    { id: 'block', label: '✗ Writes wait', sub: 'COPY', x: 660, y: 200, w: 130 },
+  ]}
+  edges={[
+    { id: 'mig-dd', from: 'mig', to: 'dd', label: 'DDL' },
+    { id: 'dd-tbl', from: 'dd', to: 'tbl', label: 'rows' },
+    { id: 'dd-meta', from: 'dd', to: 'meta' },
+    { id: 'tbl-online', from: 'tbl', to: 'online' },
+    { id: 'tbl-block', from: 'tbl', to: 'block' },
+  ]}
+  cases={[
+    {
+      title: 'INT to BIGINT',
+      path: 'INSTANT ✗ 1846 → INPLACE ✗ 1846 → COPY ✓ 2.8–10 s → INSERT during the copy waits 2.4–9.3 s',
+      summary: 'Only COPY can change a column type, and COPY blocks writes.',
+      steps: [
+        {
+          title: 'Refused twice',
+          note: 'INSTANT: ERROR 1846 (0A000): ALGORITHM=INSTANT is not supported. Reason: Need to rebuild the table to change column type. Try ALGORITHM=COPY/INPLACE. INPLACE: ERROR 1846: … Reason: Cannot change column type INPLACE. Try ALGORITHM=COPY.',
+          code: 'ALTER TABLE orders MODIFY shop_id BIGINT NOT NULL, ALGORITHM=INSTANT;\nALTER TABLE orders MODIFY shop_id BIGINT NOT NULL, ALGORITHM=INPLACE;',
+          active: ['mig', 'dd'],
+          edges: ['mig-dd'],
+          subs: { dd: 'ERROR 1846 twice' },
+        },
+        {
+          title: 'COPY',
+          note: 'Best 2,788 ms (6,056 / 4,608 / 2,788 on a busy server, 9–10 s in the concurrency runs). During it, a SELECT by id returned in 0–13 ms, but an INSERT waited 2,434 ms (ALTER 3,092 ms), 9,320 ms (ALTER 10,093 ms) and 8,747 ms (ALTER 9,387 ms): writes wait for the whole copy.',
+          code: "ALTER TABLE orders MODIFY shop_id BIGINT NOT NULL, ALGORITHM=COPY;\n-- other session: INSERT INTO orders (...) VALUES (...);   -- waits",
+          active: ['mig', 'dd', 'tbl', 'block'],
+          edges: ['mig-dd', 'dd-tbl', 'tbl-block'],
+          subs: { block: 'INSERT 2.4–9.3 s' },
+        },
+      ],
+    },
+    {
+      title: 'Online rebuild',
+      path: 'MODIFY … NULL / NOT NULL, ALGORITHM=INPLACE, LOCK=NONE → rebuild 4.9–5.9 s → INSERT ✓ 14–56 ms',
+      summary: 'INPLACE rebuilds while logging concurrent changes, so writes continue.',
+      steps: [
+        {
+          title: 'Writes during a rebuild',
+          note: 'Four rebuilds of 4,898–5,932 ms; an INSERT issued 0.7 s in took 14, 20, 56 and 17 ms. A brief exclusive metadata lock is still needed at the start and end (Concept 4).',
+          code: "ALTER TABLE orders MODIFY channel VARCHAR(10) NOT NULL DEFAULT 'app', ALGORITHM=INPLACE, LOCK=NONE;",
+          active: ['mig', 'dd', 'tbl', 'online'],
+          edges: ['mig-dd', 'dd-tbl', 'tbl-online'],
+          subs: { online: 'INSERT 14–56 ms' },
+        },
+      ],
+    },
+    {
+      title: 'VARCHAR length and the 255-byte boundary',
+      path: 'VARCHAR(20) → VARCHAR(60) INPLACE ✓ 6 ms; → VARCHAR(64) INPLACE ✗ (256 bytes); 60 → 20 COPY 2.7 s',
+      summary: 'In utf8mb4 a character can take 4 bytes; above 255 bytes the length prefix needs 2 bytes.',
+      steps: [
+        {
+          title: 'Widen within one length byte',
+          note: 'VARCHAR(20) → VARCHAR(60): 11 / 6 / 14 ms. 60 × 4 = 240 bytes, still a 1-byte length prefix, so no row changes.',
+          code: 'ALTER TABLE orders MODIFY status VARCHAR(60) NOT NULL, ALGORITHM=INPLACE;',
+          active: ['mig', 'dd', 'meta'],
+          edges: ['mig-dd', 'dd-meta'],
+          subs: { meta: '6 ms' },
+        },
+        {
+          title: 'Cross 255 bytes, or narrow',
+          note: 'VARCHAR(64) (256 bytes): ERROR 1846 … Cannot change column type INPLACE. Try ALGORITHM=COPY. Narrowing 60 → 20 is COPY only: 4,701 / 2,683 / 3,588 ms.',
+          code: 'ALTER TABLE orders MODIFY status VARCHAR(64) NOT NULL, ALGORITHM=INPLACE;   -- ERROR 1846\nALTER TABLE orders MODIFY status VARCHAR(20) NOT NULL, ALGORITHM=COPY;      -- 2,683 ms',
+          active: ['mig', 'dd', 'tbl', 'block'],
+          edges: ['mig-dd', 'dd-tbl', 'tbl-block'],
+          subs: { block: 'COPY 2.7 s' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## MongoDB
+
+<Flow
+  title="MongoDB: changing shop_id from int to long"
+  height={300}
+  nodes={[
+    { id: 'job', label: 'Conversion job', sub: 'batches of 10,000', x: 20, y: 20, w: 190 },
+    { id: 'coll', label: 'orders', sub: '1,000,000 documents', x: 290, y: 20, w: 200 },
+    { id: 'q', label: 'Readers', sub: '{ shop_id: 7 }', x: 570, y: 20, w: 210 },
+    { id: 'mixed', label: 'Mixed types', sub: 'int and long', x: 240, y: 200, w: 180 },
+    { id: 'ok', label: '✓ Query matches both', sub: 'numeric equality', x: 460, y: 200, w: 200 },
+  ]}
+  edges={[
+    { id: 'job-coll', from: 'job', to: 'coll', label: 'update' },
+    { id: 'q-coll', from: 'q', to: 'coll', label: 'find' },
+    { id: 'coll-mixed', from: 'coll', to: 'mixed' },
+    { id: 'coll-ok', from: 'coll', to: 'ok' },
+  ]}
+  cases={[
+    {
+      title: 'Convert in batches',
+      path: 'updateMany per 10,000 _ids with [{ $set: { shop_id: { $toLong: "$shop_id" } } }] → half done: 500,001 int, 500,000 long → { shop_id: 7 } ✓ matches 2,001',
+      summary: 'Each document changes type on its own; queries by value keep working.',
+      steps: [
+        {
+          title: 'Half way',
+          note: '500,000 documents converted in 3,760 ms; $type counts: int 500,001, long 500,000. db.orders.countDocuments({ shop_id: 7 }) returned 2,001 (both types), { shop_id: { $type: "int", $eq: 7 } } 1,001.',
+          code: "db.orders.updateMany({ _id: { $gt: lo, $lte: lo + 10000 }, shop_id: { $type: 'int' } },\n  [{ $set: { shop_id: { $toLong: '$shop_id' } } }])",
+          active: ['job', 'coll', 'mixed', 'q', 'ok'],
+          edges: ['job-coll', 'coll-mixed', 'q-coll', 'coll-ok'],
+          subs: { mixed: '500,001 int / 500,000 long' },
+        },
+        {
+          title: 'Finish',
+          note: 'The other 500,000 in 2,583 ms. What does break on mixed types: a $jsonSchema with bsonType "long" only, application code that compares BSON types, and drivers that map int and long to different language types.',
+          active: ['job', 'coll', 'ok'],
+          edges: ['job-coll', 'coll-ok'],
+          subs: { ok: 'all long' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Comparison
+
+| Change on 1,000,000 rows | PostgreSQL | MySQL | MongoDB |
+|---|---|---|---|
+| Widen a string | ✓ 3–6 ms, no rewrite | ✓ INPLACE 6 ms while within 255 bytes; COPY beyond | — |
+| Narrow a string | ✗ rewrite 1,146 ms | ✗ COPY 2.7 s | — |
+| int → bigint | ✗ rewrite 794 ms, reads blocked | ✗ COPY 2.8–10 s, writes blocked | per-document update, 6.3 s, nothing blocked |
+| Writes during a rebuild | blocked (ACCESS EXCLUSIVE) | blocked with COPY, allowed with INPLACE `LOCK=NONE` | allowed |
+| Safe route on a big table | new column + backfill + switch | same, or an online schema change tool (from the documentation: gh-ost, pt-online-schema-change) | mixed types until converted |
+
+<Pitfall>
+A PostgreSQL `ALTER COLUMN … TYPE` that rewrites holds ACCESS EXCLUSIVE for the whole copy, and it rewrites more often than people expect: any change that is not binary-coercible does, including `int → bigint` and `text → varchar(n)` in the lab; the documentation lists the exceptions. When in doubt, run the ALTER on a copy of the table and compare `pg_relation_filenode` before and after; for a large production table, use a new column with expand/contract (Concept 1) instead.
+</Pitfall>
+
+## Real-world scenario: the order id that ran out
+
+`order_items.order_id` was created as `int`. At 2,147,483,647 orders, inserts fail with `integer out of range`. The obvious fix, `ALTER COLUMN order_id TYPE bigint`, rewrites a 400 GB table under ACCESS EXCLUSIVE.
+
+| Step | Statement | Lock |
+|---|---|---|
+| 1 | `ADD COLUMN order_id_new bigint` | brief |
+| 2 | Trigger copies `order_id` to `order_id_new` on insert and update | brief |
+| 3 | Batched backfill, then index `CONCURRENTLY` | row locks per batch |
+| 4 | `CHECK (order_id_new IS NOT NULL) NOT VALID` + `VALIDATE` | weak |
+| 5 | In one short transaction: drop old FK and column, rename `order_id_new` → `order_id`, add FK `NOT VALID`, then `VALIDATE` | ACCESS EXCLUSIVE for milliseconds |
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 6, Concept 3](/blogs/databases/schema-design/session-6-keys-and-identifiers/concept-3-id-types) | Choosing bigint (or another id type) up front avoids this migration |
+| [Indexing Session 8, Concept 3](/blogs/databases/indexing/session-8-when-indexes-hurt/concept-3-concurrently-locking) | Building the replacement index without blocking writes |
+| Concept 4 | Even an online ALTER needs a moment of exclusive lock |
+
+## Key takeaways
+
+1. Only binary-coercible changes avoid a rewrite: widening varchar or switching to text in PostgreSQL (3–6 ms).
+2. `int → bigint` rewrites the table and its indexes; PostgreSQL blocks reads meanwhile, MySQL COPY blocks writes.
+3. MySQL refuses INSTANT and INPLACE for type changes; name the algorithm so the ALTER fails fast instead of choosing COPY.
+4. In utf8mb4, VARCHAR widening stays INPLACE only up to 255 bytes (63 characters).
+5. For large tables, change types with expand/contract; in MongoDB, convert per document and accept mixed types meanwhile.
+
+## Check questions
+
+1. Why was `varchar(20) → text` instant while `text → varchar(20)` rewrote the table?
+2. During `int → bigint` in PostgreSQL, why did a SELECT by primary key wait, when it does not even read `shop_id`?
+3. Why did MySQL allow `VARCHAR(60)` INPLACE but not `VARCHAR(64)`?
+4. What is the difference for concurrent writers between MySQL COPY and INPLACE with `LOCK=NONE`, in the lab's numbers?
+5. Plan the `order_items.order_id` int → bigint change on a 400 GB PostgreSQL table, and say which step takes ACCESS EXCLUSIVE.
+
+<DeepDive label="ANSWERS" href="/blogs/databases/schema-design/session-8-schema-changes/concept-3-type-changes-online-ddl/answers">Worked answers to Q1–Q5</DeepDive>
