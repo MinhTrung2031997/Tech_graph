@@ -1,0 +1,197 @@
+---
+title: "Lab and session quiz: Retention, compaction and replay"
+description: "On the single-node Kafka from Session 1: fill a size-limited topic and time the retention check, watch a quiet topic's active segment expire, compact 20,000 stock updates down to 100, delete keys with tombstones, replay a consumer group to a timestamp, and let retention delete a group's committed offset."
+type: "how-to"
+tags: ["kafka", "retention", "compaction", "replay", "lab"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#compaction"
+  - "https://kafka.apache.org/documentation/#basic_ops_consumer_group"
+---
+
+<Tldr>
+This session runs on the single-node broker `mq-kafka` from [Session 1's lab](/blogs/message-queues/kafka/session-1-the-log/lab) (host port 9092, CLI inside the container on `localhost:29092`). Two exercises wait for the broker's 5-minute retention check, so start Exercise 1 first and do Exercise 2 and 3 while it runs. Node scripts go in the `mq-lab` folder from Session 1. Times in the lab output are UTC.
+</Tldr>
+
+## Helpers
+
+`k1.sh` runs a Kafka CLI tool inside the container:
+
+```bash
+#!/bin/bash
+# Run a Kafka CLI tool in the single-node lab container. Usage: k1.sh <tool> args...
+T=$1; shift
+docker exec mq-kafka /opt/kafka/bin/$T.sh --bootstrap-server localhost:29092 "$@"
+```
+
+`bulk.mjs` writes many messages fast, optionally with keys `sku-0`, `sku-1`, … in rotation:
+
+```js
+// Produce <count> messages of <size> bytes as fast as possible (batched), keys sku-0..sku-(<keys>-1) round robin.
+// Usage: node bulk.mjs <topic> <count> <size> [keys]   keys=0 means no key
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+const [topic, count, size, keys = '0'] = process.argv.slice(2);
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: ['localhost:9092'], logLevel: KafkaJS.logLevel.NOTHING } });
+const producer = kafka.producer({ kafkaJS: { acks: -1 } });
+await producer.connect();
+const pad = 'x'.repeat(Math.max(0, Number(size) - 40));      // pad the JSON to about <size> bytes
+const t0 = Date.now(); const N = Number(count), K = Number(keys);
+for (let i = 0; i < N; i += 500) {
+  const msgs = [];
+  for (let j = i; j < Math.min(N, i + 500); j++) {
+    msgs.push({ key: K ? `sku-${j % K}` : null, value: JSON.stringify({ n: j, at: Date.now(), p: pad }) });
+  }
+  await producer.send({ topic, messages: msgs });
+}
+console.log(`${N} x ${size} B to ${topic} in ${Date.now() - t0} ms`);
+await producer.disconnect();
+```
+
+`tombstone.mjs` writes `null` values for `sku-0` … `sku-(n-1)`:
+
+```js
+// Write tombstones (key with a null value) for sku-0..sku-(n-1). Usage: node tombstone.mjs <topic> <n>
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+const [topic, n] = process.argv.slice(2);
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: ['localhost:9092'], logLevel: KafkaJS.logLevel.NOTHING } });
+const p = kafka.producer(); await p.connect();
+await p.send({ topic, messages: Array.from({ length: Number(n) }, (_, i) => ({ key: `sku-${i}`, value: null })) });
+console.log(`${n} tombstones written`); await p.disconnect();
+```
+
+`consume.mjs` reads with a consumer group until the topic is quiet for 3 s and prints what it read per partition:
+
+```js
+// Consume a topic with a consumer group until idle for 3 s; print count and first/last offset per partition.
+// Usage: node consume.mjs <topic> <group> [reset=earliest|latest] [isolation=read_committed|read_uncommitted]
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+const [topic, group, reset = 'earliest', iso = 'read_uncommitted'] = process.argv.slice(2);
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: ['localhost:9092'], logLevel: KafkaJS.logLevel.NOTHING } });
+// fromBeginning maps to auto.offset.reset: used only when the group has no valid committed offset.
+const consumer = kafka.consumer({ kafkaJS: { groupId: group, fromBeginning: reset === 'earliest', readUncommitted: iso === 'read_uncommitted' } });
+await consumer.connect(); await consumer.subscribe({ topic });
+const seen = {}; let n = 0, last = Date.now();
+consumer.run({ eachMessage: async ({ partition, message }) => {
+  n++; last = Date.now(); const o = Number(message.offset);
+  seen[partition] ??= { first: o, last: o, count: 0 }; seen[partition].last = o; seen[partition].count++;
+} });
+const t0 = Date.now();
+while (Date.now() - last < 3000 || (n === 0 && Date.now() - t0 < 15000)) await new Promise(r => setTimeout(r, 200));
+console.log(JSON.stringify({ group, read: n, partitions: seen }));
+await consumer.disconnect();
+```
+
+`produce.mjs` from the [Session 4 lab](/blogs/message-queues/kafka/session-4-replication/lab) is used once, with `localhost:9092` as its last argument.
+
+## Exercise 1: size retention (Concept 1)
+
+**Predict:** 10 MB into a topic limited to 3 MB in 1 MB segments. When is data deleted, and how many segments remain?
+
+```bash
+sh k1.sh kafka-topics --create --topic events --partitions 1 --replication-factor 1 \
+  --config segment.bytes=1048576 --config retention.bytes=3145728
+node bulk.mjs events 10000 1000
+docker exec mq-kafka ls -l /tmp/kafka-logs/events-0/ | grep '\.log'
+# watch the segment files every few seconds for up to 7 minutes:
+for i in $(seq 200); do echo "$(date -u +%T) $(docker exec mq-kafka ls /tmp/kafka-logs/events-0/ | grep '\.log' | tr '\n' ' ')"; sleep 2; done | uniq -f1
+sh k1.sh kafka-get-offsets --topic events --time -2
+```
+
+Lab: 10 segments of 1,005,994 B; at **+287 s** six became `.log.deleted`, gone at **+347 s**; log start **6000**.
+
+## Exercise 2: time retention on a quiet topic (Concept 1)
+
+```bash
+sh k1.sh kafka-topics --create --topic clicks --partitions 1 --replication-factor 1 --config retention.ms=60000
+node bulk.mjs clicks 1000 500; date -u +%T
+# repeat for 5–10 minutes:
+docker exec mq-kafka ls /tmp/kafka-logs/clicks-0/ | grep '\.log'
+sh k1.sh kafka-get-offsets --topic clicks --time -2
+```
+
+**Predict** whether the messages disappear 60 s after the write. Lab: written 01:23:41; at the 01:26:36 check segment 0 became `.deleted` and a new empty `00000000000000001000.log` appeared.
+
+## Exercise 3: compaction and tombstones (Concepts 2 and 3)
+
+```bash
+sh k1.sh kafka-topics --create --topic stock-levels --partitions 1 --replication-factor 1 \
+  --config cleanup.policy=compact --config segment.bytes=1048576 \
+  --config min.cleanable.dirty.ratio=0.01 --config delete.retention.ms=10000
+node bulk.mjs stock-levels 20000 200 100
+sleep 60
+docker exec mq-kafka ls -l /tmp/kafka-logs/stock-levels-0/ | grep '\.log'
+docker exec mq-kafka grep -E 'Start size|End size|reduction' /opt/kafka/logs/log-cleaner.log
+sh k1.sh kafka-console-consumer --topic stock-levels --from-beginning --timeout-ms 5000 \
+  --formatter-property print.offset=true --formatter-property print.key=true > sl.txt; wc -l < sl.txt; head -3 sl.txt
+```
+
+**Predict** the record count and the first offset. Lab: `18,000 messages` → `100 messages`, 2,100 records, first `Offset:17900 sku-0`. Then the tombstones. Roll segments every 10 s, and use a record with a different key to close the segment:
+
+```bash
+sh k1.sh kafka-configs --alter --entity-type topics --entity-name stock-levels --add-config segment.ms=10000
+node tombstone.mjs stock-levels 10
+sleep 11; node produce.mjs 1 1 stock-levels - localhost:9092        # key order-0: rolls the segment
+sh k1.sh kafka-configs --alter --entity-type topics --entity-name stock-levels --add-config min.cleanable.dirty.ratio=0.001
+sleep 50; sh k1.sh kafka-console-consumer --topic stock-levels --from-beginning --timeout-ms 5000 \
+  --formatter-property print.key=true | grep -c null                 # tombstones still there?
+node produce.mjs 1 50 stock-levels - localhost:9092; sleep 11; node produce.mjs 1 1 stock-levels - localhost:9092
+sleep 40; sh k1.sh kafka-console-consumer --topic stock-levels --from-beginning --timeout-ms 5000 \
+  --formatter-property print.key=true | grep -c null
+```
+
+Lab: first pass 111 → 101 records with 10 nulls still present after 60 s; after new data, `151 messages` → `140 messages` and 0 nulls. Try also writing tombstones and then `node bulk.mjs stock-levels 100 200 100`: the new values supersede the tombstones.
+
+## Exercise 4: replay (Concept 4)
+
+```bash
+sh k1.sh kafka-topics --create --topic order-events --partitions 3 --replication-factor 1
+node bulk.mjs order-events 3000 300 30; date -u +%T; sleep 20
+node bulk.mjs order-events 3000 300 30; date -u +%T; sleep 20
+node bulk.mjs order-events 3000 300 30
+node consume.mjs order-events invoicer
+sh k1.sh kafka-consumer-groups --describe --group invoicer
+# a timestamp between the first two batches (use your printed times):
+sh k1.sh kafka-consumer-groups --group invoicer --reset-offsets --to-datetime 2026-11-29T01:24:12.000 --topic order-events --dry-run
+sh k1.sh kafka-consumer-groups --group invoicer --reset-offsets --to-datetime 2026-11-29T01:24:12.000 --topic order-events --execute
+node consume.mjs order-events invoicer
+sh k1.sh kafka-consumer-groups --group invoicer --reset-offsets --shift-by -100 --topic order-events --execute
+node consume.mjs order-events invoicer
+```
+
+Lab: 9,000 read; dry run 900 / 1100 / 1000; replay **6,000**; shift **300**. Try a reset while `sh k1.sh kafka-console-consumer --topic order-events --group invoicer --timeout-ms 25000` runs in another terminal: refused, `current state is Stable`.
+
+Finally the out-of-range case on `events` from Exercise 1:
+
+```bash
+for g in slow-earliest slow-latest; do
+  sh k1.sh kafka-consumer-groups --group $g --reset-offsets --to-offset 6500 --topic events --execute; done
+node bulk.mjs events 5000 1000
+# after the next retention check (up to 5 minutes):
+sh k1.sh kafka-get-offsets --topic events --time -2
+sh k1.sh kafka-consumer-groups --describe --group slow-earliest
+node consume.mjs events slow-earliest earliest
+node consume.mjs events slow-latest latest
+```
+
+**Predict** how many messages each group reads. Lab: log start 11000, LAG 8500, earliest **4,000** from 11000, latest **0**.
+
+## Reset
+
+```bash
+for t in events clicks stock-levels order-events; do sh k1.sh kafka-topics --delete --topic $t; done
+```
+
+## Session quiz
+
+1. Why can a 3 MB `retention.bytes` topic hold 10 MB for almost 5 minutes, and 4 MB afterwards?
+2. What does the 60 s between `.deleted` and the file disappearing protect?
+3. Why is a message's real lifetime longer than `retention.ms`, and by how much at most with the defaults?
+4. After compaction a reader saw 2,100 records for 100 keys. Explain both numbers.
+5. Why are offsets not renumbered after compaction, and what does that mean for "end − start" counts?
+6. Describe the two stages of deleting a key with a tombstone and what triggers each.
+7. Why did `--to-datetime` give three different offsets for one moment?
+8. A group's committed offset is below the log start. What do `earliest`, `latest` and `none` do?
+9. Which setting would you change so a 3-day consumer outage cannot miss deletes on a compacted topic?
+10. List three things to check before replaying a day of orders into an invoicing service.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-5-retention-and-compaction/lab/answers">Answers to the session quiz</DeepDive>

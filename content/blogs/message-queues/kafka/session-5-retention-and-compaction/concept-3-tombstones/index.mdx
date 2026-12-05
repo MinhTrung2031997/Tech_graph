@@ -1,0 +1,180 @@
+---
+title: "Concept 3: Tombstones delete a key"
+description: "To remove a key from a compacted topic you write a tombstone: the key with a null value. The cleaner first removes every older value of the key and keeps the tombstone, so that consumers learn about the delete; a later pass, after delete.retention.ms, removes the tombstone itself. In the lab the first pass took the topic from 111 to 101 records with the 10 tombstones still there; they disappeared only in a pass triggered by new data (151 to 140 records), and sku-0 to sku-9 were then gone entirely."
+type: "concept"
+tags: ["kafka", "log-compaction", "tombstones", "delete-retention", "gdpr"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#compaction"
+  - "https://kafka.apache.org/documentation/#topicconfigs_delete.retention.ms"
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-534%3A+Retain+tombstones+and+transaction+markers+for+approximately+delete.retention.ms+milliseconds"
+---
+
+<Tldr>
+Compaction keeps the latest value per key, so to **delete** a key you write a newer record whose value is `null`: a **tombstone**. Cleaning then happens in two stages. Stage 1: the cleaner removes every older value of the key but **keeps the tombstone**, because a consumer that has the old value cached must still read the delete. Stage 2: once the tombstone is older than `delete.retention.ms` (24 h by default, 10 s in the lab), a later cleaning pass removes it too. Measured on `stock-levels`: 10 tombstones (sku-0 … sku-9, offsets 20110–20119); pass 1 went from **111 to 101 records** and left all 10 tombstones; they were still there more than 60 s later, because nothing triggered another pass; after 51 new records and a segment roll, a pass went from **151 to 140 messages** and removed them. sku-0 … sku-9 then had no record at all. A first attempt failed for a different reason: the producer wrote fresh values for the same keys right after the tombstones, so the tombstones were simply superseded.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Tombstone | A record with a key and a `null` value. On a compacted topic it means "this key is deleted" |
+| `delete.retention.ms` | How long a tombstone is kept after the cleaner has processed it. Default 86,400,000 (24 h); 10,000 in the lab |
+| Deletion horizon | The time before which tombstones may be dropped; printed by the cleaner ("discarding tombstones prior to upper bound deletion horizon …") |
+| Superseded | A record with a newer record for the same key later in the log; compaction may remove it |
+| **✓ / ✗** | Kept / removed |
+
+## From value to tombstone to nothing
+
+<Flow
+  title="Deleting sku-0 … sku-9 from stock-levels (delete.retention.ms = 10 s)"
+  height={370}
+  nodes={[
+    { id: 'prod', label: 'Producer', sub: 'key + null value', x: 20, y: 20, w: 150 },
+    { id: 'cleaner', label: 'Log cleaner', sub: 'deletion horizon', x: 300, y: 20, w: 200 },
+    { id: 'reader', label: 'Consumer', sub: 'from the beginning', x: 600, y: 20, w: 180 },
+    { id: 'oldv', label: 'sku-0…9 values', sub: 'offsets 20010–20019', x: 20, y: 160, w: 180 },
+    { id: 'tomb', label: 'Tombstones', sub: 'offsets 20110–20119', x: 260, y: 160, w: 200 },
+    { id: 'other', label: 'Other keys', sub: 'sku-10 … sku-99', x: 520, y: 160, w: 180 },
+    { id: 'vgone', label: '✗ values removed', sub: 'superseded', x: 20, y: 300, w: 180 },
+    { id: 'tkept', label: '✓ tombstones kept', sub: 'readers see null', x: 260, y: 300, w: 200 },
+    { id: 'tgone', label: '✗ tombstones removed', sub: 'key gone entirely', x: 520, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'p-tomb', from: 'prod', to: 'tomb' },
+    { id: 'c-oldv', from: 'cleaner', to: 'oldv' },
+    { id: 'c-tomb', from: 'cleaner', to: 'tomb' },
+    { id: 'oldv-gone', from: 'oldv', to: 'vgone' },
+    { id: 'tomb-kept', from: 'tomb', to: 'tkept' },
+    { id: 'tomb-gone', from: 'tomb', to: 'tgone' },
+    { id: 'r-other', from: 'reader', to: 'other' },
+    { id: 'r-tomb', from: 'reader', to: 'tomb' },
+  ]}
+  cases={[
+    {
+      title: 'Writing the tombstones',
+      path: 'producer: 10 × (sku-N, null) ✓ → appended at 20110–20119 → a consumer reads "sku-0 null" ✓',
+      summary: 'A tombstone is an ordinary record that readers must handle.',
+      steps: [
+        {
+          title: 'Ten null values',
+          note: 'tombstone.mjs sends key sku-0 … sku-9 with value null. They land at offsets 20110–20119, after the current values of those keys at 20010–20019.',
+          code: "await p.send({ topic: 'stock-levels', messages: keys.map(k => ({ key: k, value: null })) })",
+          active: ['prod', 'tomb', 'oldv'],
+          edges: ['p-tomb'],
+        },
+        {
+          title: 'Consumers see the delete',
+          note: 'Before any cleaning, a reader from the beginning got 111 records, among them "Offset:20010 sku-0 {"n":0 …}" and later "Offset:20110 sku-0 null". An application keeping a map of SKU → stock must remove sku-0 when it reads the null.',
+          active: ['reader', 'tomb', 'other'],
+          edges: ['r-tomb', 'r-other'],
+        },
+      ],
+    },
+    {
+      title: 'Pass 1: old values go, tombstones stay',
+      path: 'dirty ratio 0.86% below 0.01 ✗ skipped → ratio set to 0.001 → pass: values 20010–20019 ✗ removed → tombstones ✓ kept → 101 records',
+      summary: 'The tombstone has to outlive the values it deletes.',
+      steps: [
+        {
+          title: 'Not cleaned at first',
+          note: 'The tombstone segment was 181 B against 20,977 clean bytes: a dirty ratio of 0.86%, below min.cleanable.dirty.ratio = 0.01. No pass ran (Concept 2). Lowering it to 0.001 made the partition eligible.',
+          code: 'kafka-configs.sh --alter --entity-type topics --entity-name stock-levels --add-config min.cleanable.dirty.ratio=0.001',
+          active: ['cleaner', 'tomb'],
+          edges: ['c-tomb'],
+          subs: { cleaner: 'ratio 0.001' },
+        },
+        {
+          title: 'The superseded values are removed',
+          note: 'The next pass built its offset map: sku-0 … sku-9 → 20110–20119 (the tombstones). The values at 20010–20019 are older, so they were dropped: 111 → 101 records.',
+          active: ['cleaner', 'oldv', 'vgone'],
+          edges: ['c-oldv', 'oldv-gone'],
+        },
+        {
+          title: 'The tombstones survive',
+          note: 'A tombstone is kept for delete.retention.ms after the pass that processed it (KIP-534). A reader still got "Offset:20110 sku-0 null" … "Offset:20119 sku-9 null". More than 60 s later, well past 10 s, all 10 were still there: no new pass had been triggered.',
+          active: ['tomb', 'tkept', 'reader'],
+          edges: ['tomb-kept', 'r-tomb'],
+          subs: { tkept: '✓ 10 kept after 60 s' },
+        },
+      ],
+    },
+    {
+      title: 'Pass 2: the tombstones go',
+      path: '51 new records + segment roll → dirty again → pass past the deletion horizon → tombstones ✗ removed → 140 records, no sku-0…9',
+      summary: 'Removing tombstones needs another pass, and a pass needs dirty data.',
+      steps: [
+        {
+          title: 'New data makes the partition dirty',
+          note: 'Fifty records with other keys, then one more 11 s later to roll the segment (segment.ms = 10 s). The cleaner then logged a pass: "Start size: 0.0 MB (151 messages) End size: 0.0 MB (140 messages)".',
+          active: ['other', 'cleaner'],
+          edges: ['r-other'],
+        },
+        {
+          title: 'sku-0 … sku-9 no longer exist',
+          note: 'The tombstones were older than the deletion horizon, so the pass dropped them (10 records, plus one superseded record of another key). A reader from the beginning got 141 records and 0 nulls; no record for sku-0 … sku-9 is left anywhere.',
+          active: ['tomb', 'tgone', 'reader'],
+          edges: ['tomb-gone'],
+          subs: { tgone: '✗ 0 nulls left' },
+        },
+      ],
+    },
+    {
+      title: 'A tombstone that was superseded',
+      path: 'tombstones at 20000–20009 → producer writes sku-0 … sku-99 again at 20010+ → tombstones ✗ superseded, keys alive',
+      summary: 'Last write wins, including after a delete.',
+      steps: [
+        {
+          title: 'Values written after the delete',
+          note: 'The first attempt wrote tombstones at 20000–20009 and then a batch of 100 records for sku-0 … sku-99 (to roll the segment). That batch gave sku-0 … sku-9 new values at 20010–20019: the tombstones were older, so compaction treated them as superseded. The keys were alive again.',
+          active: ['prod', 'oldv', 'tomb'],
+          edges: ['p-tomb'],
+          subs: { oldv: 'newer than tombstones' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Why tombstones are kept for a while
+
+| If the tombstone were removed at once | Consequence |
+|---|---|
+| A consumer was offline during the delete | On return it never reads the null and keeps sku-0 in its local state forever |
+| A new consumer is rebuilding state from offset 0 | Fine: neither the value nor the tombstone exists, sku-0 is simply absent |
+
+So `delete.retention.ms` must be longer than the longest time a consumer of the topic can be offline or behind. 24 h is the default; a consumer that is down over a long weekend would miss deletes.
+
+<Pitfall>
+"Deleted" in a compacted topic is a process, not an event. Old values survive until the cleaner runs (which depends on the dirty ratio), and the tombstone survives at least `delete.retention.ms` after that. If personal data must be gone by a deadline (a customer's right-to-erasure request, for example), set `max.compaction.lag.ms` so that compaction is forced within a bound, keep `delete.retention.ms` short enough, and remember copies outside Kafka: consumer state stores, backups, other topics.
+</Pitfall>
+
+## Real-world scenario: delisting a SKU
+
+A brand stops selling 120 SKUs. The catalogue service writes tombstones for them to the compacted `product-listings` topic. The Shopee and Lazada sync consumers read the nulls and call the marketplaces' delist APIs. The TikTok Shop connector was down for two days during a migration; when it comes back it starts from its committed offset. With `delete.retention.ms` at the default 24 h, a cleaning pass may already have removed the tombstones, so the connector never learns about the delete and the 120 SKUs stay listed on TikTok Shop. Fix: set `delete.retention.ms` above the longest outage you tolerate (7 days here), and alert when any consumer's lag time approaches it.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | How the cleaner decides what to keep |
+| Concept 4 | Consumers returning after a long absence |
+
+## Key takeaways
+
+1. A tombstone (key, `null`) deletes a key from a compacted topic; readers must treat null as "remove".
+2. The first pass removes older values and keeps the tombstone so that lagging consumers still see the delete.
+3. A later pass removes the tombstone after `delete.retention.ms`, but only when something makes the partition dirty again.
+4. A value written after the tombstone revives the key: last write wins.
+5. Set `delete.retention.ms` longer than any consumer can be offline.
+
+## Check questions
+
+1. Why did the first cleaning pass keep the 10 tombstones?
+2. More than 60 s passed with `delete.retention.ms = 10 s` and the tombstones were still there. Why?
+3. Why did the very first attempt not delete sku-0 … sku-9?
+4. A consumer was offline for 3 days; `delete.retention.ms` is 24 h. What might it never learn?
+5. What must a consumer of a compacted topic do when it reads a record with a null value?
+6. Which two settings would you use to bound how long a deleted customer record can remain on Kafka's disks?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-5-retention-and-compaction/concept-3-tombstones/answers">Worked answers to Q1–Q6</DeepDive>
