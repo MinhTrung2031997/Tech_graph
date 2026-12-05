@@ -1,0 +1,72 @@
+---
+title: "Answers: BullMQ inherits Redis' asynchronous replication"
+description: "Worked answers to the Comparing Session 4 Concept 3 check questions."
+companion: "answers"
+tags: ["bullmq", "redis", "sentinel", "wait", "answers"]
+status: "draft"
+sources:
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/replication/"
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/"
+  - "https://redis.io/docs/latest/commands/wait/"
+---
+
+<Tldr>
+Redis acknowledges a write when the primary has applied it and copies it afterwards. A failover keeps what the promoted replica had received. WAIT makes the client wait for copies but does not change which replica Sentinel promotes, and it cannot succeed when no replica exists.
+</Tldr>
+
+## Q1. Why the plain kill lost nothing
+
+**Question:** why did the plain `kill -9` lose 0 jobs when replication is asynchronous?
+
+Asynchronous means "after the reply", not "much later". On a local network the replica receives each command within about a millisecond. At the kill, its offset (13,949,122) was even reported at or beyond the last offset the primary had shown, so every job whose `add()` had resolved was already copied. The loss window equals the replica's lag at the moment of the crash: here about zero.
+
+> **Common mistake:** concluding from a clean test that asynchronous replication is safe. The same setup lost 5,875 jobs when the replica was 3 s behind.
+
+## Q2. Bytes per job in the stream
+
+**Question:** compute roughly how many bytes of replication stream one job took from the offsets 24,543,123 and 13,626,052 and the 6,020 jobs acknowledged in the pause. What else is in that stream?
+
+(24,543,123 − 13,626,052) / 6,020 ≈ 10,917,071 / 6,020 ≈ **1,813 bytes per job**.
+
+The job's data is 1,024 bytes. The rest is the Lua script's effects replicated as commands: the job hash fields (name, data, opts, timestamp), the `LPUSH` to the wait list, the `XADD` to the events stream, the id counter `INCR`, the marker `ZADD`, plus the RESP protocol framing. The estimate is rough because a few more adds were in flight around the snapshots.
+
+> **Common mistake:** sizing a replication backlog by payload size. Every job writes several keys, so the stream is about 1.8 times the payload here.
+
+## Q3. Why Sentinel promoted a stale replica
+
+**Question:** Kafka's controller would not have elected a replica that was 3 s behind if acks=all had been used. Why did Sentinel promote redis2 anyway?
+
+Kafka's acks=all ties acknowledgements to the ISR, so any ISR member has everything acknowledged. Redis has no such link: the primary does not track which writes each replica has acknowledged for the purpose of promotion, and Sentinel's rule is "promote the best reachable replica" (by priority, then replication offset). redis2 was the only replica, so it was promoted with what it had. With `add()` the client had been told "accepted" for writes redis2 never received.
+
+> **Common mistake:** assuming Sentinel waits for the replica to catch up. The primary is dead; there is nothing left to catch up from.
+
+## Q4. WAIT after the failover
+
+**Question:** with WAIT 1, why could the producer acknowledge nothing after the failover, even though redis2 was healthy?
+
+`WAIT 1` asks for **one replica** to confirm the connection's writes. After the failover redis2 was the primary and redis1 was dead, so the primary had **zero** replicas. WAIT returned 0 after each 1 s timeout (21 times in that run). Nothing could be acknowledged until redis1 was restarted and resynchronised as a replica.
+
+> **Common mistake:** expecting WAIT to degrade gracefully. It reports how many copies exist; when the answer is 0, deciding what to do is your code's job.
+
+## Q5. Where to call WAIT
+
+**Question:** where would you call WAIT in a BullMQ producer, and why must it be on the same connection as the adds?
+
+After `queue.add()` (or after a batch of adds), and before you tell anyone the job is accepted (before answering the webhook, before committing the order row as "queued"). WAIT covers **the writes made on the connection that calls it**, so it must use the queue's own client: `const client = await queue.backend.client; await client.wait(1, 1000)` in BullMQ 6. A separate connection would wait for its own (no) writes and return at once.
+
+> **Common mistake:** calling WAIT on a fresh `new IORedis()` connection. It returns immediately and proves nothing about the jobs.
+
+## Q6. Finding lost jobs without WAIT
+
+**Question:** design a check that finds orders whose job was lost in a failover, without WAIT.
+
+Use the database that owns the orders as the source of truth:
+
+1. When an order is paid, write `label_status = 'queued'` and `queued_at` in the same transaction as the order update.
+2. Enqueue the job with `jobId = order_id` (duplicates collapse).
+3. The worker sets `label_status = 'done'` when it finishes.
+4. A periodic sweep re-enqueues every order with `label_status = 'queued'` and `queued_at` older than N minutes. `getJob(order_id)` returning nothing confirms the job is gone; if it still exists, skip it.
+
+This catches failover loss, eviction, manual deletes and bugs alike, and needs no change to Redis.
+
+> **Common mistake:** relying on BullMQ's failed set to find losses. A job lost in a failover never fails; it simply no longer exists.

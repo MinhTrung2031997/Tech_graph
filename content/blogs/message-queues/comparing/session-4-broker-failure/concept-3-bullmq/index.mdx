@@ -1,0 +1,216 @@
+---
+title: "Concept 3: BullMQ inherits Redis' asynchronous replication"
+description: "Redis primary + replica + 3 Sentinels, jobs added through Sentinel at 2,000 per second, the primary killed. Sentinel promoted the replica and add() calls failed over after 6.7–7.3 s. With the replica caught up, 0 acknowledged jobs were lost; with the replica 3 s behind, 5,875 and 5,951 jobs whose add() had resolved were missing on the new primary. Acknowledging only after WAIT 1 lost 0, but after the failover no replica was left and nothing could be acknowledged at all."
+type: "concept"
+tags: ["bullmq", "redis", "sentinel", "replication", "wait", "failover"]
+status: "draft"
+sources:
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/replication/"
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/"
+  - "https://redis.io/docs/latest/commands/wait/"
+  - "https://docs.bullmq.io/guide/connections"
+  - "https://github.com/redis/ioredis#sentinel"
+---
+
+<Tldr>
+BullMQ keeps every job in Redis, and a Redis replica copies the primary **asynchronously**: `queue.add()` resolves as soon as the **primary** has run the Lua script, before any replica has the job. **Sentinel** watches the primary and promotes the replica when it is gone. Measured with 1 KB order jobs at 2,000 per second through Sentinel (`down-after-milliseconds 5000`): after `kill -9` of the primary, adds failed over in **6.7–7.3 s** (5 s to agree the primary is down, about 1 s to promote). With the replica up to date, **0** acknowledged jobs were lost. With the replica **3 s behind** (paused, then the primary killed) the new primary was missing **5,875 and 5,951** jobs whose `add()` had already resolved: its replication offset was about 10.9 MB behind the old primary's. Calling **`WAIT 1 1000`** before treating a job as accepted lost **0**, but it cannot succeed without a replica: during the lag and after the failover (no replica left) it timed out every second and **nothing more was acknowledged**.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Primary / replica | The Redis that takes writes / a Redis that copies the primary's command stream |
+| Replication offset | Bytes of the replication stream: `master_repl_offset` on the primary, the replica's acknowledged offset in `INFO replication` |
+| Asynchronous replication | The primary answers the client first and streams the write to the replica afterwards |
+| Sentinel | A separate process that monitors the primary; with a quorum of Sentinels agreeing (2 of 3 here) one of them promotes a replica |
+| sdown / odown | Subjectively down (one Sentinel stopped getting replies for 5 s) / objectively down (a quorum agrees) |
+| `WAIT n timeout` | Blocks the connection until n replicas acknowledged all its earlier writes, or the timeout; returns how many did |
+| Acknowledged | Here: `add()` resolved (BullMQ's default), or `add()` resolved **and** `WAIT 1 1000` returned 1 |
+| **✓ / ✗** | Happens / does not happen |
+
+The test: primary `redis1`, replica `redis2`, three Sentinels, all on a private Docker network; BullMQ connects through Sentinel (ioredis `sentinels` + `natMap`). 20 jobs every 10 ms for 4 s, then the failure, then 25 s more. Old primary restarted, then every acknowledged job id was looked up on the new primary (`EXISTS bull:<queue>:<id>`). A fresh Redis set for every run.
+
+| Scenario | Acknowledged → missing | Longest stretch without an ack |
+|---|---|---|
+| Primary `kill -9`, ack = `add()` | 58,400 / 59,860 → **0** | **7.3 s / 6.7 s** |
+| Replica paused 3 s, then primary killed, ack = `add()` | 64,480 / 64,680 → **5,875 / 5,951** | 7.3 s |
+| Same, ack = `add()` + `WAIT 1 1000` | 8,120 / 8,140 → **0** | no ack after the pause began (21 WAIT timeouts) |
+| Primary `kill -9`, ack = `add()` + `WAIT 1 1000` | 8,180 → **0** | no ack after the kill (18 WAIT timeouts) |
+
+Sentinel's log for one failover (`down-after-milliseconds 5000`, quorum 2):
+
+```text
+06:17:46.836 # +sdown master mymaster 10.77.0.31 6379
+06:17:46.915 # +odown master mymaster 10.77.0.31 6379 #quorum 2/2
+06:17:47.985 # +promoted-slave slave 10.77.0.32:6379 10.77.0.32 6379 @ mymaster 10.77.0.31 6379
+06:17:48.033 # +failover-end master mymaster 10.77.0.31 6379
+06:17:48.033 # +switch-master mymaster 10.77.0.31 6379 10.77.0.32 6379
+```
+
+## The primary dies
+
+<Flow
+  title="BullMQ on Redis: the primary fails"
+  height={330}
+  nodes={[
+    { id: 'prod', label: 'Producer', sub: 'queue.add()', x: 20, y: 20, w: 150 },
+    { id: 'ackOk', label: '✓ acked', sub: '—', x: 20, y: 140, w: 105 },
+    { id: 'ackNo', label: '✗ no ack', sub: '—', x: 135, y: 140, w: 105 },
+    { id: 'p', label: 'Redis 1 (primary)', sub: 'bull:orders:wait', x: 250, y: 20, w: 180 },
+    { id: 'r', label: 'Redis 2 (replica)', sub: 'copy, async', x: 520, y: 20, w: 170 },
+    { id: 'sen', label: 'Sentinels x3', sub: 'quorum 2, 5 s', x: 250, y: 260, w: 180 },
+    { id: 'lost', label: 'Acked, gone', sub: '—', x: 20, y: 260, w: 150 },
+  ]}
+  edges={[
+    { id: 'prod-p', from: 'prod', to: 'p', label: 'add' },
+    { id: 'p-r', from: 'p', to: 'r', label: 'replicate' },
+    { id: 'p-sen', from: 'p', to: 'sen', label: 'PING' },
+    { id: 'sen-r', from: 'sen', to: 'r', label: 'promote' },
+    { id: 'prod-ackOk', from: 'prod', to: 'ackOk', quiet: true },
+    { id: 'prod-ackNo', from: 'prod', to: 'ackNo', quiet: true },
+    { id: 'sen-lost', from: 'sen', to: 'lost', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Primary killed, replica caught up (ack = add)',
+      path: 'redis 1 ✗ killed → sentinels ✓ odown after 5 s → redis 2 promoted ✓ → client reconnects via Sentinel → 0 lost, about 7 s without acks',
+      summary: 'Asynchronous replication, but the replica was only milliseconds behind.',
+      subs: { p: 'offset 13,846,036', r: 'offset 13,949,122' },
+      steps: [
+        {
+          title: 'Adds go to the primary',
+          note: 'Each add() is one Lua script on redis1: job hash, wait list, events. It resolves when the primary has run it; the replica receives the same commands a moment later.',
+          active: ['prod', 'p', 'r', 'ackOk'],
+          edges: ['prod-p', 'p-r', 'prod-ackOk'],
+        },
+        {
+          title: 'The primary is killed',
+          note: 'Adds start failing and are retried by ioredis. Sentinels stop getting PING replies from redis1.',
+          active: ['p', 'sen', 'prod', 'ackNo'],
+          edges: ['p-sen', 'prod-ackNo'],
+          subs: { p: '✗ dead', ackNo: 'retrying' },
+        },
+        {
+          title: 'Down for 5 s, then a vote',
+          note: 'Each Sentinel marks redis1 sdown after down-after-milliseconds (5,000); 0.1 s later 2 of 3 agree (odown) and one Sentinel promotes redis2 about 1 s after that.',
+          active: ['sen', 'r'],
+          edges: ['sen-r'],
+          subs: { sen: '+odown, +switch', r: 'primary' },
+        },
+        {
+          title: 'The client follows',
+          note: 'ioredis asks a Sentinel for the new primary and reconnects; the queued adds succeed. Longest stretch without an ack: 7.3 s and 6.7 s. Every acknowledged job was on redis2: 0 lost.',
+          active: ['prod', 'r', 'ackOk'],
+          edges: ['prod-ackOk'],
+          subs: { prod: 'now to redis 2', ackOk: '0 lost' },
+        },
+      ],
+    },
+    {
+      title: 'Replica 3 s behind (ack = add)',
+      path: 'redis 2 ✗ paused → add() ✓ acked by the primary alone → redis 1 killed → redis 2 promoted ✓ → 5,875 acked jobs ✗ missing',
+      summary: 'add() resolving does not mean a second copy exists.',
+      subs: { p: 'offset 13,938,946', r: 'offset 13,938,946' },
+      steps: [
+        {
+          title: 'The replica stops reading',
+          note: 'docker pause freezes redis2. The primary keeps its replication link open and buffers the stream; nothing tells the producer.',
+          active: ['p', 'r'],
+          edges: ['p-r'],
+          subs: { r: '✗ paused' },
+        },
+        {
+          title: '3 s of adds, one copy each',
+          note: 'add() keeps resolving: 6,020 jobs were acknowledged during the pause. At the kill the primary was at offset 24,543,123; the replica had acknowledged 13,626,052, about 10.9 MB behind.',
+          active: ['prod', 'p', 'ackOk'],
+          edges: ['prod-p', 'prod-ackOk'],
+          subs: { p: 'offset 24,543,123', r: '✗ at 13,626,052', ackOk: '6,020 in 3 s' },
+        },
+        {
+          title: 'Primary killed, stale replica promoted',
+          note: 'redis2 resumes, Sentinel finds redis1 down and promotes redis2 with what it has. Redis has no rule like Kafka\'s ISR or Raft\'s majority: any reachable replica can be promoted.',
+          active: ['p', 'sen', 'r'],
+          edges: ['p-sen', 'sen-r'],
+          subs: { p: '✗ dead', r: 'primary, stale' },
+        },
+        {
+          title: 'The missing jobs',
+          note: 'Checking every acknowledged id on the new primary: 5,875 missing (ORD-00008325 to ORD-00014199); second run 5,951. Workers will never see them, and nothing reports an error.',
+          active: ['sen', 'lost'],
+          edges: ['sen-lost'],
+          subs: { lost: '5,875 acked' },
+        },
+      ],
+    },
+    {
+      title: 'Replica 3 s behind (ack = add + WAIT 1)',
+      path: 'redis 2 paused → WAIT ✗ 0 replicas in 1 s → not acked → redis 1 killed → redis 2 promoted → WAIT ✗ no replica left → 0 lost, no acks',
+      summary: 'Safe, and therefore stuck while there is no second copy.',
+      subs: { p: 'offset 13,990,928', r: 'offset 13,990,928' },
+      steps: [
+        {
+          title: 'WAIT before acknowledging',
+          note: 'After each batch of 20 adds the producer runs WAIT 1 1000 on the same connection. While redis2 copies normally it returns 1 within a millisecond or two, and the batch counts as accepted.',
+          active: ['prod', 'p', 'r', 'ackOk'],
+          edges: ['prod-p', 'p-r', 'prod-ackOk'],
+        },
+        {
+          title: 'The replica is paused: WAIT times out',
+          note: 'WAIT returns 0 after 1 s each time. The producer treats those batches as not accepted (it would retry them; the job ids make retries safe). 0 acknowledgements during the pause.',
+          active: ['prod', 'p', 'r', 'ackNo'],
+          edges: ['prod-p', 'prod-ackNo'],
+          subs: { r: '✗ paused', ackNo: 'WAIT = 0' },
+        },
+        {
+          title: 'Failover, and still no replica',
+          note: 'redis2 is promoted. It has no replica (redis1 is dead), so every WAIT returns 0: 21 timeouts in this run, 18 in the kill-only run. 0 acknowledged jobs lost; 420 jobs written but never acknowledged were all on redis2 anyway.',
+          active: ['sen', 'r', 'prod', 'ackNo'],
+          edges: ['sen-r', 'prod-ackNo'],
+          subs: { r: 'primary, 0 replicas', ackNo: '21 timeouts' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+- **BullMQ's acknowledgement is "the primary has it".** A primary crash with an up-to-date replica lost nothing here; one with a lagging replica lost every job added during the lag: 5,875 in 3 s.
+- **Replica lag is usually milliseconds**, which is why the plain kill lost 0. It grows when the replica is slow (disk, CPU, a big `KEYS` or `SAVE`, a network blip); then the window of loss grows with it.
+- **`WAIT` makes an acknowledgement mean "2 copies"**, but Redis still promotes whatever replica it has, and with no replica WAIT can never succeed. It is the same trade as Kafka's min.insync.replicas=2: durability bought with availability. BullMQ has no option for it; you call WAIT yourself on the queue's connection (`await queue.backend.client` in BullMQ 6).
+- **`min-replicas-to-write`** (from the documentation) makes the primary refuse writes when fewer replicas are connected and recent; it limits the loss window to roughly `min-replicas-max-lag` seconds but does not close it.
+- **The old primary comes back as a primary.** Restarted, redis1 reported `role:master` with its own data until Sentinel reconfigured it as a replica. Connect through Sentinel, never to a fixed host.
+- **Process crash vs machine crash:** with AOF `appendfsync everysec` a killed Redis process loses nothing that reached the OS; a machine crash can lose up to the last second. That is the BullMQ course's Session 6; this session is about replication.
+
+## Real-world scenario: Lazada label generation during a Redis failover
+
+A BullMQ queue `labels` gets one job per paid Lazada order; workers call the shipping API to create the label. During 11.11 the Redis primary's host dies while the replica is 2 s behind because a backup job is saturating its disk. Measured behaviour: about 7 s of failed adds (the order service retries), then the new primary is missing every job added in the replica's 2 s of lag: about 4,000 labels never created, with no error anywhere. Mitigations, in order of cost: an outbox in the order database that re-enqueues orders without a label after N minutes (catches every loss); `WAIT 1` for jobs that must not be lost; keeping the replica healthy and monitoring `master_repl_offset` minus the replica's offset.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Kafka refuses to elect a replica outside the ISR (unclean election is off); Redis promotes any replica |
+| Concept 2 | RabbitMQ quorum queues confirm only after a majority has the message |
+| Concept 4 | The three side by side |
+| [BullMQ course, Session 6](/blogs/message-queues/bullmq/session-6-redis-underneath/lab) | AOF, eviction and replication underneath BullMQ |
+
+## Key takeaways
+
+1. Redis replication is asynchronous: `add()` resolving means one copy, on the primary.
+2. With a 3 s replica lag, a failover lost 5,875 acknowledged jobs; with no lag, 0.
+3. Sentinel took 6.7–7.3 s from kill to working adds with `down-after-milliseconds 5000`.
+4. `WAIT 1` closes the loss window and stops acknowledgements whenever no replica is caught up.
+5. Always connect through Sentinel; a restarted old primary briefly still calls itself primary.
+
+## Check questions
+
+1. Why did the plain `kill -9` lose 0 jobs when replication is asynchronous?
+2. Compute roughly how many bytes of replication stream one job took from the offsets 24,543,123 and 13,626,052 and the 6,020 jobs acknowledged in the pause. What else is in that stream?
+3. Kafka's controller would not have elected a replica that was 3 s behind if acks=all had been used. Why did Sentinel promote redis2 anyway?
+4. With WAIT 1, why could the producer acknowledge nothing after the failover, even though redis2 was healthy?
+5. Where would you call WAIT in a BullMQ producer, and why must it be on the same connection as the adds?
+6. Design a check that finds orders whose job was lost in a failover, without WAIT.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-4-broker-failure/concept-3-bullmq/answers">Worked answers to Q1–Q6</DeepDive>
