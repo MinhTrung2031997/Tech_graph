@@ -1,0 +1,311 @@
+---
+title: "Concept 3: When the leader dies"
+description: "When a partition leader dies, the controller elects a new leader from the ISR, and the old leader later truncates its log to match. With acks=1, 200 messages acknowledged by a leader whose followers had not fetched them were all lost: the new leader started at offset 24536 and the old leader logged 'Truncating to offset 24536' on return. The same failure with acks=all lost none: the producer waited 13.4 s and resent to the new leader. A hard kill paused writes for 13.1 s, a docker stop with a 60 s grace period for 1.1 s."
+type: "concept"
+tags: ["kafka", "failover", "leader-election", "leader-epoch", "data-loss"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#design_replicatedlog"
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-101+-+Alter+Replication+Protocol+to+use+Leader+Epoch+rather+than+High+Watermark+for+Truncation"
+  - "https://kafka.apache.org/documentation/#basic_ops_restarting"
+  - "https://kafka.apache.org/documentation/#brokerconfigs_controlled.shutdown.enable"
+---
+
+<Tldr>
+When a leader dies, the controller picks a new leader from the **ISR** and bumps the partition's **leader epoch**. The new leader's log becomes the truth. Anything the old leader had appended beyond it is **truncated** when the old leader comes back as a follower. So the question is only: was an acknowledged message on the new leader? With `acks=1` it might not be. Measured: followers paused, **200** `acks=1` messages acknowledged in 182 ms, leader killed: the new leader's log ended at **24536**, all 200 were gone, and the old leader logged `Truncating to offset 24536` when it restarted. With `acks=all` in the same failure, **0** were lost: the first send waited **13.4 s** and the client resent it to the new leader. How you stop a broker matters too: **13.1 s** of unavailability for `docker kill`, **10.3 s** for `docker stop` (killed after its 10 s grace period), **1.1 s** for `docker stop -t 60` (a completed controlled shutdown).
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Leader election | The controller picks the first live replica from the ISR (in `Replicas` order) as the new leader |
+| Leader epoch | A counter per partition, increased at every leader change. Each replica records in `leader-epoch-checkpoint` the first offset written in each epoch |
+| Truncation | A replica that rejoins asks the leader where its last epoch ended and cuts its log there |
+| Controlled shutdown | On SIGTERM, a broker asks the controller to move its leaderships away before it stops |
+| Acknowledged loss | A message the producer was told succeeded, absent from the log afterwards |
+| **✓ / ✗** | Survived / lost, refused or killed |
+
+The checkpoint file of partition 2 on broker 1 after this concept's tests (epoch, first offset of that epoch):
+
+```text
+$ docker exec mq-broker1 cat /tmp/kafka-logs/orders-2/leader-epoch-checkpoint
+0
+9
+0 0
+1 24536
+3 24736
+5 24936
+…
+```
+
+Epoch 1 starts at **24536**: that is where broker 2 took over after the `acks=1` test, and every replica's log must agree that epoch 0 ended there.
+
+## acks=1: the leader acknowledges alone, then dies
+
+<Flow
+  title="acks=1: 200 acknowledged messages that only the leader had"
+  height={370}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'acks=1', x: 20, y: 20, w: 150 },
+    { id: 'b1', label: 'Broker 1 · leader', sub: 'LEO 24536', x: 260, y: 20, w: 200 },
+    { id: 'ctrl', label: 'Controller', sub: 'ISR 1,2,3', x: 560, y: 20, w: 200 },
+    { id: 's1', label: 'Offsets 0–24535', sub: 'on all three', x: 20, y: 150, w: 180 },
+    { id: 's2', label: 'Offsets 24536–24735', sub: 'only on broker 1', x: 260, y: 150, w: 200 },
+    { id: 'b2', label: 'Broker 2', sub: 'LEO 24536', x: 500, y: 150, w: 140 },
+    { id: 'b3', label: 'Broker 3', sub: 'LEO 24536', x: 660, y: 150, w: 120 },
+    { id: 'lost', label: '✗ 200 acked lost', sub: 'truncated', x: 260, y: 290, w: 200 },
+    { id: 'newl', label: '✓ new leader', sub: 'epoch 1 from 24536', x: 500, y: 290, w: 200 },
+  ]}
+  edges={[
+    { id: 'p-b1', from: 'producer', to: 'b1', label: 'acks=1' },
+    { id: 'b1-s1', from: 'b1', to: 's1' },
+    { id: 'b1-s2', from: 'b1', to: 's2' },
+    { id: 'b1-b2', from: 'b1', to: 'b2', label: 'fetch' },
+    { id: 'c-b2', from: 'ctrl', to: 'b2', label: 'elect' },
+    { id: 'c-b3', from: 'ctrl', to: 'b3' },
+    { id: 's2-lost', from: 's2', to: 'lost' },
+    { id: 'b2-new', from: 'b2', to: 'newl' },
+    { id: 'b3-b2', from: 'b3', to: 'b2' },
+  ]}
+  cases={[
+    {
+      title: 'Leader killed with unreplicated, acknowledged messages',
+      path: 'leader appends 24536–24735 ✓ → producer ✓ 200 acked → followers ✗ paused → leader ✗ killed → broker 2 elected from ISR → 24536+ ✗ lost',
+      summary: 'acks=1 is a promise from one broker.',
+      subs: { b2: 'LEO 24536', b3: 'LEO 24536' },
+      steps: [
+        {
+          title: 'Followers stop fetching',
+          note: 'docker pause on brokers 2 and 3. They stay in the ISR for now: removing them needs the controller, and they cannot be fenced for 9 s.',
+          code: 'docker pause mq-broker2 mq-broker3',
+          active: ['b2', 'b3', 'ctrl'],
+          subs: { b2: '✗ paused', b3: '✗ paused' },
+        },
+        {
+          title: '200 acks=1 sends succeed',
+          note: 'The producer sends 200 messages to partition 2, one at a time, acks=1. The leader appends them at 24536–24735 and answers each one at once: 200/200 acknowledged in 182 ms. Offsets 0–24535 are on all three brokers; the new 200 only on broker 1.',
+          active: ['producer', 'b1', 's1', 's2'],
+          edges: ['p-b1', 'b1-s1', 'b1-s2'],
+          subs: { b1: 'LEO 24736', producer: '✓ 200 acked' },
+        },
+        {
+          title: 'The leader is killed, a follower is elected',
+          note: 'docker kill mq-broker1, then docker unpause the others. Brokers 2 and 3 restore the controller quorum, broker 1 is fenced, and broker 2, first live replica in the ISR, becomes leader with epoch 1. Its log ends at 24536. It took 14.6 s because the quorum itself had been down.',
+          code: 'docker kill mq-broker1; docker unpause mq-broker2 mq-broker3',
+          active: ['ctrl', 'b2', 'b3', 'newl'],
+          edges: ['c-b2', 'c-b3', 'b3-b2', 'b2-new'],
+          subs: { b1: '✗ killed', ctrl: 'ISR 2,3', b2: 'leader, LEO 24536' },
+        },
+        {
+          title: 'The 200 messages no longer exist',
+          note: 'kafka-get-offsets returns orders:2:24536, and new writes go to 24536 onwards. When broker 1 restarted it fetched from broker 2, compared epochs and logged: "Truncating partition orders-2 with TruncationState(offset=24536, completed=true) due to leader epoch and offset EpochEndOffset(… endOffset=24536)". Reading the partition from 24500: 0 of the 200 messages.',
+          active: ['b1', 'b2', 's2', 'lost'],
+          edges: ['b1-b2', 's2-lost'],
+          subs: { b1: 'follower, truncated', lost: '✗ 200 of 200' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## acks=all: the same failure, nothing lost
+
+<Flow
+  title="acks=all: the leader cannot acknowledge alone"
+  height={440}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'acks=all', x: 20, y: 20, w: 150 },
+    { id: 'b1', label: 'Broker 2 · leader', sub: 'LEO 24736', x: 260, y: 20, w: 200 },
+    { id: 'ctrl', label: 'Controller', sub: 'ISR 1,2,3', x: 560, y: 20, w: 200 },
+    { id: 'wait', label: '✗ no ack yet', sub: 'ISR has not got it', x: 20, y: 150, w: 200 },
+    { id: 's2', label: 'Offset 24736', sub: 'only on the leader', x: 260, y: 150, w: 200 },
+    { id: 'b2', label: 'Broker 1', sub: '✗ paused', x: 500, y: 150, w: 140 },
+    { id: 'b3', label: 'Broker 3', sub: '✗ paused', x: 660, y: 150, w: 120 },
+    { id: 'trunc', label: '✗ discarded', sub: 'never acked', x: 260, y: 290, w: 200 },
+    { id: 'newl', label: '✓ new leader', sub: 'broker 1', x: 500, y: 290, w: 200 },
+    { id: 'ok', label: '✓ 200/200 acked', sub: '200 in the log once', x: 500, y: 380, w: 200 },
+  ]}
+  edges={[
+    { id: 'p-b1', from: 'producer', to: 'b1', label: 'acks=all' },
+    { id: 'b1-wait', from: 'b1', to: 'wait' },
+    { id: 'b1-s2', from: 'b1', to: 's2' },
+    { id: 'c-b2', from: 'ctrl', to: 'b2', label: 'elect' },
+    { id: 'c-b3', from: 'ctrl', to: 'b3' },
+    { id: 's2-trunc', from: 's2', to: 'trunc' },
+    { id: 'b2-new', from: 'b2', to: 'newl' },
+    { id: 'new-ok', from: 'newl', to: 'ok' },
+  ]}
+  cases={[
+    {
+      title: 'Leader killed while the producer waits',
+      path: 'leader appends 24736 ✓ → followers ✗ paused → no ack ✗ → leader ✗ killed → new leader ✓ → client resends ✓ → 0 lost',
+      summary: 'An unreplicated message is lost too, but nobody was told it was safe.',
+      steps: [
+        {
+          title: 'First message: appended, not acknowledged',
+          note: 'Partition 2\'s leader is broker 2 for this run; brokers 1 and 3 are paused. The first of 200 acks=all sends is appended at 24736, but the ISR (still 1,2,3) does not have it, so the leader holds the reply.',
+          active: ['producer', 'b1', 's2', 'wait', 'b2', 'b3'],
+          edges: ['p-b1', 'b1-s2', 'b1-wait'],
+          subs: { wait: '✗ waiting' },
+        },
+        {
+          title: 'Leader killed, broker 1 elected',
+          note: 'Two seconds in: docker kill on broker 2, unpause brokers 1 and 3. The controller elects broker 1. The appended copy of the first message on broker 2 will be truncated: it was never acknowledged, so this is not a broken promise.',
+          active: ['ctrl', 'b2', 'b3', 'newl', 's2', 'trunc'],
+          edges: ['c-b2', 'c-b3', 'b2-new', 's2-trunc'],
+          subs: { b1: '✗ killed', b2: 'leader', b3: 'follower' },
+        },
+        {
+          title: 'The client resends, everything arrives',
+          note: 'The producer\'s request failed with the connection; the client refreshed metadata and resent to broker 1. The run finished 13.4 s after the kill: 200/200 acknowledged in 14,952 ms. Reading the partition from 24736: 200 records, 200 unique, b2-0 first.',
+          active: ['newl', 'ok', 'producer'],
+          edges: ['new-ok'],
+          subs: { ok: '✓ 0 lost, 0 duplicates' },
+        },
+      ],
+    },
+  ]}
+/>
+
+The resend could also have produced a **duplicate**: if the old leader had replicated the first message to a follower and died before replying, the resend would write it a second time. This run had none because the followers were paused. The idempotent producer removes that case: [Session 6, Concept 1](/blogs/message-queues/kafka/session-6-exactly-once/concept-1-idempotent-producer).
+
+## How you stop a leader matters
+
+<Flow
+  title="Stopping a partition leader three ways, producer sending acks=all every 50 ms"
+  height={370}
+  nodes={[
+    { id: 'op', label: 'Operator', sub: 'stops broker 1', x: 20, y: 20, w: 150 },
+    { id: 'b1', label: 'Broker 1 · leader', sub: 'partition 2', x: 260, y: 20, w: 200 },
+    { id: 'ctrl', label: 'Controller', sub: 'session 9 s', x: 560, y: 20, w: 200 },
+    { id: 'clean', label: '✓ controlled shutdown', sub: 'leaders moved first', x: 150, y: 160, w: 220 },
+    { id: 'killed', label: '✗ killed', sub: 'no handover', x: 420, y: 160, w: 180 },
+    { id: 'b2', label: 'Broker 2', sub: 'follower', x: 620, y: 160, w: 160 },
+    { id: 'producer', label: 'Producer', sub: 'acks=all', x: 20, y: 300, w: 170 },
+    { id: 'newl', label: '✓ broker 2 leads', sub: 'writes resume', x: 420, y: 300, w: 200 },
+  ]}
+  edges={[
+    { id: 'op-b1', from: 'op', to: 'b1', label: 'stop' },
+    { id: 'b1-clean', from: 'b1', to: 'clean' },
+    { id: 'b1-killed', from: 'b1', to: 'killed' },
+    { id: 'clean-c', from: 'clean', to: 'ctrl' },
+    { id: 'killed-c', from: 'killed', to: 'ctrl' },
+    { id: 'c-b2', from: 'ctrl', to: 'b2', label: 'elect' },
+    { id: 'b2-new', from: 'b2', to: 'newl' },
+    { id: 'p-new', from: 'producer', to: 'newl', label: 'retry' },
+  ]}
+  cases={[
+    {
+      title: 'docker kill (crash)',
+      path: 'broker 1 ✗ killed → controller waits for the 9 s session timeout → elects broker 2 → client finds it → one send waited 13,122 ms',
+      summary: 'A crash costs the session timeout plus the client\'s metadata refresh.',
+      steps: [
+        {
+          title: 'SIGKILL',
+          note: 'The process dies at once; nothing tells the controller. Its heartbeats just stop.',
+          code: 'docker kill mq-broker2',
+          active: ['op', 'b1', 'killed'],
+          edges: ['op-b1', 'b1-killed'],
+        },
+        {
+          title: 'Fenced after the session timeout',
+          note: 'After 9 s without heartbeats the controller fences the broker and elects new leaders for its partitions from their ISRs.',
+          active: ['killed', 'ctrl', 'b2'],
+          edges: ['killed-c', 'c-b2'],
+          subs: { b2: 'leader' },
+        },
+        {
+          title: 'Writes resume',
+          note: 'The client refreshes metadata and sends to the new leader. One send waited 13,122 ms; 355 of 355 were acknowledged.',
+          active: ['b2', 'newl', 'producer'],
+          edges: ['b2-new', 'p-new'],
+          subs: { producer: '✗ 13.1 s pause' },
+        },
+      ],
+    },
+    {
+      title: 'docker stop (10 s grace)',
+      path: 'SIGTERM → controlled shutdown starts ✓ → not finished in 10 s ✗ → SIGKILL → same path as a crash → 10,334 ms pause',
+      summary: 'Docker\'s default grace period was too short for a combined broker and controller.',
+      steps: [
+        {
+          title: 'SIGTERM, then SIGKILL',
+          note: 'docker stop sends SIGTERM and kills the process 10 s later if it is still running. The broker began a controlled shutdown, but docker stop took 15.6 s in total: it was killed before finishing.',
+          code: 'docker stop mq-broker1',
+          active: ['op', 'b1', 'clean', 'killed'],
+          edges: ['op-b1', 'b1-clean', 'b1-killed'],
+        },
+        {
+          title: 'Recovered like a crash',
+          note: 'One send waited 10,334 ms. A killed broker also counts as an unclean shutdown, which matters for leader eligibility after a total outage (Concept 4).',
+          active: ['ctrl', 'b2', 'newl', 'producer'],
+          edges: ['killed-c', 'c-b2', 'b2-new', 'p-new'],
+          subs: { producer: '✗ 10.3 s pause' },
+        },
+      ],
+    },
+    {
+      title: 'docker stop -t 60 (completed controlled shutdown)',
+      path: 'SIGTERM → controlled shutdown ✓ → controller moves leadership to broker 2 first → broker exits cleanly → 1,085 ms pause',
+      summary: 'A clean stop hands leadership over before the broker goes away.',
+      steps: [
+        {
+          title: 'Leadership moves before the stop',
+          note: 'Broker 1 logged "Beginning controlled shutdown", the controller moved partition 2 to broker 2, and 4.4 s later: "The controller has asked us to exit controlled shutdown". docker stop took 6.1 s; exit code 143 (clean).',
+          code: 'docker stop -t 60 mq-broker1',
+          active: ['op', 'b1', 'clean', 'ctrl', 'b2'],
+          edges: ['op-b1', 'b1-clean', 'clean-c', 'c-b2'],
+        },
+        {
+          title: 'Barely noticed',
+          note: 'The slowest send waited 1,085 ms; 369 of 369 acknowledged. The producer got NOT_LEADER errors and moved to broker 2 right away instead of waiting for a timeout.',
+          active: ['b2', 'newl', 'producer'],
+          edges: ['b2-new', 'p-new'],
+          subs: { producer: '✓ 1.1 s pause' },
+        },
+      ],
+    },
+  ]}
+/>
+
+| Stop method | Longest send | Why |
+|---|---|---|
+| `docker kill` | 13,122 ms | 9 s session timeout + client metadata refresh |
+| `docker stop` (default 10 s) | 10,334 ms | Killed before the controlled shutdown finished |
+| `docker stop -t 60` | 1,085 ms | Leadership moved first, broker then exited |
+
+<Pitfall>
+Container platforms send SIGTERM and then SIGKILL after a grace period: 10 s in Docker, 30 s by default in Kubernetes (`terminationGracePeriodSeconds`). A broker that is also a controller, or leads many partitions, can need longer. When it is killed mid-shutdown, every restart in a rolling upgrade costs the full failure-detection time and counts as an unclean shutdown. Give brokers a grace period that covers a controlled shutdown (60 s worked here; measure yours).
+</Pitfall>
+
+## Real-world scenario: orders missing after a broker crash
+
+A seller-center service publishes `order.created` events with `acks=1` "for speed". One night a broker's host crashes. The next morning, finance finds 37 TikTok Shop orders that exist in the marketplace but have no invoice. The producer logs show them as delivered. These were the messages the crashed leader had acknowledged before its followers fetched them; the new leader never had them, and the old one truncated them when it came back. With `acks=all` and `min.insync.replicas=2` those sends would have waited about 13 s and then gone to the new leader. The latency cost on a healthy cluster was 0.02–0.05 ms per send at the median (Concept 2).
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | `acks` and `min.insync.replicas`: the settings that decide which side of this page you are on |
+| Concept 4 | What happens when no ISR member is left to elect |
+| [Comparing, Session 4](/blogs/message-queues/comparing/session-4-broker-failure/lab) | The same broker failure in RabbitMQ and Redis |
+
+## Key takeaways
+
+1. A new leader always comes from the ISR; its log becomes the truth, and returning replicas truncate to it using leader epochs.
+2. `acks=1` messages the followers had not fetched are lost when the leader dies: 200 of 200 here, all of them acknowledged.
+3. With `acks=all` nothing acknowledged was lost; the client waited and resent to the new leader.
+4. A crash costs about the 9 s session timeout plus client refresh (13.1 s here); a completed controlled shutdown about 1 s.
+5. Give brokers enough grace time to finish a controlled shutdown; a 10 s kill made a clean stop behave like a crash.
+
+## Check questions
+
+1. Why did broker 1 delete 200 messages from its own log when it restarted?
+2. What does the line `1 24536` in `leader-epoch-checkpoint` say, and why is it needed for truncation?
+3. In the `acks=all` run the first message was also on the killed leader and was also discarded. Why is that not data loss?
+4. Why could the `acks=all` resend have created a duplicate, and what prevents it?
+5. Why did `docker stop` with the default timeout take 15.6 s and still pause writes for 10.3 s?
+6. A rolling restart of three brokers takes 30 minutes and producers see three 13-second stalls. What would you change?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-4-replication/concept-3-leader-failover/answers">Worked answers to Q1–Q6</DeepDive>

@@ -1,0 +1,229 @@
+---
+title: "Concept 1: Leaders, followers and the in-sync replica set"
+description: "Every partition has one leader and followers that pull its log. The in-sync replica set (ISR) is the list of replicas the leader waits for before a message counts as committed. A paused follower left the ISR after 8.4 s, when the controller fenced its broker (broker.session.timeout.ms = 9 s), not after replica.lag.time.max.ms = 30 s. A follower slowed by a 1.5 s network delay stayed in the ISR for 45 s and made every acks=all send take 1.5 s."
+type: "concept"
+tags: ["kafka", "replication", "isr", "high-watermark", "followers"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#replication"
+  - "https://kafka.apache.org/documentation/#brokerconfigs_replica.lag.time.max.ms"
+  - "https://kafka.apache.org/documentation/#brokerconfigs_broker.session.timeout.ms"
+  - "https://kafka.apache.org/documentation/#design_replicatedlog"
+---
+
+<Tldr>
+A Kafka partition with replication factor 3 lives on three brokers. One is the **leader**: it takes every write and serves reads. The other two are **followers**: they send fetch requests to the leader, the same way a consumer does, and append what they receive to their own copy of the log. The leader keeps an **ISR** (in-sync replica set): the replicas that are caught up. A message is **committed** when every replica in the ISR has it; the **high watermark** (HW) marks that point, and consumers can only read below it. Measured on a 3-broker Kafka 4.3 cluster: a paused follower blocked `acks=all` sends for **8,415 ms**, then left the ISR because the controller **fenced** its broker after the 9 s session timeout. A follower that was alive but slow (1.5 s network delay) **never** left the ISR in 45 s, and every `acks=all` send took **1,501–1,523 ms**: 28 messages in 45 s instead of about 450.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Replica | One copy of a partition's log on one broker. Replication factor 3 = three replicas |
+| Leader | The replica that accepts produce requests and serves fetches for the partition |
+| Follower | A replica that copies the leader by sending it fetch requests (`replica.fetch.wait.max.ms` = 500 ms long poll) |
+| LEO (log end offset) | The offset the next message will get on that replica. Each replica has its own LEO |
+| ISR | In-sync replicas: the leader plus followers that are caught up. Stored in the cluster metadata by the controller |
+| High watermark (HW) | The lowest LEO among the ISR. Messages below it are committed; consumers never read past it |
+| Fenced broker | A broker the controller has marked dead because its heartbeats stopped for `broker.session.timeout.ms` (9 s). It is removed from every ISR at once |
+| `replica.lag.time.max.ms` | 30 s: a follower that has not caught up to the leader's LEO for this long is removed from the ISR by the leader |
+| **✓ / ✗** | Step done / waiting, failed or removed |
+
+The topic used in this session, on the cluster from the lab (three nodes that are each broker and controller):
+
+```text
+$ kafka-topics.sh --describe --topic orders
+Topic: orders  PartitionCount: 3  ReplicationFactor: 3  Configs: min.insync.replicas=2
+  Partition: 0  Leader: 2  Replicas: 2,3,1  Isr: 2,3,1  Elr:   LastKnownElr:
+  Partition: 1  Leader: 3  Replicas: 3,1,2  Isr: 3,1,2  Elr:   LastKnownElr:
+  Partition: 2  Leader: 1  Replicas: 1,2,3  Isr: 1,2,3  Elr:   LastKnownElr:
+```
+
+Each partition has a different leader, so the three brokers share the write load. The first broker in `Replicas` is the **preferred leader**: Kafka moves leadership back to it after failures.
+
+## Partition 2: one write, three replicas
+
+<Flow
+  title="Partition 2 of orders: a follower in sync, dead, slow, and back"
+  height={370}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'acks=all', x: 20, y: 20, w: 150 },
+    { id: 'leader', label: 'Broker 1 · leader', sub: 'LEO 24536 · HW 24536', x: 300, y: 20, w: 200 },
+    { id: 'ctrl', label: 'Controller', sub: 'ISR 1,2,3', x: 600, y: 20, w: 180 },
+    { id: 'f2', label: 'Broker 2 · follower', sub: 'LEO 24536', x: 120, y: 160, w: 200 },
+    { id: 'f3', label: 'Broker 3 · follower', sub: 'LEO 24536', x: 480, y: 160, w: 200 },
+    { id: 'f2in', label: '✓ in ISR', sub: 'caught up', x: 145, y: 300, w: 150 },
+    { id: 'f3in', label: '✓ in ISR', sub: 'caught up', x: 420, y: 300, w: 150 },
+    { id: 'f3out', label: '✗ out of ISR', sub: 'not waited for', x: 610, y: 300, w: 170 },
+  ]}
+  edges={[
+    { id: 'p-l', from: 'producer', to: 'leader', label: 'produce' },
+    { id: 'l-f2', from: 'leader', to: 'f2', label: 'fetch' },
+    { id: 'l-f3', from: 'leader', to: 'f3', label: 'fetch' },
+    { id: 'f2-in', from: 'f2', to: 'f2in' },
+    { id: 'f3-in', from: 'f3', to: 'f3in' },
+    { id: 'f3-out', from: 'f3', to: 'f3out' },
+    { id: 'c-l', from: 'ctrl', to: 'leader', label: 'ISR' },
+    { id: 'c-f3', from: 'ctrl', to: 'f3', label: 'fence' },
+  ]}
+  cases={[
+    {
+      title: 'All three in sync',
+      path: 'producer ✓ → leader appends at 24536 ✓ → broker 2 fetches ✓ → broker 3 fetches ✓ → HW 24537 → ack ✓',
+      summary: 'The ack waits for the slowest replica in the ISR: about 0.2 ms here.',
+      subs: { leader: 'LEO 24536 · HW 24536' },
+      steps: [
+        {
+          title: 'The leader appends the message',
+          note: 'The producer sends to broker 1, the leader of partition 2. The leader appends the message at offset 24536: its LEO becomes 24537. The HW stays at 24536 because the followers do not have the message yet, so no consumer can read it.',
+          active: ['producer', 'leader'],
+          edges: ['p-l'],
+          subs: { leader: 'LEO 24537 · HW 24536', producer: 'waiting for ISR' },
+        },
+        {
+          title: 'Both followers fetch it',
+          note: 'Each follower has a fetch request parked on the leader (long poll up to 500 ms). The new data completes both at once; the followers append offset 24536 to their own logs. Their next fetch asks for offset 24537, which tells the leader they now have 24536.',
+          active: ['leader', 'f2', 'f3', 'f2in', 'f3in'],
+          edges: ['l-f2', 'l-f3', 'f2-in', 'f3-in'],
+          subs: { f2: 'LEO 24537', f3: 'LEO 24537' },
+        },
+        {
+          title: 'HW moves, the producer gets its ack',
+          note: 'The lowest LEO in the ISR is now 24537, so the HW moves to 24537: offset 24536 is committed and readable. With acks=all the leader answers the producer only now. Measured, 2,000 sends one at a time: p50 0.20–0.28 ms, p99 0.60–1.37 ms (acks=1: p50 0.15–0.27 ms).',
+          active: ['leader', 'producer'],
+          edges: ['p-l'],
+          subs: { leader: 'LEO 24537 · HW 24537', producer: '✓ acked 0.2 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Dead follower: broker 3 paused',
+      path: 'leader ✓ → broker 2 ✓ → broker 3 ✗ no fetch, no heartbeat → controller fences it after 9 s → ✗ out of ISR → ack after 8,415 ms',
+      summary: 'A dead follower holds every acks=all send until the controller removes it.',
+      steps: [
+        {
+          title: 'docker pause on broker 3',
+          note: 'Broker 3 freezes: no fetches to the leader, no heartbeats to the controller. The producer keeps sending one message every 100 ms to partition 2 with acks=all.',
+          code: 'docker pause mq-broker3',
+          active: ['f3'],
+          subs: { f3: '✗ frozen' },
+        },
+        {
+          title: 'The leader cannot advance the HW',
+          note: 'Broker 2 keeps fetching, broker 3 does not. Broker 3 is still in the ISR, so the HW cannot pass its LEO and the leader holds the ack. The send of msg-48 waited 8,415 ms.',
+          active: ['producer', 'leader', 'f2', 'f2in'],
+          edges: ['p-l', 'l-f2', 'f2-in'],
+          subs: { leader: 'HW stuck', producer: '✗ waiting 8,415 ms' },
+        },
+        {
+          title: 'The controller fences broker 3',
+          note: 'Broker 3 sends no heartbeat for broker.session.timeout.ms = 9 s (heartbeats every 2 s). The controller fences it and removes it from the ISR of every partition it holds: Isr 1,2 for partitions 0, 1 and 2. Partition 1 also needed a new leader: 3 → 1. This came long before replica.lag.time.max.ms (30 s).',
+          active: ['ctrl', 'f3', 'f3out'],
+          edges: ['c-f3', 'f3-out'],
+          subs: { ctrl: 'ISR 1,2', f3: '✗ fenced' },
+        },
+        {
+          title: 'The ack is released',
+          note: 'The leader learns the new ISR from the controller. The lowest LEO in ISR {1,2} covers the waiting message, the HW moves and the producer gets the ack. The next sends took about 1 ms again: the ISR shrank, so the leader waits for one follower only.',
+          active: ['ctrl', 'leader', 'producer'],
+          edges: ['c-l', 'p-l'],
+          subs: { leader: 'ISR 1,2 · HW moves', producer: '✓ acked again' },
+        },
+      ],
+    },
+    {
+      title: 'Slow follower: 1.5 s network delay',
+      path: 'leader ✓ → broker 2 ✓ → broker 3 ✓ alive but 1.5 s behind → stays ✓ in ISR → every ack 1.5 s',
+      summary: 'A slow follower is worse than a dead one: it is never removed.',
+      steps: [
+        {
+          title: 'Delay broker 3 by 1.5 s',
+          note: 'tc netem adds 1,500 ms to every packet broker 3 sends. Heartbeats still arrive well within 9 s, so the controller never fences it.',
+          code: 'sh delay.sh mq-broker3 1500',
+          active: ['f3', 'ctrl'],
+          subs: { f3: 'replies +1.5 s' },
+        },
+        {
+          title: 'Every send waits for broker 3',
+          note: 'Broker 3 does catch up, 1.5 s late, every time. A follower leaves the ISR only if it has not reached the leader\'s LEO for 30 s, so it stays in. Every acks=all send took 1,501–1,523 ms; 28 messages went out in 45 s instead of about 450. kafka-topics showed Isr 1,2,3 at 10, 20, 30 and 40 s.',
+          active: ['producer', 'leader', 'f2', 'f3', 'f2in', 'f3in'],
+          edges: ['p-l', 'l-f2', 'l-f3', 'f2-in', 'f3-in'],
+          subs: { producer: '✗ 1.5 s per send', f3: '✓ in ISR, slow' },
+        },
+        {
+          title: 'acks=1 does not notice',
+          note: 'The same delay with acks=1: 98 messages in 10 s, slowest 45 ms. The leader acks after its own append; replication to broker 3 still runs 1.5 s behind, so a leader crash now would lose that window.',
+          active: ['producer', 'leader'],
+          edges: ['p-l'],
+          subs: { producer: '✓ acks=1: 45 ms max' },
+        },
+      ],
+    },
+    {
+      title: 'Broker 3 comes back',
+      path: 'unpause → broker 3 fetches the missing offsets ✓ → reaches the leader LEO → controller adds it ✓ → ISR 1,2,3',
+      summary: 'A returning follower rejoins the ISR as soon as it reaches the leader\'s log end.',
+      steps: [
+        {
+          title: 'Catch up from its own LEO',
+          note: 'After docker unpause, broker 3 registers with the controller again and sends fetch requests from its own LEO. The leader returns everything it missed.',
+          code: 'docker unpause mq-broker3',
+          active: ['leader', 'f3'],
+          edges: ['l-f3'],
+          subs: { f3: 'fetching' },
+        },
+        {
+          title: 'Back in the ISR',
+          note: 'Once its LEO reaches the leader\'s, the leader asks the controller to add it. All three partitions showed Isr 1,2,3 at the second check, about 2 s after the unpause.',
+          active: ['f3', 'f3in', 'ctrl', 'leader'],
+          edges: ['f3-in', 'c-l'],
+          subs: { ctrl: 'ISR 1,2,3', f3: '✓ caught up' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Two ways to leave the ISR
+
+| Cause | Who removes the replica | Measured |
+|---|---|---|
+| Broker dead or frozen (crash, pause, network cut) | The controller fences the broker after `broker.session.timeout.ms` = 9 s, then removes it from every ISR | `acks=all` stalled 8,415 ms |
+| Broker alive but the follower stopped catching up (disk full, stuck fetcher) | The leader, after `replica.lag.time.max.ms` = 30 s | Not triggered here |
+| Broker alive but slow (catches up late each time) | Nobody: it counts as in sync | Every `acks=all` send 1.5 s for 45 s |
+
+<Pitfall>
+"In sync" means *catches up at least every 30 s*, not *fast*. One broker with a slow disk or a bad network link, still heartbeating, sets the `acks=all` latency of every partition it follows. Watch the per-broker produce latency (`kafka.network:type=RequestMetrics,name=TotalTimeMs,request=Produce`) and replica fetch latency, not only the ISR size: the ISR looked perfect during the 45 s that throughput dropped by 94%.
+</Pitfall>
+
+## Real-world scenario: checkout slows down on one cluster node
+
+A brand's order service writes to `orders` with `acks=all` on a 3-broker cluster. On an 11.11 evening, p99 publish latency jumps from 5 ms to 1.5 s, but the dashboards show no under-replicated partitions. The cause is one broker whose EBS volume is throttled: it still heartbeats and still catches up, so it stays in every ISR, and every partition it follows waits for it. The fix in the moment is to move leadership and replicas away from it (`kafka-reassign-partitions.sh`) or stop it cleanly, which removes it from the ISR at once (Concept 3). Long term, alert on per-broker fetch and produce latency.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | `acks` and `min.insync.replicas` decide how many ISR members a write needs |
+| Concept 3 | What happens to messages that only the leader had when it dies |
+| [Session 2 lab](/blogs/message-queues/kafka/session-2-producers/lab) | `acks` on a single broker, where replication costs nothing |
+| [Replication and consistency, Session 2](/blogs/databases/replication/session-2-sync-vs-async/lab) | Synchronous standbys in PostgreSQL have the same slow-replica problem |
+
+## Key takeaways
+
+1. A partition has one leader; followers pull from it with fetch requests, like consumers.
+2. The ISR is the set the leader waits for; the high watermark is the lowest LEO in the ISR, and consumers read only below it.
+3. A dead broker leaves the ISR when the controller fences it (9 s); a stuck follower after 30 s.
+4. A slow follower that keeps catching up never leaves the ISR and slows every `acks=all` write: 1.5 s per send here.
+5. A returning follower fetches from its own log end and rejoins as soon as it is caught up (about 2 s here).
+
+## Check questions
+
+1. Why could no consumer read offset 24536 between the leader's append and the followers' next fetch?
+2. Broker 3 was paused. Why did the stalled send wait 8.4 s and not 30 s?
+3. Why did the slow follower stay in the ISR for the full 45 s?
+4. With the 1.5 s delay, why were `acks=1` sends fast, and what risk did that hide?
+5. How does a follower tell the leader which offsets it already has?
+6. Partition 1's leader moved from broker 3 to broker 1 when broker 3 was fenced. Why did partition 2's leader not move?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-4-replication/concept-1-leaders-followers-isr/answers">Worked answers to Q1–Q6</DeepDive>

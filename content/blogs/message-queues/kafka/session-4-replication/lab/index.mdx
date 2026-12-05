@@ -1,0 +1,339 @@
+---
+title: "Lab and session quiz: Replication and durability"
+description: "Build a three-node Kafka 4.3 KRaft cluster plus a broker-only node in Docker, then break it on purpose: pause and slow a follower, stop brokers until min.insync.replicas refuses writes, kill a leader with acks=1 and with acks=all and count the acknowledged messages that survive, force an unclean leader election, watch the ELR elect a safe leader, and kill the active controller."
+type: "how-to"
+tags: ["kafka", "replication", "isr", "kraft", "lab"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#kraft_config"
+  - "https://hub.docker.com/r/apache/kafka"
+  - "https://github.com/confluentinc/confluent-kafka-javascript"
+---
+
+<Tldr>
+This session needs a real cluster: three containers `mq-broker1` to `mq-broker3` (each broker **and** controller), plus `mq-broker4` (broker only) for Concept 4, on the network `mq-net`, host ports **9092, 9192, 9292, 9392**. Stop the single-node `mq-kafka` from [Session 1's lab](/blogs/message-queues/kafka/session-1-the-log/lab) first (`docker stop mq-kafka`), because it uses port 9092. The four nodes need about 2.5 GB of memory. Node scripts run from the `mq-lab` folder of Session 1 (same `package.json`). The numbers below come from the same scripts run on one laptop with another prefix and port range; your offsets will differ, the behaviour will not.
+</Tldr>
+
+## Setup script
+
+Save as `kafka-cluster.sh` and run `bash kafka-cluster.sh mq 9000`.
+
+```bash
+#!/bin/bash
+# Three-broker Kafka 4.3 cluster in KRaft mode: every node is both broker and controller (3 voters).
+# Usage: kafka-cluster.sh <prefix> <port-base>      e.g. kafka-cluster.sh mq 9000
+#   containers <prefix>-broker1..3 on network <prefix>-net
+#   host ports: broker1 <base>+92, broker2 <base>+192, broker3 <base>+292  (9092, 9192, 9292 for base 9000)
+#   inside the network: <prefix>-brokerN:19092 (used by brokers and by the CLI tools in the containers)
+set -e
+P=$1; B=$2
+CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk   # any 22-character base64 id, the same on all three nodes
+docker network create $P-net >/dev/null 2>&1 || true
+VOTERS=1@$P-broker1:9093,2@$P-broker2:9093,3@$P-broker3:9093
+for i in 1 2 3; do
+  PORT=$((B + 92 + 100 * (i - 1)))
+  docker run -d --name $P-broker$i --hostname $P-broker$i --network $P-net --memory 768m -p $PORT:9092 \
+    -e CLUSTER_ID=$CLUSTER_ID -e KAFKA_NODE_ID=$i -e KAFKA_PROCESS_ROLES=broker,controller \
+    -e KAFKA_HEAP_OPTS="-Xmx384m -Xms384m" \
+    -e KAFKA_LISTENERS=INTERNAL://:19092,EXTERNAL://:9092,CONTROLLER://:9093 \
+    -e KAFKA_ADVERTISED_LISTENERS=INTERNAL://$P-broker$i:19092,EXTERNAL://localhost:$PORT \
+    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT \
+    -e KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+    -e KAFKA_CONTROLLER_QUORUM_VOTERS=$VOTERS \
+    -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=3 -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=3 \
+    -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=2 -e KAFKA_DEFAULT_REPLICATION_FACTOR=3 \
+    -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 \
+    apache/kafka:4.3.2 >/dev/null
+done
+# Wait until the controller quorum has a leader and all three brokers are registered.
+for _ in $(seq 60); do
+  docker exec $P-broker1 /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server $P-broker1:19092 2>/dev/null \
+    | grep -c '^[a-z0-9-]*:19092' | grep -q 3 && break
+  sleep 2
+done
+docker exec $P-broker1 /opt/kafka/bin/kafka-metadata-quorum.sh --bootstrap-server $P-broker1:19092 describe --status \
+  | grep -E 'LeaderId|CurrentVoters'
+echo "$P cluster up: localhost:$((B+92)), localhost:$((B+192)), localhost:$((B+292))"
+```
+
+The broker-only node for Concept 4. Save as `kafka-add-broker.sh`, run `bash kafka-add-broker.sh mq 9000 4` when you reach Exercise 4:
+
+```bash
+#!/bin/bash
+# Add a broker-only node (no controller role) to the cluster made by kafka-cluster.sh.
+# It needs the controller quorum (2 of the 3 combined nodes) but is not part of it, so it can be stopped freely.
+# Usage: kafka-add-broker.sh <prefix> <port-base> <node-id>     e.g. kafka-add-broker.sh mq 9000 4  (host port 9392)
+set -e
+P=$1; B=$2; I=$3
+PORT=$((B + 92 + 100 * (I - 1)))
+docker run -d --name $P-broker$I --hostname $P-broker$I --network $P-net --memory 640m -p $PORT:9092 \
+  -e CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk -e KAFKA_NODE_ID=$I -e KAFKA_PROCESS_ROLES=broker \
+  -e KAFKA_HEAP_OPTS="-Xmx320m -Xms320m" \
+  -e KAFKA_LISTENERS=INTERNAL://:19092,EXTERNAL://:9092 \
+  -e KAFKA_ADVERTISED_LISTENERS=INTERNAL://$P-broker$I:19092,EXTERNAL://localhost:$PORT \
+  -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT \
+  -e KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+  -e KAFKA_CONTROLLER_QUORUM_VOTERS=1@$P-broker1:9093,2@$P-broker2:9093,3@$P-broker3:9093 \
+  apache/kafka:4.3.2 >/dev/null
+for _ in $(seq 60); do
+  docker exec $P-broker1 /opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server $P-broker1:19092 2>/dev/null \
+    | grep -q "^$P-broker$I:19092" && break
+  sleep 2
+done
+echo "$P-broker$I registered: localhost:$PORT"
+```
+
+## Helpers
+
+`k.sh` runs any Kafka CLI tool inside a broker (default broker 1; `KB=2 sh k.sh …` uses broker 2, which you need when broker 1 is down):
+
+```bash
+#!/bin/bash
+# Run a Kafka CLI tool inside a broker container. Usage: [KB=N] k.sh <tool> args...
+N=${KB:-1}; C=mq-broker$N
+T=$1; shift
+docker exec $C /opt/kafka/bin/$T.sh --bootstrap-server $C:19092 "$@"
+```
+
+`delay.sh` adds a network delay to everything one container sends (the same helper as the Replication course):
+
+```bash
+#!/bin/sh
+# Add or remove an outgoing network delay on one container (tc netem in the container's network namespace).
+# Usage: delay.sh <container> <ms|off>
+C=$1; D=$2
+if [ "$D" = off ]; then CMD="tc qdisc del dev eth0 root 2>/dev/null; true"
+else CMD="tc qdisc replace dev eth0 root netem delay ${D}ms"; fi
+docker run --rm --net container:$C --cap-add NET_ADMIN alpine:3.20 sh -c "apk add -q iproute2 >/dev/null 2>&1 && $CMD && tc qdisc show dev eth0"
+```
+
+Three Node scripts, saved in `mq-lab/`. `produce.mjs` sends messages one at a time and reports latency percentiles and errors:
+
+```js
+// Send N messages one at a time (await each ack) and report acked count, errors and latency percentiles.
+// Usage: node produce.mjs <acks> <count> <topic> <partition|-> [bootstrap]
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+const [acks, count, topic, part, bs = 'localhost:9092,localhost:9192,localhost:9292'] = process.argv.slice(2);
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: bs.split(','), logLevel: KafkaJS.logLevel.NOTHING } });
+// linger.ms 0: send each message at once (the client default of 5 ms would dominate the latency).
+// message.timeout.ms: how long one send may keep retrying before it fails.
+const producer = kafka.producer({ kafkaJS: { acks: Number(acks) }, 'message.timeout.ms': 10000, 'linger.ms': 0 });
+await producer.connect();
+const lat = []; let ok = 0; const errors = {}; let lastOffset = null; const t0 = Date.now();
+for (let i = 0; i < Number(count); i++) {
+  const m = { key: `order-${i}`, value: JSON.stringify({ id: i, shop: 'shop-42', total: 199000 }) };
+  if (part !== '-') m.partition = Number(part);
+  const s = process.hrtime.bigint();
+  try {
+    const r = await producer.send({ topic, messages: [m] });
+    lat.push(Number(process.hrtime.bigint() - s) / 1e6); ok++; lastOffset = r[0].baseOffset ?? r[0].offset;
+  } catch (e) { const k = `${e.name}: ${e.message}`; errors[k] = (errors[k] || 0) + 1; }
+}
+lat.sort((a, b) => a - b);
+const pct = p => lat.length ? lat[Math.min(lat.length - 1, Math.floor(lat.length * p))].toFixed(2) : '-';
+console.log(JSON.stringify({ acks, acked: ok, lastOffset, ms: Date.now() - t0, p50: pct(0.5), p99: pct(0.99), errors }));
+await producer.disconnect();
+```
+
+`steady.mjs` sends one message every few milliseconds and prints every slow or failed send, so you can see a failover as a gap:
+
+```js
+// Produce one message every <interval> ms for <seconds> s; print every send slower than 50 ms or failed.
+// Usage: node steady.mjs <acks> <seconds> <topic> <partition|-> [interval]
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+const [acks, secs, topic, part, interval = '100'] = process.argv.slice(2);
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: ['localhost:9092', 'localhost:9192', 'localhost:9292'], logLevel: KafkaJS.logLevel.NOTHING } });
+const producer = kafka.producer({ kafkaJS: { acks: Number(acks) }, 'linger.ms': 0, 'message.timeout.ms': 60000 });
+await producer.connect();
+const t0 = Date.now(); let i = 0, ok = 0, fail = 0, maxLat = 0;
+const ts = () => ((Date.now() - t0) / 1000).toFixed(1).padStart(5);
+while (Date.now() - t0 < Number(secs) * 1000) {
+  const m = { key: `k${i}`, value: `msg-${i}` }; if (part !== '-') m.partition = Number(part);
+  const s = Date.now();
+  try {
+    const r = await producer.send({ topic, messages: [m] });
+    const l = Date.now() - s; ok++; maxLat = Math.max(maxLat, l);
+    if (l > 50) console.log(`${ts()}s msg-${i} acked after ${l} ms, offset ${r[0].baseOffset ?? r[0].offset}`);
+  } catch (e) { fail++; console.log(`${ts()}s msg-${i} FAILED after ${Date.now() - s} ms: ${e.message}`); }
+  i++; await new Promise(r => setTimeout(r, Number(interval)));
+}
+console.log(JSON.stringify({ sent: i, acked: ok, failed: fail, maxLatMs: maxLat }));
+await producer.disconnect();
+```
+
+`loss.mjs` tags every message with a run name and saves which ones were acknowledged:
+
+```js
+// Send <count> messages tagged with <run> to one partition, one at a time, and write the ids that were
+// acknowledged to acked-<run>.txt. Usage: node loss.mjs <acks> <count> <run> <partition>
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+import fs from 'node:fs';
+const [acks, count, run, part] = process.argv.slice(2);
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: ['localhost:9092', 'localhost:9192', 'localhost:9292'], logLevel: KafkaJS.logLevel.NOTHING } });
+const producer = kafka.producer({ kafkaJS: { acks: Number(acks) }, 'linger.ms': 0, 'message.timeout.ms': 60000 });
+await producer.connect();
+const acked = []; const t0 = Date.now();
+for (let i = 0; i < Number(count); i++) {
+  try { await producer.send({ topic: 'orders', messages: [{ partition: Number(part), value: `${run}-${i}` }] }); acked.push(i); }
+  catch (e) { console.log(`id ${i} failed: ${e.message}`); }
+}
+fs.writeFileSync(`acked-${run}.txt`, acked.join('\n') + '\n');
+console.log(`${run}: acked ${acked.length}/${count} in ${Date.now() - t0} ms`);
+await producer.disconnect();
+```
+
+The topic for Exercises 1–3 and 5:
+
+```bash
+sh k.sh kafka-topics --create --topic orders --partitions 3 --replication-factor 3 --config min.insync.replicas=2
+sh k.sh kafka-topics --describe --topic orders
+```
+
+Note which broker leads partition 2 (`Leader:` column). The commands below assume broker 1, as in the lab run; substitute yours.
+
+## Exercise 1: the ISR (Concept 1)
+
+**Predict:** you pause one follower of partition 2 while sending `acks=all` every 100 ms. How long until sends are fast again: 0 s, about 9 s or about 30 s? Then: a follower that is slow but alive, does it leave the ISR?
+
+```bash
+node steady.mjs -1 50 orders 2 100 &      # 50 s of sends
+sleep 5; docker pause mq-broker3
+sleep 15; sh k.sh kafka-topics --describe --topic orders
+docker unpause mq-broker3; sleep 3; sh k.sh kafka-topics --describe --topic orders
+```
+
+Lab: one send waited **8,415 ms**, then `Isr: 1,2` for all partitions (partition 1's leader moved from 3 to 1); back to `Isr: 1,2,3` about 2 s after the unpause. Now the slow follower:
+
+```bash
+sh delay.sh mq-broker3 1500
+node steady.mjs -1 45 orders 2 100         # in another terminal: repeat the describe every 10 s
+sh delay.sh mq-broker3 off
+```
+
+Lab: the ISR stayed `1,2,3`; every send took **1,501–1,523 ms**, 28 sends in 45 s. Repeat with acks `1`: 98 sends in 10 s, slowest 45 ms.
+
+## Exercise 2: acks and min.insync.replicas (Concept 2)
+
+**Predict:** median latency for acks 0, 1 and all; then what each of `acks=all` and `acks=1` does with two brokers stopped.
+
+```bash
+for a in 0 1 -1; do node produce.mjs $a 2000 orders 2; done
+docker stop mq-broker2 mq-broker3
+sh k.sh kafka-topics --describe --topic orders
+node produce.mjs -1 3 orders 2 localhost:9092
+node produce.mjs 1 3 orders 2 localhost:9092
+sh k.sh kafka-get-offsets --topic orders --partitions 2          # the high watermark
+sh k.sh kafka-console-consumer --topic orders --partition 2 --offset <HW minus 3> --timeout-ms 5000 --formatter-property print.offset=true
+docker start mq-broker3; sleep 10; sh k.sh kafka-get-offsets --topic orders --partitions 2
+docker start mq-broker2
+```
+
+Lab: p50 **0.02–0.05 / 0.15–0.27 / 0.20–0.28 ms**. With two brokers stopped: `Isr: 1  Elr: 3`; `acks=all` → 3 × `Broker: Not enough in-sync replicas` (about 9.4 s each); `acks=1` → acked at 24533–24535 while the HW stayed **24533** and the consumer stopped before them; after broker 3 started, HW **24536**.
+
+## Exercise 3: kill the leader (Concept 3)
+
+**Predict:** followers paused, 200 `acks=1` messages acknowledged, leader killed. How many of the 200 are in the partition afterwards? And with `acks=all`?
+
+```bash
+sh k.sh kafka-get-offsets --topic orders --partitions 2          # note the end offset S
+docker pause mq-broker2 mq-broker3
+node loss.mjs 1 200 a1 2
+docker kill mq-broker1; docker unpause mq-broker2 mq-broker3
+KB=2 sh k.sh kafka-topics --describe --topic orders              # repeat until partition 2 has a leader
+KB=2 sh k.sh kafka-get-offsets --topic orders --partitions 2      # still S?
+docker start mq-broker1; sleep 15
+docker logs mq-broker1 2>&1 | grep orders-2 | grep -i truncat
+KB=2 sh k.sh kafka-console-consumer --topic orders --partition 2 --offset S --timeout-ms 4000 | grep -c '^a1-'
+docker exec mq-broker1 cat /tmp/kafka-logs/orders-2/leader-epoch-checkpoint
+```
+
+Lab: **200/200 acknowledged in 182 ms**, new leader after 14.6 s, end offset unchanged at 24536, `Truncating to offset 24536` in broker 1's log, **0** `a1` messages readable. For `acks=all`, find the current leader L of partition 2, pause the other two, start the run in the background, kill L two seconds later and unpause:
+
+```bash
+node loss.mjs -1 200 b2 2 > b2.log &
+sleep 2; docker kill mq-broker<L>; docker unpause <the two paused brokers>
+# when b2.log shows the result:
+KB=<a live broker> sh k.sh kafka-console-consumer --topic orders --partition 2 --offset <start> --timeout-ms 5000 | grep '^b2-' | sort -u | wc -l
+```
+
+Lab: finished 13.4 s after the kill, **200/200 acknowledged, 200 unique in the log**. Finally the three ways to stop a leader, each with `node steady.mjs -1 25 orders 2 50 &` running: `docker kill`, `docker stop` and `docker stop -t 60` on partition 2's leader (restart it and run `sh k.sh kafka-leader-election --election-type preferred --all-topic-partitions` between runs). Lab: longest send **13,122 / 10,334 / 1,085 ms**.
+
+## Exercise 4: unclean election and ELR (Concept 4)
+
+```bash
+bash kafka-add-broker.sh mq 9000 4
+sh k.sh kafka-topics --create --topic prices --replica-assignment 4:3 --config min.insync.replicas=1
+node produce.mjs -1 50 prices 0
+docker stop mq-broker3; sleep 3; node produce.mjs -1 100 prices 0
+docker stop mq-broker4; sleep 3; docker start mq-broker3; sleep 15
+sh k.sh kafka-topics --describe --topic prices                    # Leader: none?
+node produce.mjs -1 1 prices 0
+sh k.sh kafka-configs --alter --entity-type topics --entity-name prices --add-config unclean.leader.election.enable=true
+sh k.sh kafka-leader-election --election-type unclean --topic prices --partition 0
+sh k.sh kafka-get-offsets --topic prices
+docker start mq-broker4; sleep 15; docker logs mq-broker4 2>&1 | grep prices-0 | grep -i truncat
+```
+
+**Predict** the end offset after the unclean election. Lab: `Leader: none … Elr: 4`, send failed with `Local: Message timed out`, still offline more than 60 s after enabling the setting, then `Successfully completed leader election (UNCLEAN)`, `prices:0:50`, and broker 4: `Truncating prices-0 to offset 50 below high watermark 150`.
+
+The ELR case:
+
+```bash
+sh k.sh kafka-topics --create --topic stock2 --replica-assignment 4:1 --config min.insync.replicas=2
+node produce.mjs -1 50 stock2 0
+docker stop mq-broker1; sleep 12
+KB=2 sh k.sh kafka-topics --describe --topic stock2               # Elr: 1?
+node produce.mjs 1 20 stock2 0 localhost:9392
+docker stop mq-broker4; sleep 3; KB=2 sh k.sh kafka-topics --describe --topic stock2
+docker start mq-broker4                                           # time how long until Leader: 4
+KB=2 sh k.sh kafka-get-offsets --topic stock2
+docker exec mq-broker2 sh -c '/opt/kafka/bin/kafka-dump-log.sh --cluster-metadata-decoder --files $(ls /tmp/kafka-logs/__cluster_metadata-0/*.log | tail -1)' | grep PARTITION_CHANGE | tail -4
+```
+
+Lab: ELR `[1]` then `[1,4]`; broker 4 elected **17.1 s** after `docker start`; `stock2:0:70`. In the lab broker 1 had been killed by `docker stop`'s 10 s limit and was dropped from the ELR when it restarted; try `docker stop -t 60 mq-broker1` instead and see whether it keeps its place.
+
+## Exercise 5: the controller quorum (Concept 5)
+
+```bash
+KB=2 sh k.sh kafka-metadata-quorum describe --status | grep LeaderId          # the active controller C
+sh k.sh kafka-topics --describe --topic orders                                # pick a partition led by another node
+node steady.mjs -1 30 orders <that partition> 50 &
+sleep 5; docker kill mq-broker<C>
+docker logs mq-broker<another voter> 2>&1 | grep RaftManager | grep -iE 'prospective|candidate|Leader' | tail -5
+```
+
+Lab: new controller **3.05 s** after the kill; one send waited **12,407 ms**. Then lose the majority and try three things:
+
+```bash
+docker start mq-broker<C>; sleep 20
+docker pause mq-broker2 mq-broker3                                            # broker 1 left, leading partition 2
+node produce.mjs 1 100 orders 2 localhost:9092
+node produce.mjs -1 1 orders 2 localhost:9092
+sh k.sh kafka-topics --create --topic newtopic --partitions 1 --replication-factor 1
+docker unpause mq-broker2 mq-broker3
+```
+
+Lab: `acks=1` 100 in 344 ms; `acks=all` `Local: Message timed out`; create: `TimeoutException … createTopics … timed out`.
+
+## Reset
+
+```bash
+docker rm -f mq-broker1 mq-broker2 mq-broker3 mq-broker4
+docker network rm mq-net
+docker start mq-kafka        # the single-node broker for Sessions 5 and 6
+```
+
+## Session quiz
+
+1. Name the two ways a follower leaves the ISR in KRaft, with the timer for each, and say which one a paused container triggers.
+2. Why did a 1.5 s network delay on one follower cost more throughput than stopping it?
+3. RF 3, `min.insync.replicas=2`: what happens to `acks=all` and to `acks=1` writes with one broker down, and with two down?
+4. Why did consumers not see the three `acks=1` messages written while the ISR was below the minimum?
+5. 200 `acks=1` messages were acknowledged and then lost. Describe the exact sequence and the log line that proves it.
+6. What is a leader epoch and where is it stored?
+7. What is the difference between an unclean election and electing an ELR member?
+8. Why did killing the active controller stall a partition whose leader stayed up?
+9. With two of three voters down, what still works and what does not?
+10. Your platform kills containers 10 s after SIGTERM. What did that change in Concepts 3 and 4?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-4-replication/lab/answers">Answers to the session quiz</DeepDive>
