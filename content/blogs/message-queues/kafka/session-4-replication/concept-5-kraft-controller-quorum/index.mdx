@@ -1,0 +1,253 @@
+---
+title: "Concept 5: The KRaft controller quorum"
+description: "In Kafka 4.x the cluster metadata (topics, leaders, ISRs) is itself a replicated log, __cluster_metadata, kept by a Raft quorum of controllers. Killing the active controller of the 3-node lab cluster produced a new one in 3.05 s, yet a producer stalled 12.4 s because the dead node was also in its partition's ISR. With two of three controllers gone, an existing leader still accepted acks=1 writes, but acks=all timed out, topic creation timed out, and a node started alone exited after about 41 s."
+type: "concept"
+tags: ["kafka", "kraft", "raft", "controller", "metadata"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#kraft"
+  - "https://kafka.apache.org/documentation/#kraft_voter"
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-595%3A+A+Raft+Protocol+for+the+Metadata+Quorum"
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-996%3A+Pre-Vote"
+---
+
+<Tldr>
+Every decision in Concepts 1–4 (shrinking an ISR, fencing a broker, electing a leader, filling the ELR) is a record in one more log: **`__cluster_metadata`**. Kafka 4.x (KRaft, no ZooKeeper) replicates that log with **Raft** among the **controller voters**: here, the same three nodes that are brokers. One voter is the **active controller**; a metadata change counts only when a **majority** (2 of 3) has it. Measured: killing the active controller produced a new one in **3.05 s** (fetch timeout 1.7 s, one failed vote, then elected). A producer to a partition whose leader was healthy still waited **12.4 s**, because the killed node was in that partition's ISR and had to be fenced first. With **two** voters gone, the surviving partition leader kept accepting `acks=1` writes (100 in 344 ms), but `acks=all` and topic creation timed out, and a node started alone exited after about **41 s** with `Received a fatal error while waiting for the controller to acknowledge that we are caught up`.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| KRaft | Kafka's built-in metadata quorum (replaced ZooKeeper; required since Kafka 4.0) |
+| Voter | A controller that takes part in Raft elections and must store the metadata log. Lab: nodes 1, 2, 3 (`process.roles=broker,controller`) |
+| Active controller | The Raft leader: the only node that writes metadata records (`LeaderId` in `kafka-metadata-quorum.sh describe --status`) |
+| `__cluster_metadata` | The metadata log: `PARTITION_RECORD`, `PARTITION_CHANGE_RECORD`, `REGISTER_BROKER_RECORD`, `BROKER_REGISTRATION_CHANGE_RECORD` … |
+| Majority | 2 of 3 voters. A record is committed (and applied) only when a majority has it |
+| Fetch timeout | `controller.quorum.fetch.timeout.ms` = 2,000 ms: a voter that hears nothing from the leader for this long starts an election |
+| Prospective / candidate | Raft states while electing (Kafka 4.x adds a pre-vote "prospective" state, KIP-996) |
+| **✓ / ✗** | Done / blocked or failed |
+
+`kafka-metadata-quorum.sh describe --replication` on the healthy cluster:
+
+```text
+NodeId  LogEndOffset  Lag  Status
+1       91            0    Leader
+2       91            0    Follower
+3       91            0    Follower
+```
+
+And the records behind Concept 4's ELR test, decoded from the metadata log with `kafka-dump-log.sh --cluster-metadata-decoder`:
+
+```text
+"type":"PARTITION_CHANGE_RECORD", "data":{"partitionId":0, "isr":[4], "eligibleLeaderReplicas":[1]}
+"type":"PARTITION_CHANGE_RECORD", "data":{"partitionId":0, "isr":[], "leader":-1, "eligibleLeaderReplicas":[1,4], "lastKnownElr":[4]}
+"type":"PARTITION_CHANGE_RECORD", "data":{"partitionId":0, "eligibleLeaderReplicas":[4]}
+```
+
+## The active controller dies
+
+<Flow
+  title="Killing the active controller (node 3) while producing to partition 0"
+  height={370}
+  nodes={[
+    { id: 'c1', label: 'Node 1 · voter', sub: 'follower', x: 20, y: 20, w: 180 },
+    { id: 'c3', label: 'Node 3 · active', sub: 'controller leader', x: 300, y: 20, w: 200 },
+    { id: 'c2', label: 'Node 2 · voter', sub: 'follower', x: 600, y: 20, w: 180 },
+    { id: 'elect', label: '✓ node 1 leads', sub: 'epoch 19', x: 20, y: 150, w: 200 },
+    { id: 'log', label: '__cluster_metadata', sub: 'HW 3370', x: 300, y: 150, w: 200 },
+    { id: 'prod', label: 'Producer', sub: 'acks=all, P0', x: 580, y: 150, w: 200 },
+    { id: 'fence', label: '✓ node 3 fenced', sub: 'out of every ISR', x: 300, y: 290, w: 200 },
+    { id: 'stall', label: '✗ send waits 12.4 s', sub: 'P0 ISR had node 3', x: 580, y: 290, w: 200 },
+  ]}
+  edges={[
+    { id: 'c1-c3', from: 'c1', to: 'c3', label: 'fetch' },
+    { id: 'c2-c3', from: 'c2', to: 'c3', label: 'fetch' },
+    { id: 'c3-log', from: 'c3', to: 'log' },
+    { id: 'c1-el', from: 'c1', to: 'elect' },
+    { id: 'el-log', from: 'elect', to: 'log', label: 'writes' },
+    { id: 'log-fence', from: 'log', to: 'fence' },
+    { id: 'prod-stall', from: 'prod', to: 'stall' },
+    { id: 'fence-stall', from: 'fence', to: 'stall' },
+  ]}
+  cases={[
+    {
+      title: 'Healthy quorum',
+      path: 'node 3 appends metadata ✓ → nodes 1 and 2 fetch ✓ → majority has it → committed ✓',
+      summary: 'Controllers replicate metadata the way followers replicate partitions.',
+      steps: [
+        {
+          title: 'The active controller writes records',
+          note: 'Every ISR change, election and broker registration is appended by node 3 to __cluster_metadata. MaxFollowerLag was 0, MaxFollowerLagTimeMs 304 in describe --status.',
+          active: ['c3', 'log'],
+          edges: ['c3-log'],
+        },
+        {
+          title: 'Voters fetch, the majority commits',
+          note: 'Nodes 1 and 2 fetch the metadata log from node 3 (pull, like partition followers). As soon as one of them has a record, 2 of 3 voters do: it is committed and every broker applies it.',
+          active: ['c1', 'c2', 'c3'],
+          edges: ['c1-c3', 'c2-c3'],
+        },
+      ],
+    },
+    {
+      title: 'docker kill node 3',
+      path: 'node 3 ✗ killed → node 1 fetch timeout 1.7 s → vote 1 ✗ not granted → vote 2 ✓ → node 1 leads (3.05 s) → fences node 3 → P0 ISR shrinks → send released after 12.4 s',
+      summary: 'A new controller in 3 s; the data plane still waits for the 9 s fencing.',
+      steps: [
+        {
+          title: 'Node 3 dies at 01:10:23.34',
+          note: 'docker kill mq-broker3. Node 3 was the active controller and also a follower of partition 0 (leader node 2). The producer is sending acks=all to partition 0 every 50 ms.',
+          code: 'docker kill mq-broker3',
+          active: ['c3', 'prod'],
+          subs: { c3: '✗ killed', prod: 'sending' },
+        },
+        {
+          title: 'Fetch timeout, then an election',
+          note: 'Node 1\'s log: 01:10:25.00 "Transitioning to Prospective state due to fetch timeout" (1.7 s), 01:10:25.07 candidate for epoch 18, 01:10:26.37 "Election was not granted, transitioning to prospective", candidate for epoch 19, and 01:10:26.39 "Completed transition to Leader". 3.05 s from kill to new controller.',
+          active: ['c1', 'c2', 'elect'],
+          edges: ['c1-el'],
+          subs: { elect: '✓ 3.05 s after kill' },
+        },
+        {
+          title: 'The new controller fences node 3',
+          note: 'Node 1 must still wait for node 3\'s broker session (9 s without heartbeats) before fencing it. Then it writes PARTITION_CHANGE_RECORDs removing node 3 from every ISR.',
+          active: ['elect', 'log', 'fence'],
+          edges: ['el-log', 'log-fence'],
+          subs: { log: 'ISR changes' },
+        },
+        {
+          title: 'Partition 0 can acknowledge again',
+          note: 'Partition 0\'s leader (node 2) never failed, but its ISR still listed node 3, so acks=all sends waited for it. One send waited 12,407 ms; after node 3 was removed from the ISR, 314 of 314 were acknowledged.',
+          active: ['fence', 'prod', 'stall'],
+          edges: ['fence-stall', 'prod-stall'],
+          subs: { prod: '✓ acks resume' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Two of three voters gone
+
+<Flow
+  title="Nodes 2 and 3 paused: no metadata majority"
+  height={370}
+  nodes={[
+    { id: 'n1', label: 'Node 1 · broker', sub: 'leads partition 2', x: 20, y: 20, w: 200 },
+    { id: 'n2', label: 'Node 2', sub: 'voter', x: 300, y: 20, w: 180 },
+    { id: 'n3', label: 'Node 3', sub: 'voter', x: 580, y: 20, w: 180 },
+    { id: 'prod', label: 'Producer', sub: 'partition 2', x: 20, y: 160, w: 170 },
+    { id: 'admin', label: 'Admin client', sub: 'create topic', x: 300, y: 160, w: 180 },
+    { id: 'alone', label: '✗ exits after 41 s', sub: 'no quorum to join', x: 580, y: 160, w: 200 },
+    { id: 'a1', label: '✓ acks=1 accepted', sub: '100 in 344 ms', x: 20, y: 300, w: 190 },
+    { id: 'aall', label: '✗ acks=all timed out', sub: 'ISR cannot shrink', x: 230, y: 300, w: 200 },
+    { id: 'create', label: '✗ create timed out', sub: 'no metadata write', x: 470, y: 300, w: 190 },
+  ]}
+  edges={[
+    { id: 'n1-n2', from: 'n1', to: 'n2', label: 'vote' },
+    { id: 'n2-n3', from: 'n2', to: 'n3' },
+    { id: 'p-n1', from: 'prod', to: 'n1', label: 'produce' },
+    { id: 'p-a1', from: 'prod', to: 'a1' },
+    { id: 'p-aall', from: 'prod', to: 'aall' },
+    { id: 'ad-n1', from: 'admin', to: 'n1' },
+    { id: 'ad-create', from: 'admin', to: 'create' },
+    { id: 'n3-alone', from: 'n3', to: 'alone' },
+  ]}
+  cases={[
+    {
+      title: 'One voter left running',
+      path: 'nodes 2, 3 ✗ paused → node 1 alone, no majority → acks=1 ✓ → acks=all ✗ → create topic ✗',
+      summary: 'Existing leaders keep serving; nothing that needs a metadata change can happen.',
+      steps: [
+        {
+          title: 'The majority is gone',
+          note: 'docker pause on nodes 2 and 3. Node 1 is still the leader of partition 2 and still running, but it cannot get a vote majority: no metadata record can be committed.',
+          code: 'docker pause mq-broker2 mq-broker3',
+          active: ['n1', 'n2', 'n3'],
+          edges: ['n1-n2', 'n2-n3'],
+          subs: { n2: '✗ paused', n3: '✗ paused' },
+        },
+        {
+          title: 'acks=1 still works',
+          note: 'Partition leadership is held locally by node 1, so plain appends work: 100 acks=1 sends acknowledged in 344 ms. Nobody else can read them safely yet: the followers do not have them.',
+          active: ['prod', 'n1', 'a1'],
+          edges: ['p-n1', 'p-a1'],
+        },
+        {
+          title: 'acks=all cannot finish',
+          note: 'Partition 2\'s ISR still lists nodes 2 and 3. Removing them is a metadata change, which needs the majority that is missing, so the ISR never shrinks and the ack never comes: Local: Message timed out after 11 s.',
+          active: ['prod', 'n1', 'aall'],
+          edges: ['p-n1', 'p-aall'],
+        },
+        {
+          title: 'No new topics',
+          note: 'kafka-topics.sh --create from node 1: org.apache.kafka.common.errors.TimeoutException: Call(callName=createTopics, …) timed out. describe --status also timed out (listNodes).',
+          code: 'kafka-topics.sh --create --topic newtopic --partitions 1 --replication-factor 1',
+          active: ['admin', 'n1', 'create'],
+          edges: ['ad-n1', 'ad-create'],
+        },
+      ],
+    },
+    {
+      title: 'A node started alone',
+      path: 'nodes 1 and 2 stopped → node 3 starts → listener never opens ✗ → exits after ~41 s',
+      summary: 'A combined node cannot even start without a quorum.',
+      steps: [
+        {
+          title: 'Waiting for a controller that never answers',
+          note: 'With nodes 1 and 2 stopped, docker start mq-broker3: its client port refused connections the whole time (the broker opens it only after the controller confirms it is caught up). At about 41 s: ERROR Exiting Kafka due to fatal exception during startup. java.lang.RuntimeException: Received a fatal error while waiting for the controller to acknowledge that we are caught up.',
+          code: 'docker stop mq-broker1 mq-broker2; docker start mq-broker3',
+          active: ['n3', 'alone'],
+          edges: ['n3-alone'],
+          subs: { n3: 'starting', alone: '✗ exit code 1' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Sizing the quorum
+
+| Voters | Survives | Notes |
+|---|---|---|
+| 1 | 0 failures | Lab only |
+| 3 | 1 failure | Common for small clusters; as in this lab |
+| 5 | 2 failures | Common for large clusters, or to survive a zone loss plus maintenance |
+
+Combined nodes (broker + controller in one process, as here) save machines but tie the two roles together: a stopped broker is also a lost vote, and Concept 4 needed an extra broker-only node because two of the three combined nodes could never be down at once. Production clusters usually run dedicated controllers.
+
+<Pitfall>
+Losing the controller majority does not take the cluster down at once, which makes it easy to miss: leaders keep serving, `acks=1` producers see nothing wrong. But no ISR can shrink, no leader can be elected and no topic can be created, so the next broker failure turns into an outage, and `acks=all` producers on any partition with a dead replica hang. Alert on `kafka.controller:type=KafkaController,name=ActiveControllerCount` summing to 1 across the cluster, and on the metadata quorum's `LeaderId`.
+</Pitfall>
+
+## Real-world scenario: a cluster that "works" during a zone outage
+
+A three-node combined cluster spans two zones: two nodes in zone A, one in zone B. Zone A loses power. The node in zone B keeps leading its partitions, and the dashboard shows the `inventory-sync` consumer still reading. But order producers using `acks=all` hang, a deployment that creates a new topic fails with a timeout, and nothing recovers until zone A returns. With voters spread one per zone across three zones (or five voters), losing a zone keeps a majority and the controller can shrink ISRs and elect leaders.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Fencing a broker is a metadata record, written by the active controller |
+| Concept 4 | The ELR is metadata too: its records shown above |
+| [Session 1](/blogs/message-queues/kafka/session-1-the-log/lab) | Same log structure, here used for the cluster's own state |
+
+## Key takeaways
+
+1. Cluster metadata is a replicated log, `__cluster_metadata`, kept by a Raft quorum of controllers.
+2. A dead active controller was replaced in 3.05 s, but partitions that listed the dead node in their ISR still waited for its 9 s fencing.
+3. Without a majority, existing leaders accept `acks=1` writes, but ISR changes, elections and topic creation all stop.
+4. A combined node cannot start without a quorum: it exited after about 41 s.
+5. Size voters for the failures you must survive (3 → one, 5 → two) and spread them across zones.
+
+## Check questions
+
+1. Why did the producer to partition 0 wait 12.4 s when a new controller existed after 3.05 s?
+2. With only node 1 running, why did `acks=1` succeed and `acks=all` fail on the same partition?
+3. What is a "majority" for three voters, and why is two voters no better than one for fault tolerance?
+4. Why could node 3 not start alone, even though it had a full copy of the metadata log?
+5. Which metadata records would you expect when broker 3 is fenced while leading partition 1?
+6. Your cluster has three combined nodes in two zones. What changes would make a zone loss survivable?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-4-replication/concept-5-kraft-controller-quorum/answers">Worked answers to Q1–Q6</DeepDive>

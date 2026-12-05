@@ -1,0 +1,239 @@
+---
+title: "Concept 4: When no in-sync replica is left"
+description: "If every ISR member is down, Kafka keeps the partition offline rather than elect a replica that is missing committed data. An unclean leader election, triggered by hand, brought a partition back on its out-of-sync replica and destroyed 100 acknowledged messages: the returning replica logged 'Truncating prices-0 to offset 50 below high watermark 150'. Kafka 4.3's eligible leader replicas (ELR) kept a safe candidate: an ELR member that had stopped cleanly was elected automatically with nothing lost, while one killed mid-shutdown lost its place."
+type: "concept"
+tags: ["kafka", "unclean-leader-election", "elr", "kip-966", "availability"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#topicconfigs_unclean.leader.election.enable"
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-966%3A+Eligible+Leader+Replicas"
+  - "https://kafka.apache.org/documentation/#basic_ops_leader_balancing"
+---
+
+<Tldr>
+Concept 3's failovers worked because an ISR member was alive. When the **last ISR member dies**, Kafka 4.3 sets the partition's leader to **none**: producers and consumers of that partition stop. A replica that was **not** in sync might be running, but electing it would throw away committed messages it never received. That choice is an **unclean leader election**: off by default, allowed per topic with `unclean.leader.election.enable=true`, and forced with `kafka-leader-election.sh --election-type unclean`. Measured: 100 acknowledged messages (offsets 50–149) vanished and the returning replica truncated them "below high watermark 150". Kafka 4.x adds **ELR** (eligible leader replicas, KIP-966): replicas that left the ISR while it was below `min.insync.replicas` and still hold all committed data. An ELR member that came back after a **clean** stop was elected automatically (17.1 s after `docker start`) with nothing lost; one that had been **killed** lost its ELR seat when it restarted.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Offline partition | `Leader: none`: no replica eligible to lead is alive. Reads and writes fail (`Local: Message timed out` after 10 s in the test) |
+| Unclean leader election | Electing a replica outside the ISR. Brings the partition back, loses whatever the new leader lacks |
+| `unclean.leader.election.enable` | Topic/broker setting, default `false`. The controller checks for unclean candidates every `unclean.leader.election.interval.ms` (300,000 ms here) |
+| ELR | Eligible leader replicas: replicas removed from the ISR while the ISR was below `min.insync.replicas`. They have every committed message, so electing one is clean |
+| LastKnownElr | The last ELR members known when the ELR emptied, kept to help operators choose |
+| Broker-only node | A broker without the controller role (broker 4 in the lab), so it can be stopped without touching the controller quorum |
+| **✓ / ✗** | Safe / data lost or unavailable |
+
+The three-node lab cluster cannot lose two nodes: two of three controllers are needed for any metadata change (Concept 5). So the lab adds **broker 4**, broker only, and builds topics on brokers 3 and 4.
+
+## Unclean election: availability bought with data
+
+<Flow
+  title="prices (replicas 4,3, min.insync.replicas=1): only the out-of-sync replica is left"
+  height={370}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'acks=all', x: 20, y: 20, w: 150 },
+    { id: 'b4', label: 'Broker 4', sub: 'offsets 0–149', x: 260, y: 20, w: 200 },
+    { id: 'ctrl', label: 'Controller', sub: 'ISR 4,3', x: 560, y: 20, w: 200 },
+    { id: 'op', label: 'Operator', sub: 'needs prices back', x: 20, y: 160, w: 150 },
+    { id: 'b3', label: 'Broker 3', sub: 'offsets 0–49', x: 260, y: 160, w: 200 },
+    { id: 'offline', label: '✗ partition offline', sub: 'Leader: none', x: 560, y: 160, w: 200 },
+    { id: 'elected', label: '✓ broker 3 leader', sub: 'epoch 3 from 50', x: 260, y: 300, w: 200 },
+    { id: 'lost', label: '✗ 100 acked lost', sub: 'offsets 50–149', x: 560, y: 300, w: 200 },
+  ]}
+  edges={[
+    { id: 'p-b4', from: 'producer', to: 'b4', label: 'produce' },
+    { id: 'b4-b3', from: 'b4', to: 'b3', label: 'fetch' },
+    { id: 'c-off', from: 'ctrl', to: 'offline' },
+    { id: 'op-c', from: 'op', to: 'ctrl', label: 'unclean' },
+    { id: 'c-b3', from: 'ctrl', to: 'b3', label: 'elect' },
+    { id: 'b3-el', from: 'b3', to: 'elected' },
+    { id: 'el-lost', from: 'elected', to: 'lost' },
+  ]}
+  cases={[
+    {
+      title: 'The ISR dies, the stale replica stays offline',
+      path: 'broker 3 ✗ stopped → 100 more acked on broker 4 only ✓ → broker 4 ✗ stopped → broker 3 starts, not in ISR → ✗ Leader: none',
+      summary: 'Default behaviour: wait for a replica that has the data.',
+      steps: [
+        {
+          title: '50 messages on both replicas',
+          note: 'Topic prices, one partition, replicas 4 and 3, min.insync.replicas=1. 50 acks=all messages (offsets 0–49) reach both.',
+          active: ['producer', 'b4', 'b3'],
+          edges: ['p-b4', 'b4-b3'],
+          subs: { b3: 'offsets 0–49', b4: 'offsets 0–49' },
+        },
+        {
+          title: 'Broker 3 stops; 100 more go to broker 4 only',
+          note: 'docker stop mq-broker3: ISR = {4}, which still meets min.insync.replicas=1, so 100 acks=all sends succeed (offsets 50–149). Broker 3 has none of them.',
+          code: 'docker stop mq-broker3',
+          active: ['producer', 'b4', 'b3', 'ctrl'],
+          edges: ['p-b4'],
+          subs: { b3: '✗ stopped at 50', b4: 'offsets 0–149', ctrl: 'ISR 4' },
+        },
+        {
+          title: 'Broker 4 stops: no leader',
+          note: 'docker stop mq-broker4. kafka-topics: "Leader: none  Replicas: 4,3  Isr:   Elr: 4  LastKnownElr: 4". Then docker start mq-broker3: still Leader: none, because broker 3 is neither in the ISR nor in the ELR. A send failed after 10 s: KafkaJSError: Local: Message timed out.',
+          code: 'docker stop mq-broker4; docker start mq-broker3',
+          active: ['ctrl', 'offline', 'b3'],
+          edges: ['c-off'],
+          subs: { b4: '✗ stopped', b3: 'running, out of sync', ctrl: 'leader none' },
+        },
+      ],
+    },
+    {
+      title: 'Forcing an unclean election',
+      path: 'unclean.leader.election.enable=true → nothing for over 60 s → kafka-leader-election --election-type unclean ✓ → broker 3 leads from 50 → ✗ 100 lost, broker 4 truncates',
+      summary: 'The partition is back; 100 acknowledged messages are not.',
+      steps: [
+        {
+          title: 'Enabling the setting is not instant',
+          note: 'kafka-configs --alter … --add-config unclean.leader.election.enable=true succeeded, but the partition stayed offline for more than 60 s: in KRaft the controller looks for unclean candidates every unclean.leader.election.interval.ms = 300,000 ms.',
+          code: 'kafka-configs.sh --alter --entity-type topics --entity-name prices --add-config unclean.leader.election.enable=true',
+          active: ['op', 'ctrl', 'offline'],
+          edges: ['op-c', 'c-off'],
+        },
+        {
+          title: 'Election by hand',
+          note: '"Successfully completed leader election (UNCLEAN) for partitions prices-0". Now Leader: 3, Isr: 3, and kafka-get-offsets returns prices:0:50. Reading the topic from the beginning: 50 messages.',
+          code: 'kafka-leader-election.sh --election-type unclean --topic prices --partition 0',
+          active: ['op', 'ctrl', 'b3', 'elected'],
+          edges: ['op-c', 'c-b3', 'b3-el'],
+          subs: { ctrl: 'ISR 3', elected: '✓ log end 50' },
+        },
+        {
+          title: 'Broker 4 throws its copy away',
+          note: 'docker start mq-broker4. It follows broker 3 and logs: WARN Truncating prices-0 to offset 50 below high watermark 150. Offsets 50–149 had been committed and acknowledged; they are gone from every replica. Broker 4\'s epoch file: "0 0 / 3 50".',
+          active: ['b4', 'b3', 'elected', 'lost'],
+          edges: ['b4-b3', 'el-lost'],
+          subs: { b4: 'truncated to 50', lost: '✗ 100 of 100' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## ELR: a safe candidate after the ISR is gone
+
+<Flow
+  title="stock2 (replicas 4,1, min.insync.replicas=2): who may lead when both are down"
+  height={370}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'acks=1', x: 20, y: 20, w: 150 },
+    { id: 'b4', label: 'Broker 4 · leader', sub: 'LEO 50 · HW 50', x: 260, y: 20, w: 200 },
+    { id: 'ctrl', label: 'Controller', sub: 'ISR 4,1  ELR —', x: 560, y: 20, w: 200 },
+    { id: 'b1', label: 'Broker 1', sub: 'in ISR', x: 260, y: 160, w: 200 },
+    { id: 'offline', label: '✗ Leader: none', sub: 'ISR empty', x: 560, y: 160, w: 200 },
+    { id: 'inelr', label: '✓ in ELR', sub: 'has all committed', x: 120, y: 300, w: 180 },
+    { id: 'outelr', label: '✗ dropped from ELR', sub: 'unclean shutdown', x: 330, y: 300, w: 200 },
+    { id: 'elected', label: '✓ broker 4 elected', sub: '0 lost', x: 560, y: 300, w: 200 },
+  ]}
+  edges={[
+    { id: 'p-b4', from: 'producer', to: 'b4', label: 'acks=1' },
+    { id: 'b4-b1', from: 'b4', to: 'b1', label: 'fetch' },
+    { id: 'c-b4', from: 'ctrl', to: 'b4', label: 'ISR' },
+    { id: 'c-off', from: 'ctrl', to: 'offline' },
+    { id: 'b1-in', from: 'b1', to: 'inelr' },
+    { id: 'b1-out', from: 'b1', to: 'outelr' },
+    { id: 'off-el', from: 'offline', to: 'elected' },
+  ]}
+  cases={[
+    {
+      title: 'The ISR shrinks below the minimum: ELR fills',
+      path: 'broker 1 ✗ stopped → ISR 4, below 2 → broker 1 moves to ✓ ELR → 20 acks=1 sends ✓ but HW stays 50 → broker 4 ✗ stopped → Leader: none, ELR 1,4',
+      summary: 'Replicas that leave a below-minimum ISR keep their right to lead.',
+      steps: [
+        {
+          title: 'Broker 1 leaves; it goes to the ELR',
+          note: 'After 50 acks=all messages (both replicas), docker stop mq-broker1. The metadata log recorded: PARTITION_CHANGE_RECORD isr [4], eligibleLeaderReplicas [1]. The ISR fell below min.insync.replicas=2, and broker 1 had every committed message, so it is kept as eligible.',
+          code: 'docker stop mq-broker1',
+          active: ['b1', 'ctrl', 'inelr'],
+          edges: ['b1-in'],
+          subs: { b1: '✗ stopped', ctrl: 'ISR 4  ELR 1' },
+        },
+        {
+          title: 'acks=1 writes go in above the HW',
+          note: '20 acks=1 sends were acknowledged at offsets 50–69 (they bypass min.insync.replicas), and the HW stayed at 50, the same rule as Concept 2. Committed data is still exactly what broker 1 holds.',
+          active: ['producer', 'b4', 'ctrl'],
+          edges: ['p-b4', 'c-b4'],
+          subs: { b4: 'LEO 70 · HW 50' },
+        },
+        {
+          title: 'Broker 4 stops: offline, two candidates',
+          note: 'docker stop mq-broker4. Broker 4 leads nothing else and is not a controller, so its controlled shutdown finished inside the 10 s grace period (exit code 143: clean). Record: isr [], leader -1, eligibleLeaderReplicas [1,4], lastKnownElr [4].',
+          active: ['b4', 'ctrl', 'offline'],
+          edges: ['c-off'],
+          subs: { b4: '✗ stopped cleanly', ctrl: 'ISR —  ELR 1,4' },
+        },
+      ],
+    },
+    {
+      title: 'A killed member loses its seat, a clean one is elected',
+      path: 'broker 1 restarts after an unclean shutdown → ✗ removed from ELR → broker 4 (clean) starts → ✓ elected from ELR → HW 70, nothing lost',
+      summary: 'The ELR trusts only replicas whose log it can vouch for.',
+      steps: [
+        {
+          title: 'Broker 1 had been killed',
+          note: 'Broker 1 had been stopped with docker stop\'s default 10 s: its log shows "Beginning controlled shutdown" at 01:02:15 and nothing more until the restart. Killed mid-shutdown, it counts as an unclean shutdown, so on re-registration the controller removed it: PARTITION_CHANGE_RECORD eligibleLeaderReplicas [4]. Partition still offline.',
+          code: 'docker start mq-broker1',
+          active: ['b1', 'outelr', 'ctrl', 'offline'],
+          edges: ['b1-out', 'c-off'],
+          subs: { ctrl: 'ISR —  ELR 4', b1: 'running, not eligible' },
+        },
+        {
+          title: 'Broker 4 returns and is elected',
+          note: 'docker start mq-broker4: it became leader 17.1 s after the start command (JVM start included) without any operator action, then Isr 4 → 1,4. kafka-get-offsets: stock2:0:70. All 50 committed messages and even the 20 acks=1 messages survived, because the new leader had them.',
+          code: 'docker start mq-broker4',
+          active: ['offline', 'elected', 'b4', 'b1'],
+          edges: ['off-el', 'b4-b1'],
+          subs: { elected: '✓ HW 70', b4: 'leader · ISR 4,1' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What to do when a partition is offline
+
+| Situation | Action | Cost |
+|---|---|---|
+| A former ISR or ELR member can be restarted | Restart it; it is elected automatically | Downtime until it is back |
+| Only out-of-sync replicas exist, the data matters | Keep the partition offline, recover the disk of a former ISR member | Longer downtime |
+| Only out-of-sync replicas exist, availability matters more | `kafka-leader-election.sh --election-type unclean` | Every message the new leader lacks is lost for good, including acknowledged ones |
+
+<Pitfall>
+An unclean election is not reversible. When the old ISR member returns, it truncates its log to the new leader's, so the only complete copy is destroyed automatically. Before forcing one, copy the partition directory from any surviving disk of the old leader (`/tmp/kafka-logs/prices-0` here), and know which offset range you are giving up: the lost range is between the new leader's log end and the old high watermark.
+</Pitfall>
+
+## Real-world scenario: two broker hosts lost in one zone
+
+A cluster runs three brokers but someone placed two of them in the same availability zone. The zone goes down. Partitions whose ISR was only those two brokers go offline; the third broker has stale replicas for some of them because it had been slow. The on-call engineer sees `Leader: none` for the `payments` topic. Forcing an unclean election would restore the topic and silently drop the last minutes of payment events, which the reconciliation job would then report as missing transfers. The right move is to wait for the zone or recover a disk, and to fix the placement (`broker.rack` with rack-aware replica assignment) so that a partition's replicas never share a zone.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | `min.insync.replicas` also decides who enters the ELR |
+| Concept 3 | Clean vs killed shutdown, here deciding leader eligibility |
+| Concept 5 | Why the three combined nodes cannot lose two members |
+
+## Key takeaways
+
+1. When the whole ISR is gone, Kafka leaves the partition offline by default rather than lose committed data.
+2. An unclean election brings it back on a stale replica: 100 acknowledged messages lost, and the old leader truncated its complete copy.
+3. In KRaft, enabling `unclean.leader.election.enable` waits for a 5-minute check; `kafka-leader-election.sh` acts at once.
+4. ELR (Kafka 4.x) keeps replicas that left a below-minimum ISR as safe candidates; a cleanly stopped one was elected automatically with nothing lost.
+5. A replica killed mid-shutdown is dropped from the ELR when it restarts.
+
+## Check questions
+
+1. Why did broker 3 not become leader as soon as it started, although it was the only live replica?
+2. Which exact offsets were lost in the unclean election, and why were they "committed"?
+3. Why did broker 1 enter the ELR when it stopped, while in Concept 2 broker 2, stopped first, did not?
+4. Why was broker 1 removed from the ELR on restart, and what would have kept it?
+5. The 20 `acks=1` messages survived in the ELR case. Would they survive if broker 1 had been elected instead?
+6. Your topic has `unclean.leader.election.enable=true` and a partition goes offline. How long until it comes back on its own, and what decides it?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-4-replication/concept-4-unclean-election-and-elr/answers">Worked answers to Q1–Q6</DeepDive>

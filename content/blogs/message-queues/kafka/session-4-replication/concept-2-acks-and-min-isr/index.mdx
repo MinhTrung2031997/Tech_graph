@@ -1,0 +1,261 @@
+---
+title: "Concept 2: acks and min.insync.replicas"
+description: "acks decides when the producer gets its answer; min.insync.replicas decides how many copies an acks=all write needs. With min.insync.replicas=2 and two of three brokers stopped, acks=all sends failed with 'Broker: Not enough in-sync replicas' after about 9.4 s each, while acks=1 sends were accepted in 0.4 ms but stayed unreadable: Kafka 4.3 did not move the high watermark while the ISR was below the minimum. On a healthy cluster acks=all cost 0.02–0.05 ms more than acks=1 at the median."
+type: "concept"
+tags: ["kafka", "acks", "min-insync-replicas", "durability", "high-watermark"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#producerconfigs_acks"
+  - "https://kafka.apache.org/documentation/#topicconfigs_min.insync.replicas"
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-966%3A+Eligible+Leader+Replicas"
+  - "https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md"
+---
+
+<Tldr>
+`acks` is a **producer** setting: `0` = do not wait, `1` = wait for the leader's append, `all` (`-1`) = wait until every replica in the ISR has the message. `min.insync.replicas` is a **topic/broker** setting: an `acks=all` write is refused unless the ISR has at least that many members. Together they set the guarantee: with replication factor 3, `min.insync.replicas=2` and `acks=all`, an acknowledged message is on at least two brokers. Measured on the 3-broker lab cluster: median send latency **0.02–0.05 ms** (acks=0), **0.15–0.27 ms** (acks=1), **0.20–0.28 ms** (acks=all). With two brokers stopped (ISR = 1): every `acks=all` send failed with **`Broker: Not enough in-sync replicas`**; `acks=1` sends were **acknowledged** at offsets 24533–24535, but the high watermark stayed at **24533**, so no consumer could read them until a second replica came back.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `acks=0` | The producer does not wait for any reply. The client gets no offset back (`-1001` here) and never learns about failures |
+| `acks=1` | The leader replies after appending to its own log |
+| `acks=all` / `-1` | The leader replies after every replica in the current ISR has the message. Default in librdkafka and in the Java client since 3.0 |
+| `min.insync.replicas` | Minimum ISR size for an `acks=all` write. Default 1. Set per topic here: 2 |
+| `NOT_ENOUGH_REPLICAS` | The error a leader returns when ISR size is below `min.insync.replicas`. Retriable: the client keeps retrying until `message.timeout.ms` |
+| High watermark (HW) | Last committed offset + 1; consumers read below it (Concept 1) |
+| **✓ / ✗** | Check passed / refused or not visible |
+
+Latency of 2,000 sends, one at a time, `linger.ms=0`, three runs (all three brokers healthy):
+
+| acks | p50 (ms) | p99 (ms) | What the producer knows when it returns |
+|---|---|---|---|
+| 0 | 0.02–0.05 | 0.16–0.18 | Nothing: the request left the socket |
+| 1 | 0.15–0.27 | 0.37–1.03 | The leader appended it |
+| all | 0.20–0.28 | 0.60–1.37 | Every ISR member appended it |
+
+On one host the network is fast, so `acks=all` costs little: the followers' fetches are already parked on the leader and return the moment data arrives. Across availability zones each `acks=all` send pays one extra round trip. With the client's default `linger.ms` of 5 ms, all three rows measured 5.7–6.7 ms at p50: batching delay hides the difference completely.
+
+## acks=all when brokers disappear
+
+<Flow
+  title="acks=all with min.insync.replicas=2 on partition 2"
+  height={370}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'acks=all', x: 20, y: 20, w: 150 },
+    { id: 'leader', label: 'Broker 1 · leader', sub: 'min.insync = 2', x: 300, y: 20, w: 200 },
+    { id: 'f2', label: 'Broker 2', sub: 'follower', x: 600, y: 20, w: 180 },
+    { id: 'f3', label: 'Broker 3', sub: 'follower', x: 600, y: 140, w: 180 },
+    { id: 'ok', label: '✓ ISR ≥ 2', sub: 'write accepted', x: 220, y: 170, w: 150 },
+    { id: 'no', label: '✗ ISR = 1', sub: 'write refused', x: 400, y: 170, w: 160 },
+    { id: 'ack', label: '✓ acked', sub: 'offset returned', x: 20, y: 300, w: 170 },
+    { id: 'err', label: '✗ NotEnoughReplicas', sub: 'retried, then failed', x: 400, y: 300, w: 200 },
+  ]}
+  edges={[
+    { id: 'p-l', from: 'producer', to: 'leader', label: 'produce' },
+    { id: 'l-f2', from: 'leader', to: 'f2', label: 'fetch' },
+    { id: 'l-f3', from: 'leader', to: 'f3', label: 'fetch' },
+    { id: 'l-ok', from: 'leader', to: 'ok' },
+    { id: 'l-no', from: 'leader', to: 'no' },
+    { id: 'ok-ack', from: 'ok', to: 'ack' },
+    { id: 'no-err', from: 'no', to: 'err' },
+  ]}
+  cases={[
+    {
+      title: 'ISR 1,2,3: all healthy',
+      path: 'leader: ISR 3 ≥ 2 ✓ → append → broker 2 ✓ + broker 3 ✓ fetch → HW moves → ✓ acked',
+      summary: 'The normal path: the leader waits for all three, not for two.',
+      steps: [
+        {
+          title: 'The leader checks the ISR size',
+          note: 'Before appending an acks=all batch, the leader compares the current ISR size (3) with min.insync.replicas (2). 3 ≥ 2: accepted.',
+          active: ['producer', 'leader', 'ok'],
+          edges: ['p-l', 'l-ok'],
+          subs: { leader: 'ISR 1,2,3' },
+        },
+        {
+          title: 'It waits for the whole ISR',
+          note: 'min.insync.replicas is a floor, not a quorum: with three replicas in the ISR, the leader waits for both followers, not for the first one. Median 0.20–0.28 ms on this host.',
+          active: ['leader', 'f2', 'f3', 'ok', 'ack'],
+          edges: ['l-f2', 'l-f3', 'ok-ack'],
+          subs: { ack: '✓ p50 0.24 ms' },
+        },
+      ],
+    },
+    {
+      title: 'ISR 1,2: one broker down',
+      path: 'broker 3 ✗ stopped → ISR 2 ≥ 2 ✓ → broker 2 ✓ fetch → ✓ acked (two copies)',
+      summary: 'Losing one of three brokers costs nothing but redundancy.',
+      steps: [
+        {
+          title: 'Broker 3 stops',
+          note: 'docker stop mq-broker3: the controller removes it from the ISR. ISR = {1,2}, still ≥ 2.',
+          code: 'docker stop mq-broker3',
+          active: ['f3', 'leader'],
+          subs: { f3: '✗ stopped', leader: 'ISR 1,2' },
+        },
+        {
+          title: 'Writes continue with two copies',
+          note: 'The leader waits only for broker 2 now. Every acknowledged message is on two brokers; one more failure would still not lose it.',
+          active: ['producer', 'leader', 'f2', 'ok', 'ack'],
+          edges: ['p-l', 'l-f2', 'l-ok', 'ok-ack'],
+          subs: { ack: '✓ two copies' },
+        },
+      ],
+    },
+    {
+      title: 'ISR 1: two brokers down',
+      path: 'broker 2 ✗ + broker 3 ✗ → ISR 1 below 2 ✗ → NOT_ENOUGH_REPLICAS → client retries ~9.4 s → ✗ failed',
+      summary: 'The topic refuses writes it cannot store twice.',
+      steps: [
+        {
+          title: 'ISR shrinks to the leader alone',
+          note: 'With brokers 2 and 3 stopped, kafka-topics showed Isr: 1 for all three partitions, and Elr: 3 (Concept 4 explains the ELR column).',
+          code: 'docker stop mq-broker2 mq-broker3',
+          active: ['f2', 'f3', 'leader'],
+          subs: { f2: '✗ stopped', f3: '✗ stopped', leader: 'ISR 1' },
+        },
+        {
+          title: 'The leader refuses the write',
+          note: 'ISR size 1 is below min.insync.replicas 2: the leader answers NOT_ENOUGH_REPLICAS without appending. The error is retriable, so the client retried until message.timeout.ms (10 s in the test).',
+          active: ['producer', 'leader', 'no'],
+          edges: ['p-l', 'l-no'],
+        },
+        {
+          title: 'The application sees the failure',
+          note: 'All 3 sends failed after about 9.4 s each with: KafkaJSProtocolError: Broker: Not enough in-sync replicas. Nothing was appended for them. The Java client calls this NotEnoughReplicasException.',
+          active: ['no', 'err'],
+          edges: ['no-err'],
+          subs: { err: '✗ 3 of 3 failed' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## acks=1 below the minimum: accepted but invisible
+
+`min.insync.replicas` applies only to `acks=all` writes. With the ISR down to one broker, an `acks=1` producer still gets its ack. What surprised us is what consumers saw.
+
+<Flow
+  title="acks=1 with ISR 1 below min.insync.replicas 2"
+  height={370}
+  nodes={[
+    { id: 'producer', label: 'Producer', sub: 'acks=1', x: 20, y: 20, w: 150 },
+    { id: 'leader', label: 'Broker 1 · leader', sub: 'LEO 24533 · HW 24533', x: 300, y: 20, w: 200 },
+    { id: 'f3', label: 'Broker 3', sub: '✗ stopped', x: 600, y: 20, w: 180 },
+    { id: 'low', label: 'Offsets 24530–24532', sub: 'below the HW', x: 210, y: 160, w: 200 },
+    { id: 'high', label: 'Offsets 24533–24535', sub: 'above the HW', x: 450, y: 160, w: 200 },
+    { id: 'consumer', label: 'Consumer', sub: 'from 24530', x: 20, y: 300, w: 160 },
+    { id: 'rok', label: '✓ readable', sub: 'msg-95 … msg-97', x: 230, y: 300, w: 170 },
+    { id: 'rno', label: '✗ not readable', sub: 'TimeoutException', x: 450, y: 300, w: 200 },
+  ]}
+  edges={[
+    { id: 'p-l', from: 'producer', to: 'leader', label: 'acks=1' },
+    { id: 'l-low', from: 'leader', to: 'low' },
+    { id: 'l-high', from: 'leader', to: 'high' },
+    { id: 'low-rok', from: 'low', to: 'rok' },
+    { id: 'high-rno', from: 'high', to: 'rno' },
+    { id: 'c-rok', from: 'consumer', to: 'rok' },
+    { id: 'f3-l', from: 'f3', to: 'leader', label: 'fetch' },
+  ]}
+  cases={[
+    {
+      title: 'ISR 1: the ack comes, the HW does not move',
+      path: 'leader appends 24533–24535 ✓ → producer ✓ acked → HW stays 24533 → consumer reads up to 24532 ✓, then ✗ nothing',
+      summary: 'Kafka 4.x keeps the HW still while the ISR is below the minimum.',
+      steps: [
+        {
+          title: 'Three acks=1 sends succeed',
+          note: 'Same cluster state (brokers 2 and 3 stopped). Three acks=1 sends to partition 2: all acknowledged in 2 ms total, at offsets 24533, 24534, 24535. The leader\'s LEO is 24536.',
+          active: ['producer', 'leader', 'high'],
+          edges: ['p-l', 'l-high'],
+          subs: { leader: 'LEO 24536 · HW 24533', producer: '✓ 3 acked' },
+        },
+        {
+          title: 'The HW stays at 24533',
+          note: 'kafka-get-offsets returned orders:2:24533. With an ISR of one, the HW would normally follow the leader\'s LEO. Kafka 4.3 (KIP-966) does not advance the HW while the ISR is smaller than min.insync.replicas, so an acked message that exists on one broker only is not exposed.',
+          code: 'kafka-get-offsets.sh --topic orders --partitions 2      # orders:2:24533',
+          active: ['leader', 'low', 'high'],
+          edges: ['l-low'],
+        },
+        {
+          title: 'A consumer stops at 24532',
+          note: 'kafka-console-consumer from offset 24530 printed msg-95, msg-96, msg-97 (offsets 24530–24532), then waited and exited with TimeoutException: 3 messages processed. The three acknowledged messages were invisible.',
+          active: ['consumer', 'rok', 'low', 'high', 'rno'],
+          edges: ['c-rok', 'low-rok', 'high-rno'],
+          subs: { rno: '✗ 24533+ hidden' },
+        },
+      ],
+    },
+    {
+      title: 'Broker 3 returns: the HW catches up',
+      path: 'broker 3 starts → fetches 24533–24535 ✓ → ISR 1,3 ≥ 2 → HW 24536 ✓ → consumer reads them ✓',
+      summary: 'The messages become readable once a second replica has them.',
+      steps: [
+        {
+          title: 'A second replica fetches them',
+          note: 'docker start mq-broker3: it fetches the missing offsets from the leader and rejoins: Isr 1,3 for all partitions.',
+          code: 'docker start mq-broker3',
+          active: ['f3', 'leader'],
+          edges: ['f3-l'],
+          subs: { f3: '✓ in ISR', leader: 'LEO 24536 · HW 24536' },
+        },
+        {
+          title: 'Readable',
+          note: 'kafka-get-offsets returned 24536 about 5 s after the start command, and the consumer from 24533 printed all three messages.',
+          active: ['high', 'rok', 'consumer'],
+          edges: ['c-rok'],
+          subs: { high: 'now below the HW', rok: '✓ 24533–24535' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Choosing the settings
+
+| Goal | Producer | Topic | What you accept |
+|---|---|---|---|
+| No acknowledged message lost with one broker down | `acks=all` | RF 3, `min.insync.replicas=2` | Writes fail when 2 of 3 replicas are down |
+| Writes never stop | `acks=1` | RF 3, any | Acknowledged messages can be lost on leader failure (Concept 3) |
+| Metrics, logs where loss is fine | `acks=0` or `1` | RF 2–3 | No error reporting with `acks=0` |
+| The trap | `acks=all` | `min.insync.replicas=1` (the default) | `acks=all` succeeds with one copy: measured below |
+
+With `min.insync.replicas=1` and the ISR down to a single broker, 10 `acks=all` sends to the `prices` topic all succeeded: `acks=all` means "all of the current ISR", and an ISR of one is "all".
+
+<Pitfall>
+`acks=all` on its own is **not** a durability guarantee. With the default `min.insync.replicas=1`, a leader whose followers have dropped out acknowledges `acks=all` writes it alone holds. Set `min.insync.replicas` to replication factor − 1 on every topic whose messages you cannot lose, or as a broker default.
+</Pitfall>
+
+## Real-world scenario: an order topic that refuses writes during maintenance
+
+A team runs `orders` with RF 3 and `min.insync.replicas=2`. During a rolling upgrade one broker is down by design; a second one crashes. Produce calls start failing with `NOT_ENOUGH_REPLICAS` after the client's delivery timeout. That is the setting doing its job: the alternative is accepting orders that exist on one disk. The order service needs a plan for it: buffer locally and retry, or return "try again" to the marketplace webhook (Shopee and TikTok Shop both retry webhooks that fail). Rolling upgrades should wait until every partition's ISR is back to 3 before stopping the next broker (`kafka-topics.sh --describe --under-replicated-partitions` prints nothing when it is).
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | The ISR and high watermark these settings act on |
+| Concept 3 | `acks=1` vs `acks=all` when the leader actually dies: 200 messages lost vs 0 |
+| [Session 2 lab](/blogs/message-queues/kafka/session-2-producers/lab) | Batching and `linger.ms`, which dominate latency at default settings |
+
+## Key takeaways
+
+1. `acks` is the producer's question ("who must have it?"); `min.insync.replicas` is the topic's rule ("how many is enough?").
+2. RF 3 + `min.insync.replicas=2` + `acks=all` = an acknowledged message is on two brokers.
+3. Below the minimum, `acks=all` writes fail with `Not enough in-sync replicas` after the client's retries run out.
+4. Kafka 4.3 accepted `acks=1` writes below the minimum but did not expose them to consumers until a second replica had them.
+5. On one host `acks=all` cost under 0.1 ms more than `acks=1`; the default `linger.ms` hides even that.
+
+## Check questions
+
+1. With RF 3, `min.insync.replicas=2` and all three in the ISR, how many followers does the leader wait for on an `acks=all` write?
+2. Why did each failing `acks=all` send take about 9.4 s instead of failing at once?
+3. The `acks=1` sends were acknowledged but not readable. What does the high watermark rule protect the consumer from?
+4. What does `acks=all` mean with `min.insync.replicas=1` and an ISR of one?
+5. Why did the three acks settings measure about 6 ms each with the client defaults?
+6. Your topic has RF 2 and `min.insync.replicas=2`. What happens during a rolling restart?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-4-replication/concept-2-acks-and-min-isr/answers">Worked answers to Q1–Q6</DeepDive>
