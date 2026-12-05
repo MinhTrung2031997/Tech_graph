@@ -1,0 +1,239 @@
+---
+title: "Concept 4: Locks, crashes and long jobs"
+description: "A share group protects an acquired record with a lock (30 s by default). Measured: a worker that hung kept its record until the lock expired, 30.2 s (15.0 s with a 15 s lock), and a second worker then processed it again while the first was still busy; a worker whose process died lost its record within 0.8 s. A 45 s job without renewal ran twice, and the late ACCEPT reported no error. With RENEW every 20 s, a 60 s job kept its record and was accepted once. Share groups still have no delays, priorities, schedules or dead-letter copies."
+type: "concept"
+tags: ["kafka", "share-groups", "acquisition-lock", "renew", "kip-1222", "work-queue"]
+status: "draft"
+sources:
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-932%3A+Queues+for+Kafka"
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-1222:+Acquisition+lock+timeout+renewal+in+share+consumer+explicit+mode"
+  - "https://kafka.apache.org/documentation/#sharegroupconfigs"
+---
+
+<Tldr>
+An acquired record belongs to one worker until it is acknowledged or its **acquisition lock** expires (`share.record.lock.duration.ms`, 30 s, at most 60 s on the broker). Four endings were measured:
+- **Hung worker:** a worker that hung while staying connected kept job-1 for **30.2 s** (15.0 s with a 15 s lock). A second worker then got it with delivery count 2 and processed it while the first was still busy.
+- **Crashed worker:** a worker whose JVM died lost the record at once; the idle second worker had it **0.8 s** after the crash.
+- **Long job without renewal:** a 45 s job ran **twice**, and the first worker's ACCEPT at 45 s was reported as **ok**: nothing warned it that the record had moved on.
+- **Long job with RENEW:** sending **RENEW** (Kafka 4.2+) every 20 s kept a 60 s job on its worker and gave one ACCEPT. The client hands the renewed record back through `poll()`, and acknowledging the old object fails with `The record cannot be acknowledged.`
+
+What share groups still lack for a job queue: delays, priorities, schedules, a dead-letter copy, rate limits and job state.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Acquisition lock | Timer the broker starts when it gives a record to a member; at expiry the record is available again |
+| `share.record.lock.duration.ms` | Lock length per group: 30,000 ms default; the broker allows 15,000–60,000 ms |
+| Hung worker | Still connected and heartbeating, but not acknowledging (stuck call, long GC, deadlock) |
+| Crashed worker | Process gone; its connection closes |
+| RENEW | Acknowledgement type (KIP-1222, Kafka 4.2+) that restarts the lock without changing the record's state |
+| Delivery count | Rises on every acquisition, including after an expired lock |
+| **✓ / ✗** | Lock renewed or record accepted once / lock expired, worker crashed, or record processed twice |
+
+The lab ran each scenario with two workers on a 1-partition topic: W1 took `job-1` and misbehaved, while W2 was started once W1 held `job-1` and processed everything else.
+
+<Flow
+  title="A worker holding job-1: four endings"
+  height={460}
+  nodes={[
+    { id: 'w1ok', label: '✓ ACCEPT once', sub: 'W1 finishes', x: 250, y: 30, w: 160 },
+    { id: 'lockOk', label: '✓ Lock renewed', sub: 'RENEW', x: 650, y: 80, w: 140 },
+    { id: 'rec', label: 'jobs · p0 · off 1', sub: 'job-1', x: 20, y: 150, w: 170 },
+    { id: 'w1', label: 'Worker W1', sub: 'holds job-1', x: 250, y: 150, w: 160 },
+    { id: 'lock', label: 'Lock timer', sub: '30 s', x: 470, y: 150, w: 150 },
+    { id: 'lockExp', label: '✗ Lock expired', sub: 'record available', x: 650, y: 220, w: 140 },
+    { id: 'w1crash', label: '✗ W1 crashed', sub: 'connection closed', x: 250, y: 270, w: 160 },
+    { id: 'w2', label: 'Worker W2', sub: 'idle, polling', x: 250, y: 390, w: 160 },
+    { id: 'w2got', label: '✗ job-1 again', sub: 'delivery 2', x: 470, y: 390, w: 170 },
+  ]}
+  edges={[
+    { id: 'rec-w1', from: 'rec', to: 'w1', label: 'acquire' },
+    { id: 'w1-lock', from: 'w1', to: 'lock' },
+    { id: 'w1-ok', from: 'w1', to: 'w1ok' },
+    { id: 'lock-ok', from: 'lock', to: 'lockOk' },
+    { id: 'lock-exp', from: 'lock', to: 'lockExp' },
+    { id: 'w1-crash', from: 'w1', to: 'w1crash' },
+    { id: 'exp-w2', from: 'lockExp', to: 'w2' },
+    { id: 'crash-w2', from: 'w1crash', to: 'w2' },
+    { id: 'w2-got', from: 'w2', to: 'w2got' },
+  ]}
+  cases={[
+    {
+      title: 'Hung worker: lock expires',
+      path: 'W1 acquires ✓ → hangs, still connected → lock ✗ expires at 30.2 s → W2 ✗ processes job-1 again, delivery 2',
+      summary: 'A stuck worker keeps its record for the whole lock time, then loses it to a duplicate.',
+      steps: [
+        {
+          title: 't = 0.4 s: W1 acquires job-1',
+          note: 'W1 accepted job-0, then acquired job-1 (offset 1, delivery 1, lock 30,000 ms) and stopped: it sleeps 60 s without acknowledging, while its client keeps heartbeating.',
+          active: ['rec', 'w1', 'lock'],
+          edges: ['rec-w1', 'w1-lock'],
+          subs: { lock: 'started at 0.4 s' },
+        },
+        {
+          title: 'W2 does everything else',
+          note: 'W2 joined and processed job-2 to job-5 between 1.5 and 4.6 s. job-1 was acquired by W1, so W2 could not get it.',
+          active: ['w2'],
+          subs: { w2: 'job-2 … job-5 done' },
+        },
+        {
+          title: 't = 30.6 s: the lock expires',
+          note: 'Nothing was acknowledged within 30 s, so the broker made offset 1 available again. W2 received job-1 at 30.6 s with delivery 2 and accepted it: 30.2 s after W1 acquired it. With share.record.lock.duration.ms = 15000 on the group, the same test redelivered after 15.0 s.',
+          active: ['lock', 'lockExp', 'w2', 'w2got'],
+          edges: ['lock-exp', 'exp-w2', 'w2-got'],
+          subs: { lock: 'expired at 30.6 s', w2got: 'delivery 2 at 30.6 s' },
+        },
+        {
+          title: 'Two workers, one job',
+          note: 'W1 was still "working" on job-1 until 60 s. Anything W1 did in that time (an API call, an e-mail) happens a second time through W2. The lock protects progress, not exclusivity: handlers must be idempotent.',
+          active: ['w1', 'w2got'],
+          subs: { w1: 'still busy at 30.6 s' },
+        },
+      ],
+    },
+    {
+      title: 'Crashed worker: released on disconnect',
+      path: 'W1 acquires ✓ → JVM halts ✗ → connection closed → W2 has job-1 0.8 s later',
+      summary: 'A dead process loses its records almost immediately; the lock only matters for live but stuck workers.',
+      steps: [
+        {
+          title: 't = 0.2 s: W1 acquires job-1',
+          note: 'Two records only: job-0 accepted, job-1 acquired by W1 (delivery 1). W2 started and found nothing available: it polled empty.',
+          active: ['rec', 'w1', 'lock', 'w2'],
+          edges: ['rec-w1', 'w1-lock'],
+        },
+        {
+          title: 't = 10.2 s: W1 dies',
+          note: 'The worker halted its JVM 10 s after acquiring (Runtime.halt, no acknowledgement, no clean close), 20 s before the lock would expire.',
+          active: ['w1', 'w1crash'],
+          edges: ['w1-crash'],
+        },
+        {
+          title: 't = 11.0 s: W2 has it',
+          note: 'W2 received job-1 with delivery 2 at 11.0 s, 0.8 s after the crash, and accepted it. The broker released the dead member\'s acquired records when its connection went away; it did not wait for the 30 s lock.',
+          active: ['w1crash', 'w2', 'w2got'],
+          edges: ['crash-w2', 'w2-got'],
+          subs: { w2got: 'delivery 2 at 11.0 s' },
+        },
+      ],
+    },
+    {
+      title: 'Long job, no RENEW: processed twice',
+      path: '45 s job, 30 s lock → lock ✗ expires at 30.0 s → W2 ✗ processes it → W1 ACCEPT at 45.3 s reported ok',
+      summary: 'A job longer than the lock always runs twice, and the first worker is not told.',
+      steps: [
+        {
+          title: 'A 45-second job',
+          note: 'W1 acquired job-1 at 0.3 s and processed it for 45 s, longer than the 30 s lock.',
+          active: ['rec', 'w1', 'lock'],
+          edges: ['rec-w1', 'w1-lock'],
+        },
+        {
+          title: 't = 30.3 s: W2 takes it',
+          note: 'The lock expired; W2 received job-1 (delivery 2) at 30.3 s, 30.0 s after W1\'s acquire, and accepted it at 30.5 s.',
+          active: ['lock', 'lockExp', 'w2', 'w2got'],
+          edges: ['lock-exp', 'exp-w2', 'w2-got'],
+          subs: { w2got: 'accepted at 30.5 s' },
+        },
+        {
+          title: 't = 45.3 s: the late ACCEPT',
+          note: 'W1 finished and acknowledged ACCEPT. The acknowledgement callback reported "[1] ok", with no exception. W1 cannot tell that its work was duplicated. The longest lock the broker allows is 60 s (group.share.max.record.lock.duration.ms), so longer jobs need RENEW.',
+          active: ['w1', 'w1ok'],
+          edges: ['w1-ok'],
+          subs: { w1ok: 'ACCEPT "ok", duplicated' },
+        },
+      ],
+    },
+    {
+      title: 'Long job with RENEW',
+      path: '60 s job → RENEW at 20.2 s ✓ → RENEW at 40.2 s ✓ → ACCEPT at 60.2 s ✓ → W2 never gets job-1',
+      summary: 'Renewing before the lock runs out keeps a long job on one worker.',
+      steps: [
+        {
+          title: 'Acquire a 60-second job',
+          note: 'W1 acquired job-1 at 0.2 s. acquisitionLockTimeoutMs() returned 30,000, so W1 renews every 20 s.',
+          active: ['rec', 'w1', 'lock'],
+          edges: ['rec-w1', 'w1-lock'],
+        },
+        {
+          title: 't = 20.2 s: RENEW',
+          note: 'acknowledge(record, RENEW) and commitSync(): the callback reported ok, and the broker restarted the 30 s lock. The record object is now used up; the client hands the renewed record back through poll(), and the worker keeps that new object.',
+          code: "consumer.acknowledge(cur, AcknowledgeType.RENEW);\nconsumer.commitSync();\nfor (var x : consumer.poll(Duration.ofMillis(100)))\n  if (x.offset() == cur.offset()) cur = x;   // the renewed record, a new handle",
+          active: ['w1', 'lock', 'lockOk'],
+          edges: ['w1-lock', 'lock-ok'],
+          subs: { lock: 'restarted at 20.2 s', lockOk: 'at 20.2 s' },
+        },
+        {
+          title: 't = 40.2 s: RENEW again',
+          note: 'Same again with the new handle: renewed at 40.2 s, record handed back by poll. Without that new handle, the second acknowledgement failed in an earlier run with IllegalStateException "The record cannot be acknowledged."',
+          active: ['w1', 'lock', 'lockOk'],
+          edges: ['w1-lock', 'lock-ok'],
+          subs: { lock: 'restarted at 40.2 s', lockOk: 'at 20.2 s and 40.2 s' },
+        },
+        {
+          title: 't = 60.2 s: one ACCEPT',
+          note: 'W1 finished and accepted job-1 at 60.2 s, callback ok. W2 processed job-2 and job-3 and never received job-1: one execution of a 60 s job under a 30 s lock.',
+          active: ['w1', 'w1ok', 'w2'],
+          edges: ['w1-ok'],
+          subs: { w1ok: 'at 60.2 s, once', w2: 'never got job-1' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What one RENEW does
+
+An earlier run sent a single RENEW at 20.0 s and then used the old record object. W2 received job-1 at **50.0 s**: 30 s after the RENEW, not 30 s after the acquire. The RENEW worked. The next acknowledgement on the old object threw `IllegalStateException: The record cannot be acknowledged.` KIP-1222 describes the reason: the client buffers renewed records and returns them on later polls, so the application must acknowledge the record object that comes back.
+
+## What share groups still lack as a job queue
+
+Share groups remove Concept 1's two limits (one consumer per partition, one offset per partition). The features a job queue adds on top are still missing in Kafka 4.3.2. The BullMQ and RabbitMQ columns are from their documentation and are measured in their own courses.
+
+| Need | Share group (measured or listed configs) | BullMQ / RabbitMQ (documentation) |
+|---|---|---|
+| Retry later, with backoff | RELEASE redelivers at once (5 deliveries in 0.5 s) | BullMQ `attempts` + `backoff`; RabbitMQ TTL + dead-letter exchange |
+| Run at a time / delay | None | BullMQ `delay`, job schedulers (cron); RabbitMQ delayed-message plugin |
+| Priorities | None | BullMQ `priority`; RabbitMQ `x-max-priority` |
+| Dead-letter copy | None: archived after the limit | BullMQ failed set; RabbitMQ dead-letter exchange |
+| Long jobs | Lock 15–60 s, RENEW from the Java client | BullMQ lock renewal by the worker; RabbitMQ consumer timeout (30 min default) |
+| Rate limit per queue | None | BullMQ `limiter` |
+| Job state, progress, result | Only the record state in the broker | BullMQ job hash with progress, return value, logs |
+| Clients | Java | BullMQ: Node, Python; RabbitMQ: every language |
+
+<Pitfall>
+The lock is not a mutex. A worker that is alive but stuck (a hung HTTP call, a long GC pause) keeps its record for the full lock time, then a second worker runs the same job while the first may still finish it, and the first worker's ACCEPT is reported as ok. Make handlers idempotent (an idempotency key on the API call, an upsert in the database), put timeouts on every external call shorter than the lock, and RENEW for anything that can legitimately run longer.
+</Pitfall>
+
+## Real-world scenario: carrier labels that take 40 seconds
+
+A fulfilment service creates shipping labels through a carrier API that answers in 2 s normally and in up to 40 s during peak. Workers in a share group with the default 30 s lock produce duplicate labels during peak: the record is redelivered at 30 s, and two labels (two tracking numbers) are bought for one parcel. Three changes fix it: an HTTP timeout of 25 s (the job fails and is RELEASED, instead of hanging); an idempotency key of `order_id` on the carrier request, so a retry returns the first label; and RENEW every 20 s while waiting for a slow but healthy response. If the team also needs "retry in 5 minutes" and "max 10 label requests per second per carrier", that is the point to use a job queue for this step.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 3 | Acquire, ACCEPT, RELEASE, REJECT and the delivery count |
+| [Session 8 lab](/blogs/message-queues/kafka/session-8-capstone-order-pipeline/lab) | An idempotent sink that makes a second delivery harmless |
+| [BullMQ course lab](/blogs/message-queues/bullmq/session-2-workers/lab) | Job locks, renewal and stalled jobs in a job queue |
+
+## Key takeaways
+
+1. A hung worker keeps its record for the whole lock (30.2 s measured; 15.0 s with a 15 s lock), then a second worker runs it again.
+2. A crashed worker's record came back in 0.8 s: disconnect releases it.
+3. A job longer than the lock runs twice, and the late ACCEPT was reported ok.
+4. RENEW every 20 s kept a 60 s job on one worker; acknowledge the record object that `poll()` hands back after each RENEW.
+5. No delays, priorities, schedules, rate limits or dead-letter copies: share groups are a queue, not a job queue.
+
+## Check questions
+
+1. A hung worker held `job-1` for 30.2 s, but a crashed worker lost it in 0.8 s. Explain the difference.
+2. Why is a second execution possible even though only one worker holds a record at a time?
+3. The 45 s job's late ACCEPT was reported as ok. Why is that dangerous, and what makes it harmless?
+4. You lower the lock to 15 s to recover faster from hung workers. What gets worse?
+5. After a RENEW, the next acknowledgement on the same record object failed. What must the worker do instead?
+6. A team wants "retry after 1 minute, max 3 times, then alert". Which parts can a share group do, and which must the team build?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-7-kafka-as-a-queue/concept-4-locks-crashes-and-long-jobs/answers">Worked answers to Q1–Q6</DeepDive>

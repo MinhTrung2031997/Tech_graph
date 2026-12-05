@@ -1,0 +1,554 @@
+---
+title: "Lab and session quiz: Kafka as a queue"
+description: "Measure why a classic consumer group is not a work queue (a 10 s event holds its partition, a fourth consumer idles, a failed event blocks or is lost), build retry topics and a dead-letter topic, then run share groups with a small Java worker: four workers on one partition, RELEASE and REJECT, the delivery limit, lock expiry, a crashed worker and RENEW for long jobs."
+type: "how-to"
+tags: ["kafka", "share-groups", "retry-topic", "dead-letter-queue", "lab"]
+status: "draft"
+sources:
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-932%3A+Queues+for+Kafka"
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-1222:+Acquisition+lock+timeout+renewal+in+share+consumer+explicit+mode"
+  - "https://github.com/confluentinc/confluent-kafka-javascript"
+---
+
+<Tldr>
+This lab uses the course's single Kafka container `mq-kafka` (Kafka 4.3.2, KRaft) and the Node project from the [Session 1 lab](/blogs/message-queues/kafka/session-1-the-log/lab). Exercises 1 and 2 are Node scripts. Share groups need the Java client, so Exercises 3 and 4 run a small Java worker in a throwaway `eclipse-temurin:21-jdk-alpine` container that shares `mq-kafka`'s network. No JDK is needed on your machine. The numbers quoted come from one laptop: worker counts and delivery counts should match yours exactly, times within a few tenths of a second.
+</Tldr>
+
+## Setup
+
+Start `mq-kafka` and create the Node project as in the [Session 1 lab](/blogs/message-queues/kafka/session-1-the-log/lab). Put this session's files in a folder `s7/` inside the Node project, so that `import '@confluentinc/kafka-javascript'` resolves. Then, from `s7/`:
+
+```bash
+docker pull eclipse-temurin:21-jdk-alpine          # JDK for the share-group worker (about 200 MB)
+docker cp mq-kafka:/opt/kafka/libs ./kafka-libs     # Kafka's own client jars (kafka-clients-4.3.2.jar and friends)
+```
+
+Every script takes `BROKER` (default `localhost:9092`) or `K` (the Kafka container, default `mq-kafka`).
+
+## Exercise 1: one partition, one owner (Concept 1)
+
+**Predict:** 3 partitions, 10 events each of 100 ms, except partition 0 offset 2, which takes 10 s. Four consumers. When does each partition finish, and what does the fourth consumer do?
+
+Save as `s7/hol.mjs`:
+
+```js
+// Head-of-line blocking in a classic consumer group.
+// Creates a 3-partition topic, writes 10 messages per partition (partition 0, offset 2 takes SLOW_MS to process,
+// every other message 100 ms), starts CONSUMERS consumers in one group and prints when each message is processed.
+// Usage: BROKER=localhost:9092 CONSUMERS=4 SLOW_MS=10000 node hol.mjs
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+
+const broker = process.env.BROKER ?? 'localhost:9092';
+const consumers = Number(process.env.CONSUMERS ?? 4);
+const slowMs = Number(process.env.SLOW_MS ?? 10000);
+const topic = `hol-${Date.now()}`;
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: [broker], logLevel: KafkaJS.logLevel.ERROR } });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+const admin = kafka.admin();
+await admin.connect();
+await admin.createTopics({ topics: [{ topic, numPartitions: 3 }] });
+await admin.disconnect();
+
+let t0 = null;              // time the first message started processing
+const done = [];            // [{worker, p, offset, start, end}]
+const assigned = {};        // worker -> partitions
+const workers = [];
+for (let w = 1; w <= consumers; w++) {
+  const c = kafka.consumer({
+    kafkaJS: { groupId: `${topic}-g`, fromBeginning: true },
+  });
+  await c.connect();
+  await c.subscribe({ topic });
+  workers.push(c);
+  c.run({
+    eachMessage: async ({ partition, message }) => {
+      const { ms } = JSON.parse(message.value.toString());
+      const start = Date.now();
+      t0 ??= start;
+      await sleep(ms);   // the "work": an API call or DB write
+      done.push({ worker: `C${w}`, p: partition, offset: Number(message.offset), ms, start, end: Date.now() });
+    },
+  });
+}
+
+// Wait until the group is stable: all 3 partitions owned, by min(consumers, 3) different consumers.
+for (;;) {
+  workers.forEach((c, i) => { assigned[`C${i + 1}`] = c.assignment().map(a => a.partition); });
+  const owners = Object.values(assigned).filter(a => a.length > 0);
+  if (owners.flat().length === 3 && owners.length === Math.min(consumers, 3)) break;
+  await sleep(200);
+}
+// Which partitions each consumer owns (an empty list = idle consumer).
+console.log('assignment:', JSON.stringify(assigned));
+// 10 messages per partition, written to an explicit partition so the layout is known.
+const producer = kafka.producer();
+await producer.connect();
+for (let p = 0; p < 3; p++) {
+  const messages = [];
+  for (let i = 0; i < 10; i++) {
+    const ms = p === 0 && i === 2 ? slowMs : 100;
+    messages.push({ partition: p, key: `order-${p}-${i}`, value: JSON.stringify({ p, i, ms }) });
+  }
+  await producer.send({ topic, messages });
+}
+await producer.disconnect();
+while (done.length < 30) await sleep(100);
+for (const p of [0, 1, 2]) {
+  const rows = done.filter(d => d.p === p).sort((a, b) => a.offset - b.offset);
+  console.log(`partition ${p} (${rows[0].worker}): ` +
+    rows.map(d => `${d.offset}:${((d.start - t0) / 1000).toFixed(1)}s`).join(' ') +
+    `  finished at ${((Math.max(...rows.map(d => d.end)) - t0) / 1000).toFixed(1)} s`);
+}
+for (const c of workers) await c.disconnect();
+process.exit(0);
+```
+
+```bash
+node s7/hol.mjs
+```
+
+**Compare:** lab output (all three runs had partition 0 at 10.9 s):
+
+```text
+assignment: {"C1":[0],"C2":[],"C3":[1],"C4":[2]}
+partition 0 (C1): 0:0.0s 1:0.1s 2:0.2s 3:10.2s 4:10.3s 5:10.4s 6:10.5s 7:10.6s 8:10.7s 9:10.8s  finished at 10.9 s
+partition 1 (C3): 0:0.0s 1:0.1s 2:0.2s 3:0.3s 4:0.4s 5:0.5s 6:0.6s 7:0.7s 8:0.8s 9:0.9s  finished at 1.0 s
+partition 2 (C4): 0:0.0s 1:0.1s 2:0.2s 3:0.3s 4:0.4s 5:0.5s 6:0.6s 7:0.7s 8:0.8s 9:0.9s  finished at 1.0 s
+```
+
+Now a failing event. **Predict:** the handler fails on offset 4. With `MODE=throw`, what happens to offsets 5–9? With `MODE=skip` (catch, commit, continue), what does a restarted consumer read?
+
+Save as `s7/nack.mjs`:
+
+```js
+// What a consumer can do when ONE message fails, in a classic group (no per-message ack).
+// MODE=throw : the handler throws for offset 4 (first FAILS attempts) -> what does the client do with offsets 5..9?
+// MODE=skip  : the handler catches the error, moves on, commits -> after a restart, is offset 4 read again?
+// Usage: BROKER=localhost:9092 MODE=throw FAILS=3 node nack.mjs
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+
+const broker = process.env.BROKER ?? 'localhost:9092';
+const mode = process.env.MODE ?? 'throw';
+const fails = Number(process.env.FAILS ?? 3);
+const topic = `nack-${mode}-${Date.now()}`;
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: [broker], logLevel: KafkaJS.logLevel.NOTHING } });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+const admin = kafka.admin();
+await admin.connect();
+await admin.createTopics({ topics: [{ topic, numPartitions: 1 }] });
+
+const producer = kafka.producer();
+await producer.connect();
+await producer.send({ topic, messages: Array.from({ length: 10 }, (_, i) => ({ key: `order-${i}`, value: `order ${i}` })) });
+await producer.disconnect();
+
+const t0 = Date.now();
+const log = m => console.log(`${((Date.now() - t0) / 1000).toFixed(2)}s ${m}`);
+let attempts = 0, seen = 0;
+
+async function runConsumer(label) {
+  const c = kafka.consumer({ kafkaJS: { groupId: `${topic}-g`, fromBeginning: true, autoCommit: false } });
+  await c.connect();
+  await c.subscribe({ topic });
+  c.run({
+    eachMessage: async ({ partition, message }) => {
+      const off = Number(message.offset);
+      seen++;
+      if (off === 4 && mode === 'throw' && attempts < fails) {
+        attempts++;
+        log(`${label} offset 4 attempt ${attempts}: throw`);
+        throw new Error('marketplace API 503');
+      }
+      if (off === 4 && mode === 'skip') {
+        log(`${label} offset 4 failed, skipped (caught)`);
+      } else {
+        log(`${label} offset ${off} ok`);
+      }
+      // Commit "next offset to read" = off + 1: it covers every earlier offset too.
+      await c.commitOffsets([{ topic, partition, offset: String(off + 1) }]);
+    },
+  });
+  return c;
+}
+
+let c = await runConsumer('run1');
+while (seen < 10 + (mode === 'throw' ? fails : 0)) await sleep(100);
+await sleep(500);
+await c.disconnect();
+const offs = await admin.fetchOffsets({ groupId: `${topic}-g`, topics: [topic] });
+log(`committed offset after run1: ${offs[0].partitions[0].offset}`);
+
+// Restart: a new consumer in the same group continues from the committed offset.
+seen = 0;
+c = await runConsumer('run2');
+await sleep(8000);
+log(`run2 read ${seen} messages`);
+await c.disconnect();
+await admin.disconnect();
+process.exit(0);
+```
+
+```bash
+MODE=throw node s7/nack.mjs
+MODE=skip node s7/nack.mjs
+```
+
+**Compare:** with `throw`, offset 4 attempts at 0.28, 0.87 and 1.37 s, success at 1.87 s, offsets 5–9 at 1.87 s; committed offset 10. With `skip`, offsets 0–9 at 0.28 s, committed offset 10, and `run2 read 0 messages`.
+
+## Exercise 2: retry topics and a DLQ (Concept 2)
+
+**Predict:** of 10 events, `order-7 created` fails once and `order-9 created` always fails. When is each handled, where does `order-9 created` end, and which event of `order-7` is handled first?
+
+Save as `s7/retry.mjs`:
+
+```js
+// Retry topics + dead-letter topic on classic Kafka consumer groups.
+// orders -> orders-retry-5s -> orders-retry-15s -> orders-dlq
+// Ten order events on one partition. Event 3 (order-7 created) fails once (transient); event 5 (order-9 created)
+// always fails (poison); event 6 (order-7 paid) succeeds. Prints when and where each event is handled.
+// Usage: BROKER=localhost:9092 node retry.mjs
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+
+const broker = process.env.BROKER ?? 'localhost:9092';
+const run = Date.now();
+const T = { main: `orders-${run}`, r1: `orders-${run}-retry-5s`, r2: `orders-${run}-retry-15s`, dlq: `orders-${run}-dlq` };
+// Each stage: the topic it reads, how long a message waits there, and where failures go next.
+const stages = [
+  { name: 'main', topic: T.main, delayMs: 0, next: T.r1 },
+  { name: 'retry-5s', topic: T.r1, delayMs: 5000, next: T.r2 },
+  { name: 'retry-15s', topic: T.r2, delayMs: 15000, next: T.dlq },
+];
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: [broker], logLevel: KafkaJS.logLevel.NOTHING } });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const t0 = Date.now();
+const log = m => console.log(`${((Date.now() - t0) / 1000).toFixed(1).padStart(5)}s ${m}`);
+
+const admin = kafka.admin();
+await admin.connect();
+await admin.createTopics({ topics: Object.values(T).map(topic => ({ topic, numPartitions: 1 })) });
+await admin.disconnect();
+
+const producer = kafka.producer();
+await producer.connect();
+
+const failuresLeft = { 'order-7 created': 1, 'order-9 created': Infinity };
+// The business handler: throws for the events configured above.
+async function handle(event) {
+  await sleep(50);
+  if (failuresLeft[event] > 0) { failuresLeft[event]--; throw new Error('marketplace API 503'); }
+}
+
+let finished = 0;
+for (const s of stages) {
+  const c = kafka.consumer({ kafkaJS: { groupId: `${s.topic}-g`, fromBeginning: true } });
+  await c.connect();
+  await c.subscribe({ topic: s.topic });
+  c.run({
+    eachMessage: async ({ message }) => {
+      const event = message.value.toString();
+      const h = Object.fromEntries(Object.entries(message.headers ?? {}).map(([k, v]) => [k, v.toString()]));
+      // A retry topic holds messages in arrival order, all with the same delay: wait until this one is due.
+      const due = Number(h['retry-due-at'] ?? 0);
+      if (due > Date.now()) await sleep(due - Date.now());
+      const attempt = Number(h['retry-attempt'] ?? 0) + 1;
+      try {
+        await handle(event);
+        log(`${s.name.padEnd(9)} ✓ ${event} (attempt ${attempt})`);
+        finished++;
+      } catch (e) {
+        const nextStage = stages.find(x => x.topic === s.next);
+        // Failure: copy the message to the next topic with headers, then let this offset be committed.
+        await producer.send({ topic: s.next, messages: [{ key: message.key, value: message.value, headers: {
+          'retry-attempt': String(attempt), 'original-topic': T.main, 'error': e.message,
+          'retry-due-at': String(Date.now() + (nextStage?.delayMs ?? 0)) } }] });
+        log(`${s.name.padEnd(9)} ✗ ${event} (attempt ${attempt}) -> ${nextStage ? nextStage.name : 'DLQ'}`);
+        if (!nextStage) finished++;
+      }
+    },
+  });
+}
+await sleep(3000);  // let the three groups join
+const events = ['order-1 created', 'order-2 created', 'order-1 paid', 'order-7 created', 'order-2 paid',
+  'order-9 created', 'order-7 paid', 'order-3 created', 'order-3 paid', 'order-9 paid'];
+log('producing 10 events to orders');
+await producer.send({ topic: T.main, messages: events.map(v => ({ key: v.split(' ')[0], value: v })) });
+while (finished < 10) await sleep(200);
+
+// Read the dead-letter topic back with its headers.
+const d = kafka.consumer({ kafkaJS: { groupId: `${T.dlq}-reader`, fromBeginning: true } });
+await d.connect(); await d.subscribe({ topic: T.dlq });
+await new Promise(r => d.run({ eachMessage: async ({ message }) => {
+  const h = Object.fromEntries(Object.entries(message.headers).map(([k, v]) => [k, v.toString()]));
+  log(`DLQ holds: ${message.value} headers ${JSON.stringify({ attempt: h['retry-attempt'], error: h.error, from: h['original-topic'] })}`);
+  r();
+} }));
+process.exit(0);
+```
+
+```bash
+node s7/retry.mjs
+```
+
+**Compare:** lab output, times since start (the first 3.8 s are the three consumer groups joining):
+
+```text
+  3.8s producing 10 events to orders
+  4.0s main      ✗ order-7 created (attempt 1) -> retry-5s
+  4.1s main      ✗ order-9 created (attempt 1) -> retry-5s
+  4.2s main      ✓ order-7 paid (attempt 1)
+  4.3s main      ✓ order-9 paid (attempt 1)
+  9.0s retry-5s  ✓ order-7 created (attempt 2)
+  9.2s retry-5s  ✗ order-9 created (attempt 2) -> retry-15s
+ 24.2s retry-15s ✗ order-9 created (attempt 3) -> DLQ
+ 24.7s DLQ holds: order-9 created headers {"attempt":"3","error":"marketplace API 503","from":"orders-1795913285127"}
+```
+
+(Successful main-topic lines for orders 1, 2 and 3 are left out.)
+
+## Exercise 3: share groups (Concept 3)
+
+The worker is a share consumer in explicit mode that acknowledges by key. Save as `s7/ShareWorker.java`:
+
+```java
+// A share-group consumer (KIP-932) with explicit per-record acknowledgement, for the Kafka course lab.
+// Run with a JDK (single-file source launch), Kafka's client jars on the classpath:
+//   java -cp '/libs/*' ShareWorker.java name=W1 group=jobs-g topic=jobs sleep=500
+// Options (key=value):
+//   name, group, topic, bootstrap (default localhost:29092)
+//   sleep=ms        processing time per record
+//   release=k1,k2   acknowledge records with these keys as RELEASE (give back, delivered again)
+//   reject=k1,k2    acknowledge records with these keys as REJECT (archive, never delivered again)
+//   hang=k1         on this key: stop acknowledging and halt the JVM after hangMs (a crashed worker)
+//   long=k1         on this key: a long job of longMs, sending RENEW every renewMs if renewMs > 0
+//   maxRecords=n    max.poll.records
+//   acquireMode=m   share.acquire.mode: record_limit or batch_optimized
+//   idleMs=ms       exit after this long without records (default 15000)
+import org.apache.kafka.clients.consumer.*;
+import java.time.Duration;
+import java.util.*;
+
+public class ShareWorker {
+  public static void main(String[] argv) throws Exception {
+    Map<String, String> a = new HashMap<>();
+    for (String s : argv) { int i = s.indexOf('='); a.put(s.substring(0, i), s.substring(i + 1)); }
+    String name = a.getOrDefault("name", "W");
+    long sleep = Long.parseLong(a.getOrDefault("sleep", "0"));
+    long hangMs = Long.parseLong(a.getOrDefault("hangMs", "1000"));
+    long longMs = Long.parseLong(a.getOrDefault("longMs", "45000"));
+    long renewMs = Long.parseLong(a.getOrDefault("renewMs", "0"));
+    long idleMs = Long.parseLong(a.getOrDefault("idleMs", "15000"));
+    Set<String> release = keys(a.get("release")), reject = keys(a.get("reject")),
+        hang = keys(a.get("hang")), longJobs = keys(a.get("long"));
+
+    Properties p = new Properties();
+    p.put("bootstrap.servers", a.getOrDefault("bootstrap", "localhost:29092"));
+    p.put("group.id", a.get("group"));
+    p.put("key.deserializer", "org.apache.kafka.common.serialization.StringDeserializer");
+    p.put("value.deserializer", "org.apache.kafka.common.serialization.StringDeserializer");
+    p.put("share.acknowledgement.mode", "explicit");   // one acknowledge() per record
+    if (a.containsKey("maxRecords")) p.put("max.poll.records", a.get("maxRecords"));
+    // record_limit: never return more than max.poll.records; batch_optimized: may return whole batches.
+    if (a.containsKey("acquireMode")) p.put("share.acquire.mode", a.get("acquireMode"));
+
+    try (KafkaShareConsumer<String, String> c = new KafkaShareConsumer<>(p)) {
+      c.subscribe(List.of(a.get("topic")));
+      // Called when the broker answers an acknowledgement: shows whether a late ACCEPT was refused.
+      c.setAcknowledgementCommitCallback((offsets, ex) ->
+          log(name, "ack result " + offsets.values() + (ex == null ? " ok" : " FAILED: " + ex)));
+      long lastRecord = System.currentTimeMillis();
+      while (System.currentTimeMillis() - lastRecord < idleMs) {
+        ConsumerRecords<String, String> recs = c.poll(Duration.ofMillis(500));
+        if (recs.isEmpty()) continue;
+        lastRecord = System.currentTimeMillis();
+        log(name, "poll returned " + recs.count() + " records, lock " + c.acquisitionLockTimeoutMs().orElse(-1) + " ms");
+        for (ConsumerRecord<String, String> r : recs) {
+          String k = r.key();
+          String where = "p" + r.partition() + " off " + r.offset() + " key " + k + " delivery " + r.deliveryCount().orElse((short) -1);
+          if (hang.contains(k)) {
+            log(name, where + " -> worker hangs, no acknowledgement, JVM halts in " + hangMs + " ms");
+            Thread.sleep(hangMs);
+            Runtime.getRuntime().halt(1);
+          }
+          ConsumerRecord<String, String> cur = r;   // the handle to acknowledge (RENEW hands back a new one)
+          if (longJobs.contains(k)) {
+            long start = System.currentTimeMillis();
+            log(name, where + " -> long job " + longMs + " ms" + (renewMs > 0 ? ", RENEW every " + renewMs + " ms" : ", no renew"));
+            while (System.currentTimeMillis() - start < longMs) {
+              Thread.sleep(Math.min(renewMs > 0 ? renewMs : longMs, longMs - (System.currentTimeMillis() - start)));
+              if (renewMs > 0 && System.currentTimeMillis() - start < longMs) {
+                // RENEW: restart the acquisition lock without changing the record's state (KIP-1222).
+                // After the RENEW is committed, this record object cannot be acknowledged again: the client hands
+                // the renewed record back on a later poll(), and that new object is what the next ack must use.
+                c.acknowledge(cur, AcknowledgeType.RENEW);
+                c.commitSync();
+                boolean back = false;
+                for (int i = 0; i < 20 && !back; i++) {
+                  for (ConsumerRecord<String, String> x : c.poll(Duration.ofMillis(100))) {
+                    if (x.partition() == cur.partition() && x.offset() == cur.offset()) { cur = x; back = true; }
+                    else { c.acknowledge(x, AcknowledgeType.RELEASE); log(name, "other record released: off " + x.offset()); }
+                  }
+                }
+                log(name, where + " RENEW sent, renewed record handed back by poll: " + back);
+              }
+            }
+          } else {
+            Thread.sleep(sleep);
+          }
+          AcknowledgeType t = release.contains(k) ? AcknowledgeType.RELEASE
+              : reject.contains(k) ? AcknowledgeType.REJECT : AcknowledgeType.ACCEPT;
+          try {
+            c.acknowledge(cur, t);
+          } catch (IllegalStateException e) {
+            log(name, where + " " + t + " refused by the client: " + e.getMessage());
+            continue;
+          }
+          log(name, where + " " + t);
+        }
+        // Send the acknowledgements now and show any per-partition error (e.g. lock already expired).
+        c.commitSync().forEach((tp, err) -> err.ifPresent(e -> log(name, "commit error " + tp + ": " + e)));
+      }
+      log(name, "idle, exiting");
+    }
+  }
+
+  static Set<String> keys(String s) { return s == null ? Set.of() : new HashSet<>(Arrays.asList(s.split(","))); }
+
+  static void log(String name, String m) {
+    System.out.printf("%d %s %s%n", System.currentTimeMillis(), name, m);
+    System.out.flush();
+  }
+}
+```
+
+`s7/sw.sh` runs one worker in a JDK container on `mq-kafka`'s network (the worker connects to `localhost:29092`, the broker's internal listener) and filters the logging noise:
+
+```bash
+#!/bin/bash
+# Run one ShareWorker in a throwaway JDK container that shares the Kafka container's network (localhost:29092).
+# Usage: sw.sh <kafka-container> <worker-name> [key=value ...]
+K=$1; N=$2; shift 2
+D=$(cd "$(dirname "$0")" && pwd)
+docker run --rm --name $K-sw-$N-$RANDOM --memory 256m --network container:$K \
+  -v "$D/kafka-libs":/libs:ro -v "$D/ShareWorker.java":/w/ShareWorker.java:ro -w /w \
+  eclipse-temurin:21-jdk-alpine java -Xmx128m -cp '/libs/*' -Dlog4j2.level=WARN -Dlog4j.configurationFile=/libs/none \
+  ShareWorker.java name=$N "$@" 2>&1 | grep --line-buffered -vE "SLF4J|log4j|StatusLogger|Reconfiguration failed|^\s*at |WARN|INFO"
+```
+
+`s7/share-lab.sh` creates a fresh topic and share group per scenario, produces the jobs and merges the workers' logs:
+
+```bash
+#!/bin/bash
+# Share-group scenarios for the Kafka course, Session 7. Each run uses a new 1-partition topic and share group.
+# Needs: the Kafka container (default mq-kafka), ShareWorker.java and sw.sh next to this script, kafka-libs/ copied
+# from the container (docker cp mq-kafka:/opt/kafka/libs ./kafka-libs).
+# Usage: K=mq-kafka ./share-lab.sh <scenario>
+#   one | four-default | four-record-limit   20 jobs x 500 ms, 1 or 4 workers
+#   release-reject                           job-2 always RELEASEd, job-4 REJECTed
+#   hang | hang15                            W1 hangs on job-1 (lock 30 s, or 15 s), W2 takes over
+#   crash                                    W1's JVM halts 10 s after acquiring job-1
+#   long-norenew | long-renew                job-1 takes 45 s (60 s with RENEW every 20 s); lock 30 s
+S=$1; K=${K:-mq-kafka}
+D=$(cd "$(dirname "$0")" && pwd); mkdir -p "$D/logs"
+B="--bootstrap-server localhost:29092"
+kt() { docker exec -i $K /opt/kafka/bin/$1.sh $B "${@:2}"; }
+T=sl-$S-$RANDOM; G=$T-g; L="$D/logs/$T"
+kt kafka-topics --create --topic $T --partitions 1 >/dev/null
+kt kafka-configs --alter --entity-type groups --entity-name $G --add-config share.auto.offset.reset=earliest >/dev/null
+[ "$S" = hang15 ] && kt kafka-configs --alter --entity-type groups --entity-name $G --add-config share.record.lock.duration.ms=15000 >/dev/null
+produce() { for i in $(seq 0 $(($1 - 1))); do echo "job-$i:invoice $i"; done |
+  kt kafka-console-producer --topic $T --reader-property parse.key=true --reader-property key.separator=: 2>/dev/null; }
+W="group=$G topic=$T"
+RL="maxRecords=1 acquireMode=record_limit"
+worker() { "$D/sw.sh" $K "$@"; }
+wait_for_job1() { until grep -q "key job-1" "$L-W1.log" 2>/dev/null; do sleep 0.5; done; sleep 1; }
+case $S in
+  one|four-default|four-record-limit)
+    N=4; [ $S = one ] && N=1; X="$RL"; [ $S = four-default ] && X=""
+    for w in $(seq 1 $N); do worker W$w $W sleep=500 idleMs=14000 $X > "$L-W$w.log" & done
+    sleep 8; produce 20; wait ;;
+  release-reject)
+    produce 6; worker W1 $W $RL sleep=100 release=job-2 reject=job-4 idleMs=8000 > "$L-W1.log" ;;
+  hang|hang15)
+    produce 6; worker W1 $W $RL sleep=200 hang=job-1 hangMs=60000 idleMs=70000 > "$L-W1.log" &
+    wait_for_job1; worker W2 $W $RL sleep=200 idleMs=40000 > "$L-W2.log"; wait ;;
+  crash)
+    produce 2; worker W1 $W $RL sleep=200 hang=job-1 hangMs=10000 > "$L-W1.log" &
+    wait_for_job1; worker W2 $W $RL sleep=200 idleMs=40000 > "$L-W2.log"; wait ;;
+  long-norenew)
+    produce 4; worker W1 $W $RL sleep=200 long=job-1 longMs=45000 idleMs=20000 > "$L-W1.log" &
+    wait_for_job1; worker W2 $W $RL sleep=200 idleMs=50000 > "$L-W2.log"; wait ;;
+  long-renew)
+    produce 4; worker W1 $W $RL sleep=200 long=job-1 longMs=60000 renewMs=20000 idleMs=20000 > "$L-W1.log" &
+    wait_for_job1; worker W2 $W $RL sleep=200 idleMs=50000 > "$L-W2.log"; wait ;;
+  *) echo "unknown scenario $S"; exit 1 ;;
+esac
+# All worker lines, merged, with seconds since the first line.
+cat "$L"-W*.log | sort -n | awk '$1 ~ /^[0-9]+$/ { if (!t0) t0 = $1; printf "%6.1fs %s\n", ($1 - t0) / 1000, substr($0, index($0, $2)) }'
+```
+
+`chmod +x s7/*.sh`, then:
+
+**Predict:** 20 jobs of 500 ms on one partition. How long for 1 worker, for 4 workers with default settings, and for 4 workers with `share.acquire.mode=record_limit` and `max.poll.records=1`?
+
+```bash
+s7/share-lab.sh one | tail -2
+s7/share-lab.sh four-default | grep -c "W1 p0"     # repeat with W2, W3, W4
+s7/share-lab.sh four-record-limit | grep accept
+```
+
+**Compare:** one worker: last accept at 10.0 s. Four workers, default: one worker had all 20 (W4 in one run, W3 in another), 10.0 s. Four workers, record_limit: 5 each, all done at 2.6–2.7 s, with offsets 0–3 started together.
+
+**Predict:** `job-2` is always released and `job-4` rejected. How many times is `job-2` delivered, and when does `job-3` run?
+
+```bash
+s7/share-lab.sh release-reject
+```
+
+**Compare:** `job-2` with delivery 1, 2, 3, 4 and 5 between 0.3 and 0.8 s, then never again; `job-3` at 0.9 s; `job-4` delivery 1, reject, never again.
+
+## Exercise 4: locks, crashes and RENEW (Concept 4)
+
+**Predict:** W1 acquires `job-1` and hangs (alive) for 60 s. When does W2 get `job-1`? And with a 15 s lock? And if W1's process dies 10 s after acquiring it?
+
+```bash
+s7/share-lab.sh hang       # about 75 s
+s7/share-lab.sh hang15
+s7/share-lab.sh crash
+```
+
+**Compare:** `hang`: W1 acquired at 0.4 s, W2 got `job-1` with delivery 2 at 30.6 s. `hang15`: 0.5 s → 15.5 s. `crash`: W1 halted at 10.2 s, W2 got it at 11.0 s.
+
+**Predict:** a 45 s job with a 30 s lock. How many times does it run, and what does W1's ACCEPT report? Then a 60 s job with RENEW every 20 s?
+
+```bash
+s7/share-lab.sh long-norenew
+s7/share-lab.sh long-renew
+```
+
+**Compare:** `long-norenew`: W2 accepted `job-1` (delivery 2) at 30.5 s, W1 accepted it at 45.3 s and `ack result [[1]] ok`. `long-renew`: `RENEW sent, renewed record handed back by poll: true` at 20.2 s and 40.2 s, one accept at 60.2 s, W2 never saw `job-1`.
+
+Try it wrong once: in `ShareWorker.java`, replace `c.acknowledge(cur, t)` by `c.acknowledge(r, t)` (the original record object) and run `long-renew`. The final ACCEPT prints `ACCEPT refused by the client: The record cannot be acknowledged.`, and the next poll hands the same record (still delivery 1) back to W1, which starts the job again: in the lab it looped until the container was removed.
+
+## Reset
+
+The scripts create topics named `hol-*`, `nack-*`, `orders-*`, `sl-*` and their groups. Delete them, or restart from a clean container as described in the Session 1 lab:
+
+```bash
+docker exec mq-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --list | grep -E '^(hol|nack|orders|sl)-'
+docker exec mq-kafka /opt/kafka/bin/kafka-share-groups.sh --bootstrap-server localhost:29092 --list
+```
+
+## Session quiz
+
+1. In Exercise 1, four consumers read a 3-partition topic. Which one idled, and why does adding a fifth consumer not speed up partition 0?
+2. Throwing from the handler retried offset 4 every 0.5 s. What happens to the partition if offset 4 can never succeed?
+3. Why does the retry pipeline copy the event before the main consumer commits, and what is the worst case of that order?
+4. `order-7 paid` was handled 4.8 s before `order-7 created`. Give one sink design that makes this harmless.
+5. Why did four share consumers with default settings take 10.0 s, the same as one?
+6. What happens to a share-group record after `share.delivery.count.limit` deliveries, and what should a worker do before that happens?
+7. A hung worker held its record for 30.2 s; a crashed worker lost it in 0.8 s. Which of the two causes duplicate processing, and why?
+8. Name three job-queue features that Kafka 4.3 share groups do not have.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-7-kafka-as-a-queue/lab/answers">Answers to the session quiz</DeepDive>

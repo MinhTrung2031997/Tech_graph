@@ -1,0 +1,197 @@
+---
+title: "Concept 2: Retry topics and a dead-letter topic"
+description: "Kafka has no built-in retry or dead-letter queue for consumer groups; the usual pattern copies a failed event to a retry topic with headers and commits, so the main partition keeps moving. Measured: the main consumer handled 10 events in 0.5 s while two failed; the transient failure succeeded on attempt 2 from orders-retry-5s, 5.0 s later; the poison event went through orders-retry-15s and reached orders-dlq 20.1 s after its first attempt, with attempt and error headers. The price: order-7 paid was handled 4.8 s before order-7 created."
+type: "concept"
+tags: ["kafka", "retry-topic", "dead-letter-queue", "poison-message", "ordering"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#consumerconfigs_max.poll.interval.ms"
+  - "https://docs.confluent.io/platform/current/connect/concepts.html#dead-letter-queue"
+  - "https://kafka.apache.org/documentation/#recordheaders"
+---
+
+<Tldr>
+The way out of Concept 1's dilemma (retry in place or lose it) is to **move the failure out of the partition**: on error, the consumer copies the event to a retry topic with headers (`retry-attempt`, `retry-due-at`, `error`, `original-topic`), commits, and continues. A consumer on each retry topic waits until the event is due and tries again; after the last stage, the event lands in a **dead-letter topic** (DLQ) for a person or a replay tool. Measured with 10 order events on one partition: the main consumer handled all 10 in **0.5 s** although two failed. `order-7 created` (one transient 503) succeeded on attempt 2 from `orders-retry-5s`, **5.0 s** later. `order-9 created` (always fails) went through `orders-retry-15s` and reached `orders-dlq` **20.1 s** after its first attempt. The price is **order**: `order-7 paid` was handled 4.8 s before `order-7 created`.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Retry topic | An ordinary topic, `orders-retry-5s`, holding failed events that should be tried again after a fixed delay |
+| Dead-letter topic (DLQ) | `orders-dlq`: events that failed every attempt; nothing consumes them automatically |
+| Retry headers | Metadata copied with the event: `retry-attempt`, `retry-due-at` (epoch ms), `error`, `original-topic` |
+| Due time | The time the event may be retried; the retry consumer waits for it |
+| Transient failure | Fails now, works later (HTTP 503, timeout) |
+| Poison event | Fails every time (bad data, a deleted product); it must end in the DLQ |
+| **✓ / ✗** | Handled / failed and copied to the next topic |
+
+All three consumers (main, retry-5s, retry-15s) are ordinary consumer groups, one per topic. One delay per topic matters: because every event in `orders-retry-5s` waits the same 5 s, the topic is already sorted by due time, and the consumer only ever waits for the event at the head.
+
+## Two failures, three topics
+
+<Flow
+  title="orders → orders-retry-5s → orders-retry-15s → orders-dlq"
+  height={480}
+  nodes={[
+    { id: 'prod', label: 'Order service', sub: '10 order events', x: 20, y: 20, w: 150 },
+    { id: 'tMain', label: 'orders', sub: 'main topic', x: 200, y: 20, w: 170 },
+    { id: 'cMain', label: 'Main consumer', sub: 'group orders-g', x: 400, y: 20, w: 170 },
+    { id: 'okMain', label: '✓ Handled', sub: 'attempt 1', x: 600, y: 20, w: 170 },
+    { id: 'failMain', label: '✗ Failed', sub: 'copy + commit', x: 20, y: 150, w: 150 },
+    { id: 'tR1', label: 'orders-retry-5s', sub: 'due = now + 5 s', x: 200, y: 150, w: 170 },
+    { id: 'cR1', label: 'Retry consumer', sub: 'waits until due', x: 400, y: 150, w: 170 },
+    { id: 'okR1', label: '✓ Handled', sub: 'attempt 2', x: 600, y: 150, w: 170 },
+    { id: 'failR1', label: '✗ Failed', sub: 'copy + commit', x: 20, y: 280, w: 150 },
+    { id: 'tR2', label: 'orders-retry-15s', sub: 'due = now + 15 s', x: 200, y: 280, w: 170 },
+    { id: 'cR2', label: 'Retry consumer', sub: 'waits until due', x: 400, y: 280, w: 170 },
+    { id: 'okR2', label: '✓ Handled', sub: 'attempt 3', x: 600, y: 280, w: 170 },
+    { id: 'failR2', label: '✗ Failed', sub: 'last attempt', x: 20, y: 410, w: 150 },
+    { id: 'tDlq', label: 'orders-dlq', sub: 'nobody consumes', x: 200, y: 410, w: 170 },
+    { id: 'ops', label: 'Alert + replay', sub: 'a person decides', x: 400, y: 410, w: 170 },
+  ]}
+  edges={[
+    { id: 'prod-main', from: 'prod', to: 'tMain' },
+    { id: 'main-c', from: 'tMain', to: 'cMain' },
+    { id: 'c-ok', from: 'cMain', to: 'okMain' },
+    { id: 'c-fail', from: 'cMain', to: 'failMain' },
+    { id: 'fail-r1', from: 'failMain', to: 'tR1' },
+    { id: 'r1-c', from: 'tR1', to: 'cR1' },
+    { id: 'r1-ok', from: 'cR1', to: 'okR1' },
+    { id: 'r1-fail', from: 'cR1', to: 'failR1' },
+    { id: 'fail-r2', from: 'failR1', to: 'tR2' },
+    { id: 'r2-c', from: 'tR2', to: 'cR2' },
+    { id: 'r2-fail', from: 'cR2', to: 'failR2' },
+    { id: 'fail-dlq', from: 'failR2', to: 'tDlq' },
+    { id: 'dlq-ops', from: 'tDlq', to: 'ops' },
+  ]}
+  cases={[
+    {
+      title: 'Transient failure: order-7 created',
+      path: 'main ✗ 503 → copied to orders-retry-5s → waits 5 s → retry consumer ✓ attempt 2',
+      summary: 'One retry after a fixed delay absorbs a short outage without stopping the main partition.',
+      steps: [
+        {
+          title: 't = 0.0 s: ten events arrive',
+          note: 'The order service wrote 10 events (keys order-1 … order-9) to orders, one partition, at t = 0.',
+          active: ['prod', 'tMain', 'cMain'],
+          edges: ['prod-main', 'main-c'],
+        },
+        {
+          title: 't = 0.2 s: attempt 1 fails',
+          note: 'The handler threw "marketplace API 503" for order-7 created (offset 3). The consumer copied the event to orders-retry-5s with headers retry-attempt = 1, error = marketplace API 503, original-topic = orders and retry-due-at = now + 5,000 ms, then let offset 3 be committed.',
+          code: "producer.send({ topic: 'orders-retry-5s', messages: [{ key, value, headers: {\n  'retry-attempt': '1', 'retry-due-at': String(Date.now() + 5000),\n  'error': e.message, 'original-topic': 'orders' } }] })",
+          active: ['cMain', 'failMain', 'tR1'],
+          edges: ['c-fail', 'fail-r1'],
+          subs: { tR1: '1 event, due at 5.2 s' },
+        },
+        {
+          title: 't = 5.2 s: attempt 2 succeeds',
+          note: 'The retry consumer read the event at once, saw retry-due-at in the future and waited. At 5.2 s, 5.0 s after the failure, the handler succeeded (attempt 2).',
+          active: ['tR1', 'cR1', 'okR1'],
+          edges: ['r1-c', 'r1-ok'],
+          subs: { okR1: 'order-7 created, 5.2 s' },
+        },
+      ],
+    },
+    {
+      title: 'Poison event: order-9 created',
+      path: 'main ✗ → retry-5s ✗ → retry-15s ✗ → orders-dlq after 20.1 s → alert',
+      summary: 'Every stage fails, so the event ends parked in the DLQ with its history in headers.',
+      steps: [
+        {
+          title: 't = 0.3 s: attempt 1 fails',
+          note: 'order-9 created (offset 5) failed in the main consumer and was copied to orders-retry-5s with retry-attempt = 1. Offset 5 was committed; offset 6 followed immediately.',
+          active: ['tMain', 'cMain', 'failMain', 'tR1'],
+          edges: ['main-c', 'c-fail', 'fail-r1'],
+        },
+        {
+          title: 't = 5.4 s: attempt 2 fails',
+          note: 'Due 5 s later, retried at 5.4 s, failed again: copied to orders-retry-15s with retry-attempt = 2 and retry-due-at = now + 15,000 ms.',
+          active: ['tR1', 'cR1', 'failR1', 'tR2'],
+          edges: ['r1-c', 'r1-fail', 'fail-r2'],
+          subs: { tR2: '1 event, due at 20.4 s' },
+        },
+        {
+          title: 't = 20.4 s: attempt 3 fails',
+          note: 'The retry-15s consumer waited until 20.4 s and tried again: failed. This was the last stage, so the event went to orders-dlq. 20.1 s passed between attempt 1 and the DLQ.',
+          active: ['tR2', 'cR2', 'okR2', 'failR2', 'tDlq'],
+          edges: ['r2-c', 'r2-fail', 'fail-dlq'],
+          subs: { okR2: 'not reached' },
+        },
+        {
+          title: 'What the DLQ holds',
+          note: 'Read back from orders-dlq: value "order-9 created", headers attempt = 3, error = marketplace API 503, from = orders. Nothing consumes the DLQ automatically: alert on its size, and replay fixed events to orders with a small tool.',
+          active: ['tDlq', 'ops'],
+          edges: ['dlq-ops'],
+          subs: { tDlq: '1 event, attempt 3' },
+        },
+      ],
+    },
+    {
+      title: 'The main partition, and the order it loses',
+      path: 'main ✓ 8 events in 0.5 s · order-7 paid ✓ at 0.4 s → order-7 created ✓ at 5.2 s ✗ out of order',
+      summary: 'The main partition never stops, and later events overtake their retried predecessors.',
+      steps: [
+        {
+          title: 'No blocking',
+          note: 'The main consumer handled the 10 events between 0.0 and 0.5 s: 8 successes, 2 copies to the retry topic. Compare Concept 1, where a throwing handler held offsets 5–9 for 1.6 s.',
+          active: ['tMain', 'cMain', 'okMain'],
+          edges: ['main-c', 'c-ok'],
+          subs: { okMain: '8 events by 0.5 s' },
+        },
+        {
+          title: 'Paid before created',
+          note: 'order-7 paid (offset 6) succeeded at 0.4 s; order-7 created succeeded at 5.2 s, from the retry topic. order-9 paid succeeded at 0.5 s although order-9 created is in the DLQ. Same key, wrong order: per-key ordering is gone for any key with a failure.',
+          active: ['okMain', 'okR1'],
+          subs: { okMain: 'order-7 paid 0.4 s' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Building it
+
+| Piece | Choice in the lab | Production note |
+|---|---|---|
+| Stages | 5 s, 15 s, then DLQ | Typical: 1 min, 10 min, 1 h; one topic per delay |
+| Headers | attempt, due-at, error, original-topic | Add the original partition and offset for tracing |
+| Waiting | `sleep(due - now)` inside the handler | Use `pause()` / `resume()` on the partition or keep the wait under `max.poll.interval.ms` (default 300 s), or the group kicks the consumer out |
+| Commit | After the copy was acknowledged by the broker | Copy first, commit second: a crash between them gives a duplicate, never a loss |
+| DLQ | Plain topic, longer retention | Alert when it is non-empty; a replay tool writes fixed events back to `orders` |
+
+<Pitfall>
+Retry topics break per-key ordering, and that is not a corner case: it happens for every key that has a failure. Here `order-7 paid` was processed 4.8 s before `order-7 created`. If later events depend on earlier ones (a status machine), the consumer must either tolerate it (an upsert that keeps the highest version: Session 8, Concept 4) or park every later event of a failed key too, keeping a table of "blocked keys" until the retry succeeds.
+</Pitfall>
+
+## Real-world scenario: stock sync to three marketplaces
+
+A brand pushes stock changes from its warehouse system to Shopee, TikTok Shop and Lazada through a `stock-updates` topic. Lazada's API returns 429 (rate limited) for a few minutes during a flash sale. With retry-in-place, every partition hitting a 429 stops, and the Shopee and TikTok updates queued behind it stop too. With retry topics, the Lazada calls move to `stock-retry-1m` and `stock-retry-10m`, the other updates continue, and anything still failing after 10 minutes lands in `stock-dlq` with the error. One rule applies: stock levels are "last value wins", so each update must carry a version or timestamp, and the sink must ignore an older update arriving late from a retry topic.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | The two bad options this pattern avoids |
+| Concept 3 | Share groups: per-record RELEASE and REJECT without extra topics, but no delay and no DLQ |
+| [BullMQ course lab](/blogs/message-queues/bullmq/session-3-retries-and-failures/lab) | Retries with backoff built into the job queue |
+
+## Key takeaways
+
+1. A failed event is copied to a retry topic with headers, then committed: the main partition keeps moving (10 events in 0.5 s with 2 failures).
+2. One delay per retry topic keeps it sorted by due time; the consumer only waits for the head.
+3. The transient failure succeeded on attempt 2, 5.0 s later; the poison event reached the DLQ after 20.1 s.
+4. Copy first, commit second: a crash in between duplicates, never loses.
+5. Per-key ordering breaks for every key with a failure: design the sink for it.
+
+## Check questions
+
+1. Why does each retry topic have exactly one delay, instead of one retry topic where each event carries its own due time?
+2. The retry consumer sleeps until the event is due. What goes wrong if the delay is 10 minutes and the consumer simply sleeps in the handler?
+3. In which order must the consumer copy the event and commit the offset, and what happens on a crash between the two?
+4. `order-9 paid` was handled at 0.5 s while `order-9 created` ended in the DLQ. What should the system do about this order?
+5. What should consume `orders-dlq`, and how do fixed events get back into the pipeline?
+6. The main consumer handled 10 events in 0.5 s. How long would it have taken with retry-in-place if `order-9 created` failed forever?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-7-kafka-as-a-queue/concept-2-retry-and-dead-letter-topics/answers">Worked answers to Q1–Q6</DeepDive>
