@@ -1,0 +1,73 @@
+---
+title: "Answers: Locks, crashes and long jobs"
+description: "Worked answers to the Session 7 Concept 4 check questions."
+companion: "answers"
+tags: ["kafka", "share-groups", "acquisition-lock", "renew", "answers"]
+status: "draft"
+sources:
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-1222:+Acquisition+lock+timeout+renewal+in+share+consumer+explicit+mode"
+  - "https://kafka.apache.org/documentation/#sharegroupconfigs"
+---
+
+<Tldr>
+The acquisition lock answers "how long until someone else may try"; it does not answer "is anyone else running this". Idempotent handlers, timeouts shorter than the lock, and RENEW for long jobs are what make it safe.
+</Tldr>
+
+## Q1. 30.2 s against 0.8 s
+
+**Question:** a hung worker held `job-1` for 30.2 s, but a crashed worker lost it in 0.8 s. Explain the difference.
+
+The broker can only see what the member tells it. The hung worker's client was still connected and heartbeating, so from the broker's side it was a healthy member that had not finished yet; only the lock timer (30 s) could take the record back. The crashed worker's connection closed when its process died, and the broker released the records that member had acquired straight away: W2, already polling, got `job-1` 0.8 s later. The dangerous case is therefore the live-but-stuck worker, not the dead one.
+
+| Failure | What the broker sees | Record back after |
+|---|---|---|
+| Process dies | Connection closed | 0.8 s |
+| Process hangs | Healthy member, no acknowledgement | lock: 30.2 s (15.0 s with a 15 s lock) |
+
+> **Common mistake:** sizing the lock for crashes. Crashes are recovered quickly anyway; the lock is the recovery time for hangs.
+
+## Q2. Two executions with one holder
+
+**Question:** why is a second execution possible even though only one worker holds a record at a time?
+
+"Holds" is the broker's bookkeeping. When the lock expires, the broker takes the record from W1 and gives it to W2, but nothing stops W1's code: it keeps running its handler. For the next seconds both run the same job (in the hung test, W1 was still busy until 60 s while W2 processed `job-1` at 30.6 s). The broker cannot stop a thread in another process.
+
+> **Common mistake:** "exactly one worker at a time". It is at most one holder at a time, and any number of executions over time.
+
+## Q3. The silent late ACCEPT
+
+**Question:** the 45 s job's late ACCEPT was reported as ok. Why is that dangerous, and what makes it harmless?
+
+Dangerous because W1 has no signal that its work was duplicated: logs and metrics show one success per worker and two executions in total (two e-mails, two labels, two charges). Harmless if the handler's effect is idempotent: the external call carries an idempotency key (`order_id`), the database write is an upsert keyed by the job, and side effects like e-mails check a "sent" marker first. Then a second execution changes nothing.
+
+> **Common mistake:** relying on the acknowledgement result to detect duplicates. Here it did not report one.
+
+## Q4. A 15-second lock
+
+**Question:** you lower the lock to 15 s to recover faster from hung workers. What gets worse?
+
+Every job that legitimately takes more than 15 s is now redelivered while it is still running, so duplicates appear for normal slow jobs (the lab redelivered after exactly 15.0 s). The delivery count also rises on each expiry, so a slow but healthy job can hit the delivery limit (5) and be archived without ever failing. 15 s is also the broker's minimum (`group.share.min.record.lock.duration.ms`). Shorter locks only make sense with timeouts on every call below the lock, and RENEW for anything longer.
+
+> **Common mistake:** tuning the lock to the median job time. It must exceed the slowest healthy job, or that job must RENEW.
+
+## Q5. After a RENEW
+
+**Question:** after a RENEW, the next acknowledgement on the same record object failed. What must the worker do instead?
+
+After a committed RENEW, the client treats that record object as acknowledged and buffers the renewed record, returning it on a later `poll()`. The worker must call `poll()` after the RENEW, find the record with the same partition and offset among the returned records, and use that new object for the next RENEW or the final ACCEPT. The lab did exactly that: RENEW at 20.2 and 40.2 s, the record was handed back each time, ACCEPT at 60.2 s. KIP-1222 expects processing in a separate thread while the polling thread renews.
+
+> **Common mistake:** keeping the original `ConsumerRecord` for the whole job. The first RENEW works, the second throws.
+
+## Q6. Retry after a minute, three times, then alert
+
+**Question:** a team wants "retry after 1 minute, max 3 times, then alert". Which parts can a share group do, and which must the team build?
+
+| Part | Share group | Team builds |
+|---|---|---|
+| Max 3 attempts | `share.delivery.count.limit` (minimum 2), or check `deliveryCount()` | |
+| Wait 1 minute between attempts | No: RELEASE redelivers immediately | Hold the record and RENEW while waiting, or a retry topic (Concept 2) |
+| Alert after the last attempt | No: archived silently | On the last delivery, produce to a DLQ topic, then REJECT; alert on the DLQ |
+
+So a share group gives the attempt counter and the per-record acknowledgement; the delay and the dead-letter step are application code, or a job queue that has them built in.
+
+> **Common mistake:** setting the delivery limit to 3 and assuming the third failure is visible somewhere. It is archived, and nothing records it.
