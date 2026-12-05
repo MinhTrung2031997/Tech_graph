@@ -1,0 +1,317 @@
+---
+title: "Concept 2: TTL, and two ways to retry with back-off"
+description: "A message's TTL is only checked at the head of the queue: a 1 s message behind a 6 s message was dead-lettered at 6,010 ms in a classic queue and 6,031 ms in a quorum queue. A retry ladder of TTL queues (1, 3, 9 s) plus dead-lettering delivered a failing order after waits of 1,004, 3,004 and 9,007 ms, then parked it. RabbitMQ 4.3's native delayed retry on quorum queues gave linear back-off of 1, 2, 3, 4, 4 s with basic.reject and dead-lettered at the delivery limit, but a flat 1 s with basic.nack, forever."
+type: "concept"
+tags: ["rabbitmq", "ttl", "retry", "backoff", "dead-letter-exchange", "delayed-retry", "quorum-queue"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/ttl"
+  - "https://www.rabbitmq.com/docs/dlx"
+  - "https://www.rabbitmq.com/docs/quorum-queues#delayed-retry"
+---
+
+<Tldr>
+**TTL** comes in three forms: per queue (`x-message-ttl`), per message (`expiration`), and for the queue itself (`x-expires`). Expired messages are removed or dead-lettered **only when they reach the head of the queue**: a message with a 1 s TTL published behind one with 6 s was dead-lettered at **6,010 ms** (classic) and **6,031 ms** (quorum), together with the 6 s message. That rule shapes the classic **retry ladder**: one queue per delay, each with a fixed `x-message-ttl` and a dead-letter route back to the work queue. Measured with 1, 3 and 9 s queues: waits of **1,004, 3,004 and 9,007 ms**, then a parking queue after the 4th failure. RabbitMQ **4.3** adds **native delayed retry** on quorum queues (`x-delayed-retry-type`, `-min`, `-max`): with `basic.reject` the waits grew linearly **1, 2, 3, 4, 4 s** (capped at the max) and the message was dead-lettered at the delivery limit; with `basic.nack` they stayed at about **1 s** and the message never left, because a nack does not increment `delivery-count`.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `x-message-ttl` | Queue argument: every message in this queue expires after N ms |
+| `expiration` | Message property (string, ms): this message expires after N ms. The lower of the two applies |
+| `x-expires` | Queue argument: delete the queue itself after N ms without consumers or declarations |
+| Head of the queue | The next message to be delivered. Expiry is checked there, not for messages behind it |
+| Retry ladder | Work queue → on failure, publish to a retry queue with a TTL → expiry dead-letters it back to the work queue |
+| Parking queue | Where a message goes after the last retry, for a person or a repair job |
+| Delayed retry (4.3) | Quorum queue holds a returned message until `min × delivery-count` ms (capped at max) have passed |
+| `x-acquired-count` | Header (4.3): how many times the message was handed to a consumer, counting nacks too |
+| **✓ / ✗** | Step happened / blocked or never happens |
+
+## TTL is checked at the head
+
+<Flow
+  title="Message A (6 s TTL) published before message B (1 s TTL)"
+  height={350}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: 'A then B', x: 20, y: 20, w: 150 },
+    { id: 'a', label: 'Head: message A', sub: 'expiration 6000', x: 250, y: 20, w: 180 },
+    { id: 'aexp', label: '✓ Expired at head', sub: 'removed, DLX', x: 510, y: 20, w: 180 },
+    { id: 'b', label: 'Behind: message B', sub: 'expiration 1000', x: 250, y: 150, w: 180 },
+    { id: 'bwait', label: '✗ Not checked', sub: 'not at the head', x: 510, y: 150, w: 180 },
+    { id: 'dlx', label: 'dlx.ttl → dead.ttl', sub: 'dead letters', x: 250, y: 280, w: 180 },
+  ]}
+  edges={[
+    { id: 'pub-a', from: 'pub', to: 'a', label: '1st' },
+    { id: 'pub-b', from: 'pub', to: 'b', label: '2nd' },
+    { id: 'a-aexp', from: 'a', to: 'aexp', label: 'TTL' },
+    { id: 'b-bwait', from: 'b', to: 'bwait', quiet: true },
+    { id: 'aexp-dlx', from: 'aexp', to: 'dlx', quiet: true },
+    { id: 'b-dlx', from: 'b', to: 'dlx', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Classic queue',
+      path: 'B expired at 1 s ✗ not removed (behind A) → A expires at the head at 6 s ✓ → B is now the head ✓ → both dead-lettered at 6,010 ms',
+      summary: 'A short TTL behind a long one waits for the long one.',
+      steps: [
+        {
+          title: 'Publish A, then B',
+          note: 'Both into ttl.classic (x-dead-letter-exchange = dlx.ttl), no consumer. A has expiration "6000", B "1000".',
+          code: "ch.sendToQueue(q, A, { expiration: '6000', persistent: true });\nch.sendToQueue(q, B, { expiration: '1000', persistent: true });",
+          active: ['pub', 'a', 'b'],
+          edges: ['pub-a', 'pub-b'],
+        },
+        {
+          title: 'At 1 s: B is expired but not removed',
+          note: 'B\'s TTL has run out, but the queue only checks the head, and the head is A. Nothing arrives in dead.ttl.',
+          active: ['b', 'bwait'],
+          edges: ['b-bwait'],
+          subs: { bwait: '✗ still in the queue' },
+        },
+        {
+          title: 'At 6 s: A expires, then B',
+          note: 'A expires at the head and is dead-lettered; B becomes the head, is already expired, and follows immediately. Both arrived in dead.ttl at +6,010 ms.',
+          active: ['a', 'aexp', 'b', 'dlx'],
+          edges: ['a-aexp', 'aexp-dlx', 'b-dlx'],
+          subs: { dlx: 'A and B at +6,010 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Quorum queue',
+      path: 'same order → B ✗ waits behind A → both dead-lettered at 6,031 ms',
+      summary: 'Quorum queues follow the same head-of-queue rule.',
+      steps: [
+        {
+          title: 'Same test, ttl.quorum',
+          note: 'x-queue-type quorum, same two messages. B was again dead-lettered at the same moment as A: +6,031 ms. The documentation says quorum queues dead-letter expired messages when they reach the head.',
+          active: ['pub', 'a', 'b', 'bwait'],
+          edges: ['pub-a', 'pub-b', 'b-bwait'],
+          subs: { a: 'quorum: A 6 s', b: 'quorum: B 1 s' },
+        },
+        {
+          title: 'Both at 6 s',
+          note: 'A and B in dead.ttl at +6,031 ms.',
+          active: ['aexp', 'dlx'],
+          edges: ['a-aexp', 'aexp-dlx', 'b-dlx'],
+          subs: { dlx: 'A and B at +6,031 ms' },
+        },
+      ],
+    },
+    {
+      title: 'One TTL for the whole queue',
+      path: 'x-message-ttl 2000 → every message expires in arrival order ✓ → dead-lettered at 2,037 ms',
+      summary: 'With one TTL per queue, the head is always the first to expire.',
+      steps: [
+        {
+          title: 'Queue TTL',
+          note: 'ttl.queue has x-message-ttl = 2000. Every message behind the head expires later than the head, so the head-only check is never late. The message was dead-lettered at +2,037 ms. This is why retry ladders use one queue per delay.',
+          active: ['pub', 'a', 'aexp', 'dlx'],
+          edges: ['pub-a', 'a-aexp', 'aexp-dlx'],
+          subs: { a: 'queue TTL 2,000 ms', aexp: '✓ at +2,037 ms', dlx: '+2,037 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+The third TTL, `x-expires`, removes the queue itself: a queue declared with `x-expires: 3000` and never used was gone 7.5 s later (`NOT_FOUND - no queue 'tmp.expires' in vhost '/'`).
+
+## A retry ladder from TTL queues
+
+<Flow
+  title="Retry ladder: 1 s, 3 s, 9 s, then park"
+  height={350}
+  nodes={[
+    { id: 'ex', label: 'Exchange orders', sub: 'direct', x: 20, y: 20, w: 170 },
+    { id: 'work', label: 'orders.work', sub: 'quorum', x: 250, y: 20, w: 180 },
+    { id: 'worker', label: 'Worker', sub: 'API answers 429', x: 530, y: 20, w: 200 },
+    { id: 'rx', label: 'Exchange orders.retry', sub: 'key r1, r2, r3, park', x: 580, y: 280, w: 200 },
+    { id: 'q1', label: 'retry.1s', sub: 'TTL 1,000 ms', x: 20, y: 150, w: 150 },
+    { id: 'q3', label: 'retry.3s', sub: 'TTL 3,000 ms', x: 240, y: 150, w: 150 },
+    { id: 'q9', label: 'retry.9s', sub: 'TTL 9,000 ms', x: 450, y: 150, w: 150 },
+    { id: 'park', label: 'orders.parking', sub: 'after 4 attempts', x: 250, y: 280, w: 170 },
+  ]}
+  edges={[
+    { id: 'ex-work', from: 'ex', to: 'work', label: 'work' },
+    { id: 'work-worker', from: 'work', to: 'worker', label: 'deliver' },
+    { id: 'worker-rx', from: 'worker', to: 'rx', label: 'republish' },
+    { id: 'rx-q1', from: 'rx', to: 'q1', quiet: true },
+    { id: 'rx-q3', from: 'rx', to: 'q3', quiet: true },
+    { id: 'rx-q9', from: 'rx', to: 'q9', quiet: true },
+    { id: 'rx-park', from: 'rx', to: 'park', quiet: true },
+    { id: 'q1-ex', from: 'q1', to: 'ex', quiet: true },
+    { id: 'q3-ex', from: 'q3', to: 'ex', quiet: true },
+    { id: 'q9-ex', from: 'q9', to: 'ex', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'An order that keeps failing',
+      path: 'attempt 1 ✗ 429 → retry.1s → 1,004 ms ✓ → attempt 2 ✗ → retry.3s → 3,004 ms ✓ → attempt 3 ✗ → retry.9s → 9,007 ms ✓ → attempt 4 ✗ → parking',
+      summary: 'Each retry queue holds the message for its TTL, then dead-letters it back to the work queue.',
+      steps: [
+        {
+          title: 'Attempt 1 fails',
+          note: 'The worker calls the marketplace API, gets 429 (rate limited) at +5 ms. It reads x-attempt (absent = 0), publishes a copy to orders.retry with routing key r1 and x-attempt 1, waits for that confirm, then acks the original.',
+          code: "const attempt = Number(m.properties.headers?.['x-attempt'] ?? 0);\nconst key = attempt < 3 ? `r${attempt + 1}` : 'park';\nawait publishConfirmed('orders.retry', key, m.content, { headers: { 'x-attempt': attempt + 1 } });\nch.ack(m);",
+          active: ['ex', 'work', 'worker', 'rx', 'q1'],
+          edges: ['ex-work', 'work-worker', 'worker-rx', 'rx-q1'],
+          subs: { worker: '✗ attempt 1: 429' },
+        },
+        {
+          title: 'retry.1s expires it back',
+          note: 'retry.1s has x-message-ttl 1000, x-dead-letter-exchange orders, x-dead-letter-routing-key work. Attempt 2 started at +1,008 ms: a wait of 1,004 ms. It fails too and goes to retry.3s.',
+          active: ['q1', 'ex', 'work', 'worker', 'rx', 'q3'],
+          edges: ['q1-ex', 'ex-work', 'work-worker', 'worker-rx', 'rx-q3'],
+          subs: { worker: '✗ attempt 2 after 1,004 ms' },
+        },
+        {
+          title: '3 s, then 9 s',
+          note: 'Attempt 3 at +4,012 ms (waited 3,004 ms), attempt 4 at +13,019 ms (waited 9,007 ms). Every message in a retry queue has the same TTL, so the head-only expiry check is never late.',
+          active: ['q3', 'q9', 'ex', 'work', 'worker'],
+          edges: ['q3-ex', 'q9-ex', 'ex-work', 'work-worker', 'rx-q9'],
+          subs: { worker: '✗ attempts 3 and 4' },
+        },
+        {
+          title: 'Parked',
+          note: 'Attempt 4 had x-attempt 3, so the worker published with routing key park: orders.parking held 1 message at +13,022 ms. No message was lost at any step because the copy was confirmed before the original was acked.',
+          active: ['worker', 'rx', 'park'],
+          edges: ['worker-rx', 'rx-park'],
+          subs: { park: '1 message, +13,022 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Native delayed retry in RabbitMQ 4.3
+
+<Flow
+  title="Quorum queue with delayed retry: min 1 s, max 4 s, delivery limit 5"
+  height={350}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: 'order-42', x: 20, y: 20, w: 150 },
+    { id: 'q', label: 'orders.native', sub: 'retry type all', x: 240, y: 20, w: 200 },
+    { id: 'worker', label: 'Worker', sub: 'always fails', x: 540, y: 20, w: 200 },
+    { id: 'nack', label: 'nack: count same', sub: 'delay = min', x: 20, y: 150, w: 170 },
+    { id: 'held', label: 'Held until ready-at', sub: 'min × count, ≤ max', x: 240, y: 150, w: 200 },
+    { id: 'rej', label: 'reject: count +1', sub: 'delay grows', x: 540, y: 150, w: 200 },
+    { id: 'dead', label: '✗ Dead-lettered', sub: 'delivery_limit', x: 240, y: 280, w: 200 },
+  ]}
+  edges={[
+    { id: 'pub-q', from: 'pub', to: 'q', label: 'publish' },
+    { id: 'q-worker', from: 'q', to: 'worker', label: 'deliver' },
+    { id: 'worker-rej', from: 'worker', to: 'rej', quiet: true },
+    { id: 'worker-nack', from: 'worker', to: 'nack', quiet: true },
+    { id: 'rej-held', from: 'rej', to: 'held', label: 'return' },
+    { id: 'nack-held', from: 'nack', to: 'held', quiet: true },
+    { id: 'held-q', from: 'held', to: 'q', label: 'ready' },
+    { id: 'held-dead', from: 'held', to: 'dead', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'basic.reject: linear back-off, then dead letter',
+      path: 'reject ✗ → count 1 → held 1,003 ms → reject → count 2 → 2,004 ms → 3,002 → 4,003 → 4,002 (max) → count over 5 ✗ → dead-lettered at 14,022 ms',
+      summary: 'Each failure adds min_delay to the wait, up to max_delay.',
+      steps: [
+        {
+          title: 'Declare with delayed retry',
+          note: 'Available on quorum queues since 4.3, as queue arguments or policy keys (delayed-retry-type / -min / -max).',
+          code: "await ch.assertQueue('orders.native', { durable: true, arguments: {\n  'x-queue-type': 'quorum',\n  'x-delayed-retry-type': 'all', 'x-delayed-retry-min': 1000, 'x-delayed-retry-max': 4000,\n  'x-delivery-limit': 5, 'x-dead-letter-exchange': 'dlx.retry' } });",
+          active: ['pub', 'q', 'worker'],
+          edges: ['pub-q', 'q-worker'],
+        },
+        {
+          title: 'Reject: counted, held for min × count',
+          note: 'Delivery 1 at +6 ms, rejected with requeue. delivery-count becomes 1, so the queue holds it for 1 × 1,000 ms: delivery 2 at +1,008 ms, x-delivery-count 1.',
+          active: ['worker', 'rej', 'held', 'q'],
+          edges: ['worker-rej', 'rej-held', 'held-q'],
+          subs: { held: 'waited 1,003 ms', rej: 'count 1' },
+        },
+        {
+          title: 'The wait grows, then caps',
+          note: 'Waits measured: 1,003, 2,004, 3,002, 4,003, 4,002 ms. The fifth is capped by x-delayed-retry-max = 4000. x-delivery-count went 1 to 5.',
+          active: ['worker', 'rej', 'held', 'q'],
+          edges: ['q-worker', 'worker-rej', 'rej-held', 'held-q'],
+          subs: { held: '1, 2, 3, 4, 4 s', rej: 'count 2 … 5' },
+        },
+        {
+          title: 'Over the limit',
+          note: 'After delivery 6 failed (count 6 > limit 5), the message was dead-lettered with reason delivery_limit at +14,022 ms.',
+          active: ['held', 'dead'],
+          edges: ['held-dead'],
+          subs: { dead: '✗ at +14,022 ms' },
+        },
+      ],
+    },
+    {
+      title: 'basic.nack: flat delay, forever',
+      path: 'nack ✗ → count unchanged → held 1 s → nack → 1 s → 1 s … → never reaches the limit',
+      summary: 'A nack is a "return", not a "failure": the delay never grows and the limit never applies.',
+      steps: [
+        {
+          title: 'Same queue, the worker nacks',
+          note: 'nack(msg, false, true). Deliveries arrived every 1,004 to 1,091 ms. x-delivery-count was absent; x-acquired-count went 1, 2 … 7.',
+          active: ['worker', 'nack', 'held', 'q'],
+          edges: ['worker-nack', 'nack-held', 'held-q', 'q-worker'],
+          subs: { nack: 'acquired 1 … 7', held: 'about 1 s each' },
+        },
+        {
+          title: 'No dead letter',
+          note: 'After 8 deliveries (about 7.2 s) the test stopped; the message was still in the queue and would have continued. With type all, a nack is still delayed by min, which at least stops a hot loop (Session 4 measured 3,335 nacks in 5 s without delayed retry).',
+          active: ['held', 'q'],
+          edges: ['held-q'],
+          subs: { dead: 'never reached' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Ladder or native retry
+
+| | TTL retry ladder | Native delayed retry (4.3) |
+|---|---|---|
+| Queue types | Any (retry queues should be quorum for safety) | Quorum only |
+| Delay shape | Any list of fixed delays, one queue each | Linear: min × delivery-count, capped at max |
+| Measured waits | 1,004 / 3,004 / 9,007 ms | 1,003 / 2,004 / 3,002 / 4,003 / 4,002 ms |
+| Who counts attempts | Your header (`x-attempt`) or `x-death` count | `delivery-count`, only for reject and crashes |
+| Messages in flight are visible as | Messages in the retry queues | Delayed messages inside the work queue (management UI) |
+| Extra topology | 1 exchange + 1 queue per delay + parking | None |
+
+<Pitfall>
+Never use **per-message** expiration to implement different retry delays in one queue. A message with a 1 s delay behind one with 30 s waits 30 s, as measured above (6 s for both). Either one queue per delay with `x-message-ttl`, or 4.3's delayed retry on a quorum queue, or (for arbitrary delays) 4.4's delayed delivery in Concept 3.
+</Pitfall>
+
+## Real-world scenario: marketplace API rate limits during a flash sale
+
+At 12:00 on 12.12, a brand's stock-sync workers call the TikTok Shop API for thousands of SKUs and start getting HTTP 429. Immediate requeue makes it worse: the same requests come straight back, the workers spin, and the rate limit window never clears. With a retry ladder (1 s, 3 s, 9 s, then 27 s and park), each failed update steps back, the request rate falls by itself, and the updates succeed within a minute. On RabbitMQ 4.3 the same effect needs no extra queues: a policy `delayed-retry-type: failed, delayed-retry-min: 2000, delayed-retry-max: 30000` on `stock.sync.*`, with workers calling `reject(msg, true)` on a 429. Updates that still fail after the delivery limit are parked with reason `delivery_limit` for the next sync cycle.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Expired and rejected messages are dead letters; the ladder is built from them |
+| Concept 3 | Delays chosen per message: the 4.4 delivery time and why the plugin is gone |
+| [Session 4, quorum queues](/blogs/message-queues/rabbitmq/session-4-queue-types/concept-2-quorum-queues) | Why nack and reject count differently in 4.3 |
+| [BullMQ course, retries](/blogs/message-queues/bullmq/session-3-retries-and-failures/lab) | Built-in attempts and exponential back-off in a job queue |
+
+## Key takeaways
+
+1. TTL is enforced at the head of the queue: a short per-message TTL behind a long one waits for the long one (1 s and 6 s both left at 6 s).
+2. A queue-wide TTL never has that problem, which is why retry ladders use one queue per delay.
+3. Confirm the retry copy before acking the original, and the ladder loses nothing: waits of 1,004, 3,004 and 9,007 ms, then park.
+4. 4.3's delayed retry gives linear back-off on quorum queues without extra queues, counted by `delivery-count`.
+5. With delayed retry, `basic.reject` grows the delay and reaches the limit; `basic.nack` keeps a flat delay and never does.
+
+## Check questions
+
+1. Message A has a 6 s expiration and B a 1 s expiration; B is published after A. When is B dead-lettered, and why?
+2. Why does a retry ladder use separate queues for 1 s, 3 s and 9 s instead of one queue with per-message expiration?
+3. In the ladder, the worker publishes the retry copy, waits for its confirm, then acks the original. What could go wrong with the opposite order?
+4. Native delayed retry with min 1,000 and max 4,000: what waits would you expect for the first six failures with `basic.reject`, and why did the measured waits stop growing at 4 s?
+5. With the same queue, a worker that calls `basic.nack` saw 1 s waits forever. Why does the delivery limit never apply?
+6. Your team runs RabbitMQ 4.2. Which of the two retry designs can they use, and what changes when they upgrade?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-5-failures-and-scheduling/concept-2-ttl-and-retries/answers">Worked answers to Q1–Q6</DeepDive>
