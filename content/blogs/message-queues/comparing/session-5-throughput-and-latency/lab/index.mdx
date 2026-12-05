@@ -1,0 +1,256 @@
+---
+title: "Lab and session quiz: Throughput and latency on the same workload"
+description: "Run the same benchmark against Kafka, RabbitMQ and BullMQ: 50,000 orders of 1 KB as fast as possible, then 1,000 per second for 15 s, each with a fast, a default and a strict durability setting. Three runs per setting, medians reported."
+type: "how-to"
+tags: ["kafka", "rabbitmq", "bullmq", "benchmark", "throughput", "latency", "lab"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#producerconfigs_linger.ms"
+  - "https://www.rabbitmq.com/docs/confirms"
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/"
+---
+
+<Tldr>
+One script benchmarks all three systems on the single-node containers and the Node project from [Session 1's lab](/blogs/message-queues/comparing/session-1-log-vs-queue-vs-job-store/lab) (`bash mq-setup.sh mq`, `common.mjs`). Each run prints one JSON line. Run every setting three times and take the median: on a laptop, background activity easily halves a single run. Expect your absolute numbers to differ from ours; the ordering between settings and systems is what to compare.
+</Tldr>
+
+## The benchmark script
+
+`s5-bench.mjs` (in the Session 1 project folder, next to `common.mjs`):
+
+```js
+// Session 5: the same 1 KB order through each system, one producer and one consumer in this process.
+// Usage: node s5-bench.mjs <kafka|rabbit|bullmq> <mode> <throughput|latency>
+//   throughput  send 50,000 as fast as the client allows; report producer rate and end-to-end rate
+//   latency     send 1,000 per second for 15 s; report end-to-end latency percentiles (send -> handler)
+// Modes: kafka default | linger0 | fsync      rabbit transient | classic | quorum
+//        bullmq everysec | always | off   (Redis appendfsync, set on our own container)
+import { performance } from 'node:perf_hooks';
+import { KAFKA, AMQP, REDIS, order, sleep } from './common.mjs';
+const [sys, mode, test] = process.argv.slice(2);
+const N = test === 'throughput' ? 50000 : 15000;
+const RATE = 1000;                                  // latency test: messages per second
+const now = () => performance.timeOrigin + performance.now();   // ms, sub-millisecond resolution
+const lat = []; let received = 0, firstSend = 0, lastRecv = 0, producerDone = 0;
+let resolveAll; const allIn = new Promise(r => { resolveAll = r; });
+const onMessage = sentAt => { const t = now(); lat.push(t - sentAt); received++; lastRecv = t; if (received >= N) resolveAll(); };
+// Payload: the 1 KB order with the send time written into its first 20 bytes (same size every time).
+const payload = (i, t) => { const o = order(i); return `${t.toFixed(3).padStart(19, '0')}|` + o.slice(20); };
+const sentAtOf = s => Number(String(s).slice(0, 19));
+// Pacing for the latency test: message i is due at start + i / RATE seconds.
+async function pace(i, start) { if (test !== 'latency') { if (i % 500 === 0) await sleep(0); return; }
+  const due = start + (i * 1000) / RATE; const w = due - now(); if (w > 1) await sleep(w); }
+let cleanup = async () => {};
+
+if (sys === 'kafka') {
+  const { KafkaJS } = await import('@confluentinc/kafka-javascript');
+  const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: [KAFKA], logLevel: KafkaJS.logLevel.NOTHING } });
+  const topic = `bench-${mode}-${test}-${Date.now() % 1e6}`;
+  const admin = kafka.admin(); await admin.connect();
+  await admin.createTopics({ topics: [{ topic, numPartitions: 1, configEntries: mode === 'fsync' ? [{ name: 'flush.messages', value: '1' }] : [] }] });
+  const consumer = kafka.consumer({ kafkaJS: { groupId: topic, fromBeginning: true } });
+  await consumer.connect(); await consumer.subscribe({ topic });
+  consumer.run({ eachMessage: async ({ message }) => onMessage(sentAtOf(message.value)) });
+  await sleep(3000);                                  // let the consumer join before the clock starts
+  const producer = kafka.producer({ kafkaJS: { acks: -1 }, ...(mode === 'linger0' ? { 'linger.ms': 0 } : {}) });
+  await producer.connect();
+  const inflight = new Set(); firstSend = now(); const start = firstSend;
+  // Throughput: 100 messages per send() call (like addBulk of 100); latency: one message per call, paced.
+  const per = test === 'throughput' ? 100 : 1;
+  for (let i = 0; i < N; i += per) {
+    await pace(i, start);
+    if (inflight.size >= 50) await Promise.race(inflight);
+    const t = now(); const messages = Array.from({ length: per }, (_, k) => ({ value: payload(i + k, t) }));
+    const p = producer.send({ topic, messages }).finally(() => inflight.delete(p)); inflight.add(p);
+  }
+  await Promise.all(inflight); producerDone = now();
+  cleanup = async () => { await producer.disconnect(); await consumer.disconnect(); await admin.deleteTopics({ topics: [topic] }).catch(() => {}); await admin.disconnect(); };
+} else if (sys === 'rabbit') {
+  const amqp = (await import('amqplib')).default;
+  const conn = await amqp.connect(AMQP); const q = `bench-${mode}-${test}`;
+  const setup = await conn.createChannel();
+  await setup.deleteQueue(q).catch(() => {});
+  const s2 = await conn.createChannel();
+  await s2.assertQueue(q, mode === 'quorum' ? { durable: true, arguments: { 'x-queue-type': 'quorum' } } : { durable: true });   // RabbitMQ 4.3 refuses non-durable, non-exclusive queues
+  const cch = await conn.createChannel(); await cch.prefetch(200);
+  const noAck = mode === 'transient';
+  await cch.consume(q, m => { if (!m) return; onMessage(sentAtOf(m.content.toString('latin1', 0, 19))); if (!noAck) cch.ack(m); }, { noAck });
+  const confirms = mode !== 'transient';
+  const ch = confirms ? await conn.createConfirmChannel() : await conn.createChannel();
+  let outstanding = 0; firstSend = now(); const start = firstSend;
+  for (let i = 0; i < N; i++) {
+    await pace(i, start);
+    const body = Buffer.from(payload(i, now()));
+    if (confirms) {
+      while (outstanding >= 1000) await sleep(1);
+      outstanding++; ch.publish('', q, body, { persistent: true }, () => { outstanding--; });
+    } else if (!ch.publish('', q, body, { persistent: false })) await new Promise(r => ch.once('drain', r));
+  }
+  while (outstanding > 0) await sleep(1);
+  producerDone = now();
+  cleanup = async () => { await setup.deleteQueue(q).catch(() => {}); await conn.close(); };
+} else {
+  const { Queue, Worker } = await import('bullmq');
+  const IORedis = (await import('ioredis')).default;
+  const admin = new IORedis(REDIS);
+  if (mode === 'off') await admin.config('SET', 'appendonly', 'no');
+  else { await admin.config('SET', 'appendonly', 'yes'); await admin.config('SET', 'appendfsync', mode); }
+  const qn = `bench-${mode}-${test}-${Date.now() % 1e6}`;
+  const queue = new Queue(qn, { connection: REDIS, defaultJobOptions: { removeOnComplete: true } });
+  const worker = new Worker(qn, async job => onMessage(job.data.t), { connection: REDIS, concurrency: 50 });
+  await worker.waitUntilReady(); await sleep(1000);
+  firstSend = now(); const start = firstSend;
+  if (test === 'throughput') {
+    // addBulk in batches of 100: one pipeline per batch.
+    for (let i = 0; i < N; i += 100) {
+      const t = now();
+      await queue.addBulk(Array.from({ length: 100 }, (_, k) => ({ name: 'order.paid', data: { t, o: order(i + k) } })));
+    }
+  } else {
+    const pending = new Set();
+    for (let i = 0; i < N; i++) {
+      await pace(i, start);
+      const p = queue.add('order.paid', { t: now(), o: order(i) }).finally(() => pending.delete(p)); pending.add(p);
+    }
+    await Promise.all(pending);
+  }
+  producerDone = now();
+  cleanup = async () => { await worker.close(); await queue.obliterate({ force: true }).catch(() => {}); await queue.close();
+    await admin.config('SET', 'appendonly', 'yes'); await admin.config('SET', 'appendfsync', 'everysec'); admin.disconnect(); };
+}
+await Promise.race([allIn, sleep(120000)]);
+lat.sort((a, b) => a - b);
+const q = f => lat.length ? Number(lat[Math.min(lat.length - 1, Math.floor(f * lat.length))].toFixed(2)) : null;
+const out = { sys, mode, test, n: N, received,
+  producerRate: Math.round(N / ((producerDone - firstSend) / 1000)), endToEndRate: Math.round(received / ((lastRecv - firstSend) / 1000)),
+  p50: q(0.5), p95: q(0.95), p99: q(0.99), max: q(1) };
+console.log(JSON.stringify(out));
+await cleanup(); process.exit(0);
+```
+
+How it measures:
+
+- **Throughput:** 50,000 orders; Kafka sends 100 per `send()` call, BullMQ uses `addBulk` of 100, RabbitMQ publishes one by one with a confirm window of 1,000. End-to-end rate = orders ÷ (last handler call − first send).
+- **Latency:** 1,000 orders per second for 15 s, one per call. The send time is written into the first 19 bytes of each 1 KB order, and the handler subtracts it from its own clock (same process, so no clock skew).
+- The consumer runs in the same process: the client libraries are part of what is measured.
+
+## Exercise 1: Kafka (Concept 1)
+
+**Predict:** median latency with `linger.ms` 5 vs 0, and what an fsync per write does to throughput and latency.
+
+```bash
+for m in default linger0 fsync; do for t in throughput latency; do node s5-bench.mjs kafka $m $t; done; done
+```
+
+**Compare:** lab medians: throughput 139,174 (default), 136,381 (linger0), 133,806 per second (fsync); latency p50 5.55, 2.32 and 9.13 ms; p99 9.29, 7.15 and 15.84 ms. Individual runs: default throughput 137,180–147,441, fsync latency p99 14.41–59.86 ms.
+
+## Exercise 2: RabbitMQ (Concept 2)
+
+**Predict:** which of the three modes has the highest throughput, and which the highest p99?
+
+```bash
+for m in transient classic quorum; do for t in throughput latency; do node s5-bench.mjs rabbit $m $t; done; done
+```
+
+**Compare:** lab medians: throughput 158,550 (transient), 70,898 (classic) and 39,828 per second (quorum, with the publisher at 59,867); latency p50 0.61, 0.54 and 1.11 ms; p99 1.72, 2.29 and 84.03 ms (quorum p99 4.8–361 ms between runs). If you change the script to declare a non-durable queue, RabbitMQ 4.3 closes the connection with `Feature transient_nonexcl_queues is deprecated`.
+
+## Exercise 3: BullMQ (Concept 3)
+
+**Predict:** how much throughput `appendfsync always` costs compared with `everysec`, and how much AOF off gains.
+
+```bash
+for m in everysec always off; do for t in throughput latency; do node s5-bench.mjs bullmq $m $t; done; done
+```
+
+The script changes `appendonly` and `appendfsync` with `CONFIG SET` on your own Redis and puts them back to `yes` / `everysec` at the end.
+
+**Compare:** lab medians: throughput 21,588 (everysec), 7,592 (always) and 26,259 jobs per second (off); producer 24,359, 9,469 and 32,610; latency p50 0.89, 5.28 and 0.88 ms; p99 2.87, 224.22 and 2.57 ms. One everysec throughput run gave 9,875 per second while other benchmarks shared the laptop.
+
+## Exercise 4: what replication costs (optional, needs the Session 4 clusters)
+
+With the [Session 4](/blogs/message-queues/comparing/session-4-broker-failure/lab) Kafka cluster running, time one awaited send at a time:
+
+```js
+// Latency of one awaited send (send, wait for the acknowledgement, next) with acks=1 vs acks=all.
+// Usage: node s5-kafka-acklat.mjs <acks: 1|all> [n=2000]   (BROKERS env = bootstrap list)
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+import { KAFKA, order } from './common.mjs';
+const [acks, n = '2000'] = process.argv.slice(2);
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: (process.env.BROKERS ?? KAFKA).split(','), logLevel: KafkaJS.logLevel.NOTHING } });
+const topic = process.env.TOPIC ?? 'acklat';
+const p = kafka.producer({ kafkaJS: { acks: acks === 'all' ? -1 : 1, idempotent: false }, 'linger.ms': 0 });
+await p.connect();
+for (let i = 0; i < 200; i++) await p.send({ topic, messages: [{ value: order(i) }] });   // warm-up
+const lat = [];
+for (let i = 0; i < Number(n); i++) {
+  const t = process.hrtime.bigint();
+  await p.send({ topic, messages: [{ value: order(i) }] });
+  lat.push(Number(process.hrtime.bigint() - t) / 1e6);
+}
+lat.sort((a, b) => a - b);
+const q = f => lat[Math.min(lat.length - 1, Math.floor(f * lat.length))].toFixed(2);
+console.log(JSON.stringify({ acks, n: lat.length, p50: q(0.5), p99: q(0.99), max: lat.at(-1).toFixed(2) }));
+await p.disconnect(); process.exit(0);
+```
+
+```bash
+docker exec mq-k1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --create --topic acklat --partitions 1 --replication-factor 3
+for a in 1 all; do BROKERS=localhost:9191,localhost:9192,localhost:9193 node s5-kafka-acklat.mjs $a; done
+```
+
+And with the RabbitMQ cluster:
+
+```js
+// Latency of one awaited publish + confirm (publish, wait for the confirm, next) per queue type.
+// Usage: node s5-rabbit-acklat.mjs <quorum|classic> [n=2000]   (AMQP env = broker URL)
+import amqp from 'amqplib';
+import { AMQP, order } from './common.mjs';
+const [type, n = '2000'] = process.argv.slice(2);
+const conn = await amqp.connect(process.env.AMQP ?? AMQP); const ch = await conn.createConfirmChannel();
+const q = `acklat-${type}`;
+await ch.assertQueue(q, { durable: true, arguments: { 'x-queue-type': type } }); await ch.purgeQueue(q);
+const pub = i => new Promise((res, rej) => ch.publish('', q, Buffer.from(order(i)), { persistent: true }, e => e ? rej(e) : res()));
+for (let i = 0; i < 200; i++) await pub(i);     // warm-up
+const lat = [];
+for (let i = 0; i < Number(n); i++) { const t = process.hrtime.bigint(); await pub(i); lat.push(Number(process.hrtime.bigint() - t) / 1e6); }
+lat.sort((a, b) => a - b);
+const p = f => lat[Math.min(lat.length - 1, Math.floor(f * lat.length))].toFixed(2);
+console.log(JSON.stringify({ type, n: lat.length, p50: p(0.5), p99: p(0.99), max: lat.at(-1).toFixed(2) }));
+await ch.deleteQueue(q); await conn.close(); process.exit(0);
+```
+
+```bash
+for t in classic quorum; do AMQP=amqp://localhost:9671 node s5-rabbit-acklat.mjs $t; done
+```
+
+**Compare:** lab values (3 runs × 2,000 sends): Kafka acks=1 p50 0.19–0.25 ms, acks=all 0.33–0.41 ms; RabbitMQ classic p50 0.23–0.29 ms, quorum 1.22–1.55 ms.
+
+## Exercise 5: fill in the comparison (Concept 4)
+
+| | Kafka | RabbitMQ | BullMQ |
+|---|---|---|---|
+| Throughput, default setting | | | |
+| p50 latency at 1,000/s, default | | | |
+| Throughput lost by the strictest setting | | | |
+| What one sync covers in the strictest setting | | | |
+
+Check it against [Concept 4](/blogs/message-queues/comparing/session-5-throughput-and-latency/concept-4-comparison).
+
+## Reset
+
+```bash
+docker rm -f mq-kafka mq-rabbit mq-redis
+```
+
+## Session quiz
+
+1. Which system had the highest end-to-end throughput with its default durable setting, and which the lowest median latency? Explain both from how each moves a message.
+2. Why did Kafka's median latency fall from 5.55 to 2.32 ms with `linger.ms=0`, while its throughput did not change?
+3. RabbitMQ's quorum-queue publisher reached 59,867 per second, its consumer 39,828. What is the sustainable throughput, and what happens to latency above it?
+4. Why did `appendfsync always` cost BullMQ two thirds of its throughput while `flush.messages=1` cost Kafka 4%?
+5. Why must latency be measured at a fixed rate below capacity rather than during the throughput test?
+6. One run of a setting is far off the other two. What do you report, and why not the mean?
+7. Your 11.11 peak is 2,000 order events, 500 notifications and 300 label jobs per second. Using these measurements, does any of the three need more than one node for throughput? What does decide the number of nodes?
+8. Give two reasons why these laptop numbers should not be used for capacity planning.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-5-throughput-and-latency/lab/answers">Answers to the session quiz</DeepDive>
