@@ -1,0 +1,183 @@
+---
+title: "Concept 1: Kafka trades a few milliseconds for batches"
+description: "One producer and one consumer on a single-broker Kafka, 1 KB orders. Sent 100 per call, Kafka moved a median 139,174 orders per second end to end. At a steady 1,000 per second the median order took 5.55 ms from send to handler with the client's default linger.ms=5, 2.32 ms with linger.ms=0, and 9.13 ms when the topic forced an fsync per write (flush.messages=1), which barely changed throughput. On a 3-broker cluster, waiting for all replicas raised one awaited send from 0.19–0.25 ms to 0.33–0.41 ms."
+type: "concept"
+tags: ["kafka", "throughput", "latency", "linger-ms", "batching", "fsync", "benchmark"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#producerconfigs_linger.ms"
+  - "https://kafka.apache.org/documentation/#topicconfigs_flush.messages"
+  - "https://kafka.apache.org/documentation/#design_filesystem"
+  - "https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md"
+---
+
+<Tldr>
+Kafka is built around **batches**: the producer collects records per partition, the broker appends a whole batch to the log file in one write, and the consumer fetches many records per request. Measured on a single broker with the same 1 KB order as every session, one producer and one consumer in the same Node.js process: **139,174 orders per second** end to end (median of 3; 133,806 with an fsync per write) when sending 100 orders per call. Latency at a steady 1,000 orders per second, from `send()` to the consumer's handler: **5.55 ms** median with the client's default **`linger.ms` = 5** (the producer waits up to 5 ms to fill a batch), **2.32 ms** with `linger.ms=0`, and **9.13 ms** with **`flush.messages=1`** (fsync before the write counts). Kafka normally does **not** fsync per write; it relies on replication. On the 3-broker cluster of Session 4, one awaited send took **0.19–0.25 ms** with acks=1 and **0.33–0.41 ms** with acks=all (medians of 3 × 2,000).
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Batch | Records for one partition sent and stored together; the unit Kafka appends, replicates and fetches |
+| `linger.ms` | How long the producer waits for more records before sending a non-full batch: 5 ms default in librdkafka (this client), 5 ms in the Java client since 4.0 |
+| `flush.messages` | Topic setting: fsync the log after this many messages. Default: never (the OS flushes, replication protects) |
+| Page cache | The OS memory holding recently written file data; Kafka writes there and reads consumers' data from there |
+| Throughput test | 50,000 orders, 100 per `send()` call, as fast as the client allows; rate = orders / (last received − first sent) |
+| Latency test | 1,000 orders per second for 15 s, one per `send()`; latency = handler time − send time, same process clock |
+| **✓ / ✗** | Happens / does not happen |
+
+All numbers are medians of three runs on one laptop with other builders' containers running; each run's range is in the lab.
+
+| Setting (single broker, acks=all) | End-to-end throughput | p50 | p95 | p99 |
+|---|---|---|---|---|
+| Default (`linger.ms` 5) | **139,174/s** (137,180–147,441) | **5.55 ms** | 8.54 ms | 9.29 ms |
+| `linger.ms=0` | 136,381/s | **2.32 ms** | 4.40 ms | 7.15 ms |
+| `flush.messages=1` (fsync per write) | 133,806/s | **9.13 ms** | 12.49 ms | 15.84 ms |
+
+## One order, three settings
+
+<Flow
+  title="Kafka: from send() to the handler"
+  height={300}
+  nodes={[
+    { id: 'send', label: 'send()', sub: '1 KB order', x: 20, y: 20, w: 110 },
+    { id: 'acc', label: 'Producer batch', sub: 'per partition', x: 190, y: 20, w: 160 },
+    { id: 'log', label: 'Broker log', sub: 'page cache', x: 410, y: 20, w: 160 },
+    { id: 'cons', label: 'Consumer', sub: 'fetch + handler', x: 630, y: 20, w: 150 },
+    { id: 'full', label: '✓ sent', sub: '—', x: 190, y: 150, w: 75 },
+    { id: 'linger', label: '✗ wait', sub: '—', x: 275, y: 150, w: 75 },
+    { id: 'cache', label: '✓ cache', sub: '—', x: 410, y: 150, w: 75 },
+    { id: 'fsync', label: '✓ fsync', sub: '—', x: 495, y: 150, w: 75 },
+  ]}
+  edges={[
+    { id: 'send-acc', from: 'send', to: 'acc', label: 'append' },
+    { id: 'acc-log', from: 'acc', to: 'log', label: 'produce' },
+    { id: 'log-cons', from: 'log', to: 'cons', label: 'fetch' },
+    { id: 'acc-full', from: 'acc', to: 'full', quiet: true },
+    { id: 'acc-linger', from: 'acc', to: 'linger', quiet: true },
+    { id: 'log-cache', from: 'log', to: 'cache', quiet: true },
+    { id: 'log-fsync', from: 'log', to: 'fsync', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Default: linger.ms = 5',
+      path: 'send → batch ✗ not full, wait up to 5 ms → produce → log ✓ page cache, no fsync → fetch → handler: p50 5.55 ms',
+      summary: 'At 1,000 orders per second a batch never fills, so most orders wait for the linger timer.',
+      steps: [
+        {
+          title: 'Into the batch',
+          note: 'send() appends the order to the partition\'s open batch and returns a promise. At 1,000 per second only about 5 orders arrive in 5 ms, far from a full batch.',
+          active: ['send', 'acc', 'linger'],
+          edges: ['send-acc', 'acc-linger'],
+          subs: { linger: '≤ 5 ms' },
+        },
+        {
+          title: 'Linger expires, batch sent',
+          note: 'After 5 ms the batch goes to the broker even though it is not full.',
+          active: ['acc', 'log', 'full'],
+          edges: ['acc-full', 'acc-log'],
+        },
+        {
+          title: 'Written to the page cache',
+          note: 'The broker appends the batch to the segment file. The write lands in the OS page cache; no fsync. acks=all on one broker is acknowledged right away.',
+          active: ['log', 'cache'],
+          edges: ['log-cache'],
+        },
+        {
+          title: 'Fetched and handled',
+          note: 'The consumer\'s waiting fetch returns the new records. Median send-to-handler 5.55 ms, p99 9.29 ms: the linger timer is most of it.',
+          active: ['log', 'cons'],
+          edges: ['log-cons'],
+          subs: { cons: 'p50 5.55 ms' },
+        },
+      ],
+    },
+    {
+      title: 'linger.ms = 0',
+      path: 'send → batch ✓ sent at once → log ✓ page cache → fetch → handler: p50 2.32 ms',
+      summary: 'No waiting in the producer; throughput unchanged in this test.',
+      steps: [
+        {
+          title: 'No wait',
+          note: 'With linger.ms=0 the producer sends as soon as the connection is free. Records still batch naturally when they arrive while a request is in flight.',
+          active: ['send', 'acc', 'full', 'log'],
+          edges: ['send-acc', 'acc-full', 'acc-log'],
+        },
+        {
+          title: 'Same broker path',
+          note: 'Page cache write, fetch, handler. Median 2.32 ms, p99 7.15 ms. Throughput with 100 orders per call: 136,381 per second, the same as the default within noise.',
+          active: ['log', 'cache', 'cons'],
+          edges: ['log-cache', 'log-cons'],
+          subs: { cons: 'p50 2.32 ms' },
+        },
+      ],
+    },
+    {
+      title: 'flush.messages = 1 (fsync per write)',
+      path: 'send → batch ✗ waits ≤ 5 ms → log ✓ fsync before the write counts → fetch → handler: p50 9.13 ms',
+      summary: 'One fsync per append, so per batch, not per order: latency up, throughput barely down.',
+      steps: [
+        {
+          title: 'Batched as usual',
+          note: 'Same 5 ms linger as the default.',
+          active: ['send', 'acc', 'linger', 'log'],
+          edges: ['send-acc', 'acc-linger', 'acc-log'],
+        },
+        {
+          title: 'fsync on append',
+          note: 'The topic forces a flush after every append. One fsync covers the whole batch, so throughput stayed at 133,806 per second (100 orders per call), while each small batch in the latency test paid an fsync.',
+          active: ['log', 'fsync'],
+          edges: ['log-fsync'],
+          subs: { fsync: '≈ 3.6 ms' },
+        },
+        {
+          title: 'Handled',
+          note: 'Median 9.13 ms, 3.6 ms more than the default; p99 15.84 ms. The disk here is a laptop SSD behind Docker Desktop\'s virtual machine.',
+          active: ['log', 'cons'],
+          edges: ['log-cons'],
+          subs: { cons: 'p50 9.13 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+- **The default latency is mostly a choice.** 5.55 ms of which about 3 ms is the linger timer; `linger.ms=0` cut the median to 2.32 ms with no throughput loss at this load. Raise linger (10–50 ms) only when you need bigger batches for throughput or compression.
+- **Batch the calls, not just the records.** Sending one order per `send()` call reached only about 1,200 per second in a first attempt with this client; 100 per call reached 139,174. The broker was the same; the client's per-call overhead was the limit.
+- **Kafka's durability is replication, not fsync.** With replication factor 3 and acks=all, a record is in three brokers' memory before it is acknowledged. Forcing fsync per write cost 3.6 ms of median latency here; few deployments use it.
+- **Replicas cost little on a LAN:** acks=all added about 0.15 ms per awaited send on the 3-broker cluster.
+
+## Real-world scenario: order events at 11.11 peak
+
+The order service emits `order.paid` at 2,000 per second at peak. With the default client settings that is well under 1% of what one broker handled here, so the bottleneck will be the consumers' work (database writes, API calls), not Kafka. If a downstream dashboard needs orders within 50 ms, Kafka's 5–9 ms is fine; if an internal service must react within 2 ms, set `linger.ms=0` and keep the consumer polling continuously. If the producer is a webhook receiver that awaits each `send()`, the acks=all round trip (0.33–0.41 ms on a LAN, more across zones) is the latency that shopper-facing code pays.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | RabbitMQ pushes each message to the consumer: lower latency, fewer per second |
+| Concept 3 | BullMQ runs three Lua scripts per job inside a single-threaded Redis |
+| Concept 4 | The three side by side, and what laptop numbers mean |
+| [Kafka course, Session 2](/blogs/message-queues/kafka/session-2-producers/lab) | Batching, linger, compression and acks in depth |
+
+## Key takeaways
+
+1. One broker moved about 139,000 orders of 1 KB per second end to end with batched sends.
+2. Median latency was 5.55 ms with the default linger of 5 ms, 2.32 ms with linger 0.
+3. An fsync per write raised the median to 9.13 ms but left throughput almost unchanged: one fsync per batch.
+4. Per-call overhead in the client limited unbatched sends to about 1,200 per second.
+5. acks=all on a 3-broker cluster cost about 0.15 ms per awaited send.
+
+## Check questions
+
+1. At 1,000 orders per second, why does `linger.ms=5` add about 3 ms to the median rather than 5 ms or 0?
+2. Why did forcing an fsync per write barely change throughput but add 3.6 ms to the median?
+3. Sending one order per `send()` call reached about 1,200 per second; 100 per call reached 139,174. Where was the time going?
+4. Your Kafka topic has replication factor 3 and acks=all. Make the case for and against `flush.messages=1`.
+5. A colleague quotes "Kafka has 5 ms latency". Which settings and load does that number depend on?
+6. Why are the p99 values in the throughput test (up to 116 ms) not comparable with those of the latency test?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-5-throughput-and-latency/concept-1-kafka/answers">Worked answers to Q1–Q6</DeepDive>

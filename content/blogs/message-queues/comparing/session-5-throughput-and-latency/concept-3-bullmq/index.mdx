@@ -1,0 +1,186 @@
+---
+title: "Concept 3: BullMQ is bounded by one Redis thread and its fsync policy"
+description: "One producer and one worker (concurrency 50) on a single Redis, 1 KB orders as jobs with removeOnComplete. Added 100 at a time, BullMQ completed a median 21,588 jobs per second end to end with AOF fsync every second, 26,259 with AOF off and 7,592 with fsync on every write. At 1,000 jobs per second a job reached the worker in 0.89 ms median (everysec and off) but 5.28 ms with appendfsync always, whose p99 was 224 ms."
+type: "concept"
+tags: ["bullmq", "redis", "throughput", "latency", "aof", "appendfsync", "benchmark"]
+status: "draft"
+sources:
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/"
+  - "https://docs.bullmq.io/guide/queues/adding-bulks"
+  - "https://docs.bullmq.io/guide/workers/concurrency"
+  - "https://docs.bullmq.io/guide/queues/auto-removal-of-jobs"
+---
+
+<Tldr>
+Every BullMQ job is at least **three Lua scripts** in Redis: `add` (job hash, wait list, event, marker), `moveToActive` (lock, state) and `moveToFinished` (completed or removed, next job). Redis runs scripts one at a time on one thread, so jobs per second are bounded by that thread, and with AOF by how often it fsyncs. Measured with 1 KB order jobs, one producer and one worker at concurrency 50, `removeOnComplete: true`: **21,588 jobs per second** end to end with the default **`appendfsync everysec`** (adding 100 per `addBulk`), **26,259** with **AOF off** and **7,592** with **`appendfsync always`** (fsync before each write is acknowledged). At a steady 1,000 jobs per second, the time from `add()` to the processor starting was **0.89 ms** median with everysec, **0.88 ms** with AOF off and **5.28 ms** with always, whose tail reached **p99 224 ms**. Medians of 3 runs; one everysec run was halved by host noise (9,875 per second).
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Lua script | BullMQ's unit of work in Redis: one atomic script per state change (`addStandardJob`, `moveToActive`, `moveToFinished`) |
+| `addBulk` | Adds many jobs in one pipeline (here 100); still one `add` script per job inside Redis |
+| Concurrency | Jobs one worker processes at the same time: 50 here |
+| AOF | Append-only file: Redis logs every write command to disk |
+| `appendfsync everysec` | fsync the AOF once per second in the background (the lab default); a machine crash can lose up to about 1 s |
+| `appendfsync always` | fsync before replying to each write: no loss on a machine crash, every write waits for the disk |
+| AOF off | No log: on restart Redis has only its last RDB snapshot, if any |
+| **✓ / ✗** | Happens / does not happen |
+
+| Redis setting | End-to-end throughput | Producer (`addBulk` 100) | p50 | p95 | p99 |
+|---|---|---|---|---|---|
+| AOF, `everysec` (default here) | **21,588/s** (9,875–21,809) | 24,359/s | **0.89 ms** | 1.58 ms | 2.87 ms |
+| AOF, `always` | **7,592/s** (6,561–9,643) | 9,469/s | **5.28 ms** | 82.08 ms | 224.22 ms |
+| AOF off | **26,259/s** (25,511–28,369) | 32,610/s | **0.88 ms** | 1.58 ms | 2.57 ms |
+
+The latency columns come from the 1,000-per-second test with one `add()` per job; the throughput columns from 50,000 jobs added 100 at a time.
+
+## One job, three fsync policies
+
+<Flow
+  title="BullMQ: from add() to the processor"
+  height={310}
+  nodes={[
+    { id: 'prod', label: 'add()', sub: '1 KB order', x: 20, y: 20, w: 110 },
+    { id: 'redis', label: 'Redis (1 thread)', sub: 'Lua addStandardJob', x: 190, y: 20, w: 180 },
+    { id: 'aof', label: 'AOF file', sub: 'appendonly.aof', x: 430, y: 20, w: 150 },
+    { id: 'fsync', label: '✓ fsync', sub: '—', x: 430, y: 140, w: 70 },
+    { id: 'later', label: '✗ later', sub: '—', x: 510, y: 140, w: 70 },
+    { id: 'worker', label: 'Worker', sub: 'concurrency 50', x: 190, y: 240, w: 180 },
+    { id: 'done', label: 'Finished', sub: 'removeOnComplete', x: 430, y: 240, w: 150 },
+  ]}
+  edges={[
+    { id: 'prod-redis', from: 'prod', to: 'redis', label: 'EVALSHA' },
+    { id: 'redis-aof', from: 'redis', to: 'aof', label: 'append' },
+    { id: 'aof-fsync', from: 'aof', to: 'fsync', quiet: true },
+    { id: 'aof-later', from: 'aof', to: 'later', quiet: true },
+    { id: 'redis-worker', from: 'redis', to: 'worker', label: 'marker' },
+    { id: 'worker-done', from: 'worker', to: 'done', label: 'finish' },
+  ]}
+  cases={[
+    {
+      title: 'appendfsync everysec (default)',
+      path: 'add → script ✓ → AOF write ✓, fsync ✗ until the next second → worker woken ✓ → moveToActive → processor: p50 0.89 ms, 21,588 jobs/s',
+      summary: 'The disk is synced in the background once a second; jobs do not wait for it.',
+      steps: [
+        {
+          title: 'One script per job',
+          note: 'add() sends EVALSHA addStandardJob: job hash, LPUSH to the wait list, XADD to the events stream, ZADD to the marker. Redis runs it while every other command waits.',
+          active: ['prod', 'redis'],
+          edges: ['prod-redis'],
+        },
+        {
+          title: 'Logged, not yet synced',
+          note: 'The script\'s writes are appended to the AOF buffer and written to the file; a background thread fsyncs once per second. The reply does not wait for it.',
+          active: ['redis', 'aof', 'later'],
+          edges: ['redis-aof', 'aof-later'],
+          subs: { later: '≤ 1 s' },
+        },
+        {
+          title: 'The worker is woken',
+          note: 'The marker wakes the worker blocked in BZPOPMIN; moveToActive takes the lock and returns the job. Median 0.89 ms from add() to the processor.',
+          active: ['redis', 'worker'],
+          edges: ['redis-worker'],
+          subs: { worker: 'p50 0.89 ms' },
+        },
+        {
+          title: 'Finished and removed',
+          note: 'moveToFinished deletes the job (removeOnComplete) and can hand over the next one. Three scripts per job in total: 21,588 jobs per second end to end.',
+          active: ['worker', 'done'],
+          edges: ['worker-done'],
+          subs: { done: '21,588 jobs/s' },
+        },
+      ],
+    },
+    {
+      title: 'appendfsync always',
+      path: 'add → script ✓ → AOF write → fsync ✓ before the reply → worker woken → processor: p50 5.28 ms, p99 224 ms, 7,592 jobs/s',
+      summary: 'Every write waits for the disk, and every job writes three times.',
+      steps: [
+        {
+          title: 'Script, then fsync',
+          note: 'With always, Redis fsyncs the AOF before replying to the write. Redis groups the fsync per event-loop cycle, but a job still needs three synced scripts (add, moveToActive, moveToFinished).',
+          active: ['prod', 'redis', 'aof', 'fsync'],
+          edges: ['prod-redis', 'redis-aof', 'aof-fsync'],
+          subs: { fsync: 'per write' },
+        },
+        {
+          title: 'The worker waits for the disk too',
+          note: 'Median 5.28 ms from add() to the processor; p95 82 ms and p99 224 ms when fsyncs queued up behind each other on the shared disk.',
+          active: ['redis', 'worker'],
+          edges: ['redis-worker'],
+          subs: { worker: 'p50 5.28 ms' },
+        },
+        {
+          title: 'A third of the throughput',
+          note: 'End to end 7,592 jobs per second, against 21,588 with everysec.',
+          active: ['worker', 'done'],
+          edges: ['worker-done'],
+          subs: { done: '7,592 jobs/s' },
+        },
+      ],
+    },
+    {
+      title: 'AOF off',
+      path: 'add → script ✓ → AOF ✗ none → worker woken ✓ → processor: p50 0.88 ms, 26,259 jobs/s',
+      summary: 'About 20% more throughput than everysec; a restart loses every job since the last snapshot.',
+      steps: [
+        {
+          title: 'Memory only',
+          note: 'appendonly no: the script\'s writes exist only in RAM (and in the next RDB snapshot, if configured).',
+          active: ['prod', 'redis', 'aof', 'later'],
+          edges: ['prod-redis'],
+          subs: { aof: 'disabled', later: 'never' },
+        },
+        {
+          title: 'Same path to the worker',
+          note: 'Median 0.88 ms, the same as everysec: background fsync was not on the latency path. Throughput 26,259 jobs per second, 22% more than everysec.',
+          active: ['redis', 'worker', 'done'],
+          edges: ['redis-worker', 'worker-done'],
+          subs: { worker: 'p50 0.88 ms', done: '26,259 jobs/s' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+- **BullMQ's ceiling is about tens of thousands of jobs per second per Redis**, not hundreds of thousands: every job is several scripts on one thread. Here 21,588 per second end to end; Kafka and RabbitMQ moved 3–7 times more messages of the same size.
+- **That ceiling rarely matters for jobs.** A job usually does real work (an API call, a PDF, an email) that takes milliseconds to seconds; 50 concurrent jobs of 200 ms each is 250 jobs per second, far below 21,588.
+- **`everysec` costs almost nothing** compared with AOF off (21,588 vs 26,259 per second, identical latency) and bounds a machine-crash loss to about a second. Keep it.
+- **`always` cost two thirds of the throughput and pushed p99 to 224 ms** on this disk. For jobs that must survive a machine crash, a database outbox (Session 4, Concept 3) usually costs less.
+- **Use `addBulk` for bursts:** the producer reached 24,359 jobs per second with 100 per call. Adding one at a time is limited by round trips.
+
+## Real-world scenario: invoice generation after a flash sale
+
+At the end of an 11.11 flash sale, 60,000 Lazada orders need invoices within 30 minutes. A BullMQ queue fed with `addBulk` absorbs all 60,000 jobs in about 3 s at the measured 24,359 per second. Processing is bounded by the invoice service, not BullMQ: at 300 ms per invoice and 4 workers × concurrency 25, that is 333 invoices per second, done in 3 minutes. Redis memory is the thing to check: with `removeOnComplete` the queue stays small; without it, 60,000 completed 1 KB jobs keep about 100 MB in Redis (Session 1).
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Kafka's batches move many more small messages per second |
+| Concept 2 | RabbitMQ pushes each message without scripts; confirms are its main cost |
+| Concept 4 | The three side by side |
+| [BullMQ course, Session 1](/blogs/message-queues/bullmq/session-1-jobs-in-redis/lab) | The keys and Lua scripts behind each job |
+
+## Key takeaways
+
+1. BullMQ completed 21,588 jobs per second end to end on one Redis with AOF everysec.
+2. Median add-to-processor latency was under 1 ms at 1,000 jobs per second.
+3. `appendfsync always` cut throughput to 7,592 per second and pushed p99 to 224 ms.
+4. AOF off gained only 22% throughput over everysec and lost all durability.
+5. Each job costs three Lua scripts on a single thread; that, not the network, is the ceiling.
+
+## Check questions
+
+1. Why is BullMQ's throughput ceiling so much lower than Kafka's for the same 1 KB payload?
+2. Why did AOF everysec and AOF off have the same median latency?
+3. With `appendfsync always`, why did the p99 (224 ms) grow so much more than the median (5.28 ms)?
+4. Your jobs take 2 s each. Does the 21,588 jobs per second ceiling matter? What does?
+5. One everysec throughput run gave 9,875 per second, less than half the others. How do you decide whether to trust or discard it?
+6. Estimate how long `addBulk` needs to enqueue 60,000 jobs, and what limits it.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-5-throughput-and-latency/concept-3-bullmq/answers">Worked answers to Q1–Q6</DeepDive>

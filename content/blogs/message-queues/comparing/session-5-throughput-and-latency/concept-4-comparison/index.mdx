@@ -1,0 +1,268 @@
+---
+title: "Concept 4: Throughput and latency side by side"
+description: "The same 1 KB order, one producer and one consumer, one laptop. End-to-end throughput, medians of 3: Kafka 139,174 per second, RabbitMQ 158,550 (no confirms) or 70,898 (persistent, confirms), a RabbitMQ quorum queue 39,828, BullMQ 21,588. Median latency at 1,000 per second: RabbitMQ 0.54–1.11 ms, BullMQ 0.89 ms, Kafka 5.55 ms (2.32 ms with linger.ms=0). Forcing a disk sync per write cost Kafka 3.6 ms of median latency and BullMQ two thirds of its throughput."
+type: "concept"
+tags: ["kafka", "rabbitmq", "bullmq", "comparison", "throughput", "latency", "benchmark"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#design"
+  - "https://www.rabbitmq.com/docs/confirms"
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/"
+  - "https://docs.bullmq.io/"
+---
+
+<Tldr>
+On the same laptop, with the same 1 KB order and one producer and one consumer each: **Kafka** moved **139,174** orders per second end to end with batched sends, **RabbitMQ** **158,550** without any confirms or acks but **70,898** with persistent messages, confirms and acks, and **39,828** with a quorum queue; **BullMQ** completed **21,588** jobs per second. Latency at a steady 1,000 per second ran the other way: **RabbitMQ 0.54–1.11 ms** median (push delivery), **BullMQ 0.89 ms**, **Kafka 5.55 ms** with the client's default 5 ms linger and **2.32 ms** without it. Durability knobs cost different things: an fsync per Kafka write added **3.6 ms** of median latency and almost no throughput; Redis `appendfsync always` cut BullMQ to **7,592** jobs per second with **p99 224 ms**. These are relative numbers from one shared laptop (medians of 3, other containers running); production hardware will be faster, and the differences between systems matter more than the absolute values.
+</Tldr>
+
+## The numbers
+
+| | Kafka | RabbitMQ | BullMQ |
+|---|---|---|---|
+| Fast setting | `linger.ms=0` | Transient, no confirms, auto-ack | AOF off |
+| Throughput, fast | 136,381/s | **158,550/s** | 26,259/s |
+| p50 / p99, fast | 2.32 / 7.15 ms | 0.61 / 1.72 ms | 0.88 / 2.57 ms |
+| Default setting | `linger.ms` 5, acks=all | Classic, persistent, confirms, manual ack | AOF `everysec` |
+| Throughput, default | **139,174/s** | **70,898/s** | **21,588/s** |
+| p50 / p99, default | **5.55 / 9.29 ms** | **0.54 / 2.29 ms** | **0.89 / 2.87 ms** |
+| Strictest setting | `flush.messages=1` (fsync per write) | Quorum queue | `appendfsync always` |
+| Throughput, strictest | 133,806/s | 39,828/s | 7,592/s |
+| p50 / p99, strictest | 9.13 / 15.84 ms | 1.11 / 84.03 ms | 5.28 / 224.22 ms |
+| One awaited write on a 3-node cluster (Session 4) | acks=all 0.33–0.41 ms | quorum 1.22–1.55 ms | not measured |
+| What a message costs the broker | A share of a batch append | Routing + store + confirm + ack | Three Lua scripts on one thread |
+
+| Term | Meaning |
+|---|---|
+| Throughput | Messages per second from the first send to the last handler call; 50,000 messages, batched where the client allows (Kafka 100 per send, BullMQ `addBulk` 100) |
+| Latency | Handler time minus send time for each message at a steady 1,000 per second, 15,000 messages; same process, same clock |
+| Fast / default / strictest | The cheapest durability setting, the usual one, the most durable on one node |
+| **✓ / ✗** | Happens / does not happen |
+
+## Kafka: batches for throughput, a linger timer for latency
+
+<Flow
+  title="Kafka: default vs strictest"
+  height={250}
+  nodes={[
+    { id: 'p', label: 'Producer', sub: 'batch per partition', x: 20, y: 20, w: 170 },
+    { id: 'b', label: 'Broker log', sub: 'segment file', x: 290, y: 20, w: 170 },
+    { id: 'c', label: 'Consumer', sub: 'fetch', x: 560, y: 20, w: 170 },
+    { id: 'ok', label: '✓ fsync', sub: '—', x: 290, y: 150, w: 80 },
+    { id: 'no', label: '✗ cache', sub: '—', x: 380, y: 150, w: 80 },
+  ]}
+  edges={[
+    { id: 'p-b', from: 'p', to: 'b', label: 'batch' },
+    { id: 'b-c', from: 'b', to: 'c', label: 'fetch' },
+    { id: 'b-ok', from: 'b', to: 'ok', quiet: true },
+    { id: 'b-no', from: 'b', to: 'no', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Default: linger 5 ms, page cache',
+      path: 'producer waits ≤ 5 ms for a batch → log ✗ no fsync, page cache → fetch: 139,174/s, p50 5.55 ms',
+      summary: 'Most of the latency is the producer waiting to fill a batch.',
+      steps: [
+        {
+          title: 'Batch and send',
+          note: 'At 1,000 per second, the 5 ms linger timer decides when each small batch leaves.',
+          active: ['p', 'b'],
+          edges: ['p-b'],
+        },
+        {
+          title: 'Page cache, then fetch',
+          note: 'The broker appends to the segment file without fsync; the consumer fetches it. 139,174 per second batched; 5.55 ms median at 1,000 per second.',
+          active: ['b', 'no', 'c'],
+          edges: ['b-no', 'b-c'],
+          subs: { c: 'p50 5.55 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Strictest: fsync per write',
+      path: 'producer waits ≤ 5 ms → log ✓ fsync per append → fetch: 133,806/s, p50 9.13 ms',
+      summary: 'One fsync per batch: latency up 3.6 ms, throughput nearly unchanged.',
+      steps: [
+        {
+          title: 'fsync before the write counts',
+          note: 'flush.messages=1 syncs after every append. A 100-message batch pays one sync, so throughput stays at 133,806 per second.',
+          active: ['p', 'b', 'ok'],
+          edges: ['p-b', 'b-ok'],
+        },
+        {
+          title: 'Delivered later',
+          note: 'Median 9.13 ms, p99 15.84 ms.',
+          active: ['b', 'c'],
+          edges: ['b-c'],
+          subs: { c: 'p50 9.13 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## RabbitMQ: push for latency, confirms and Raft for safety
+
+<Flow
+  title="RabbitMQ: fast vs quorum"
+  height={250}
+  nodes={[
+    { id: 'p', label: 'Publisher', sub: 'basic.publish', x: 20, y: 20, w: 170 },
+    { id: 'q', label: 'Queue', sub: 'classic', x: 290, y: 20, w: 170 },
+    { id: 'c', label: 'Consumer', sub: 'push, prefetch 200', x: 560, y: 20, w: 170 },
+    { id: 'ok', label: '✓ synced', sub: '—', x: 290, y: 150, w: 80 },
+    { id: 'no', label: '✗ RAM', sub: '—', x: 380, y: 150, w: 80 },
+  ]}
+  edges={[
+    { id: 'p-q', from: 'p', to: 'q', label: 'publish' },
+    { id: 'q-c', from: 'q', to: 'c', label: 'push' },
+    { id: 'q-ok', from: 'q', to: 'ok', quiet: true },
+    { id: 'q-no', from: 'q', to: 'no', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Fast: transient, no confirms, auto-ack',
+      path: 'publish ✗ no confirm → queue ✗ RAM only → push → auto-ack: 158,550/s, p50 0.61 ms',
+      summary: 'The highest throughput of the three, with no safety at all.',
+      steps: [
+        {
+          title: 'In memory',
+          note: 'Transient messages on a durable queue stay in RAM; no confirm is requested.',
+          active: ['p', 'q', 'no'],
+          edges: ['p-q', 'q-no'],
+        },
+        {
+          title: 'Pushed and forgotten',
+          note: 'Auto-ack: deleted when sent. 158,550 per second end to end; 0.61 ms median.',
+          active: ['q', 'c'],
+          edges: ['q-c'],
+          subs: { c: 'p50 0.61 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Strictest: quorum queue',
+      path: 'publish → Raft log ✓ synced → commit → push → confirm ✓ → ack (a log entry too): 39,828/s, p50 1.11 ms, p99 84 ms',
+      summary: 'Delivery waits for the synced log; acks add more log entries.',
+      steps: [
+        {
+          title: 'Committed before delivery',
+          note: 'Each message is a Raft entry, written and synced before it is confirmed or delivered.',
+          active: ['p', 'q', 'ok'],
+          edges: ['p-q', 'q-ok'],
+          subs: { q: 'quorum' },
+        },
+        {
+          title: 'Pushed after commit',
+          note: '39,828 per second end to end; median 1.11 ms, p99 84 ms (4.8–361 ms between runs).',
+          active: ['q', 'c'],
+          edges: ['q-c'],
+          subs: { c: 'p50 1.11 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## BullMQ: scripts on one thread, and the fsync policy
+
+<Flow
+  title="BullMQ: everysec vs always"
+  height={250}
+  nodes={[
+    { id: 'p', label: 'Producer', sub: 'add / addBulk', x: 20, y: 20, w: 170 },
+    { id: 'r', label: 'Redis', sub: '3 scripts per job', x: 290, y: 20, w: 170 },
+    { id: 'w', label: 'Worker', sub: 'concurrency 50', x: 560, y: 20, w: 170 },
+    { id: 'ok', label: '✓ fsync', sub: '—', x: 290, y: 150, w: 80 },
+    { id: 'no', label: '✗ later', sub: '—', x: 380, y: 150, w: 80 },
+  ]}
+  edges={[
+    { id: 'p-r', from: 'p', to: 'r', label: 'EVALSHA' },
+    { id: 'r-w', from: 'r', to: 'w', label: 'marker' },
+    { id: 'r-ok', from: 'r', to: 'ok', quiet: true },
+    { id: 'r-no', from: 'r', to: 'no', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Default: appendfsync everysec',
+      path: 'add script ✓ → AOF ✗ fsync later (≤ 1 s) → worker ✓ woken: 21,588 jobs/s, p50 0.89 ms',
+      summary: 'Sub-millisecond, bounded by the single Redis thread.',
+      steps: [
+        {
+          title: 'Script, background fsync',
+          note: 'addStandardJob runs; the AOF is synced once a second in the background.',
+          active: ['p', 'r', 'no'],
+          edges: ['p-r', 'r-no'],
+        },
+        {
+          title: 'Worker woken',
+          note: 'moveToActive and moveToFinished follow. 21,588 jobs per second end to end; 0.89 ms median.',
+          active: ['r', 'w'],
+          edges: ['r-w'],
+          subs: { w: 'p50 0.89 ms' },
+        },
+      ],
+    },
+    {
+      title: 'Strictest: appendfsync always',
+      path: 'add script → AOF ✓ fsync before reply → worker → 2 more synced scripts: 7,592 jobs/s, p50 5.28 ms, p99 224 ms',
+      summary: 'Three synced writes per job.',
+      steps: [
+        {
+          title: 'Every write waits for the disk',
+          note: 'Each script\'s writes are synced before Redis replies; a job has three scripts.',
+          active: ['p', 'r', 'ok'],
+          edges: ['p-r', 'r-ok'],
+        },
+        {
+          title: 'Slower and spikier',
+          note: '7,592 jobs per second; median 5.28 ms, p99 224 ms.',
+          active: ['r', 'w'],
+          edges: ['r-w'],
+          subs: { w: 'p50 5.28 ms' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What the numbers do and do not mean
+
+| They do show | They do not show |
+|---|---|
+| Relative cost of each durability setting on the same disk | Production throughput: real servers, dedicated disks and many partitions or queues scale far higher |
+| Kafka's batching advantage for small messages, RabbitMQ's push latency advantage, BullMQ's per-job script cost | Multi-producer, multi-consumer scaling (Session 3 measured that) |
+| That every system handled a typical marketplace peak (a few thousand per second) with a large margin | Network latency between zones, TLS, or large messages |
+
+Measurement notes: one producer and one consumer per run in the same Node.js process, so the client libraries' own speed is part of every number (Kafka with one message per `send()` reached only about 1,200 per second). Other builders' containers shared the laptop: some runs were outliers (a BullMQ everysec run at 9,875 per second, a quorum queue run with p99 361 ms), which is why every figure is a median of three and the ranges are in the lab.
+
+## Real-world scenario: picking by the work, not the benchmark
+
+A marketplace enabler at 11.11 peak sees about 2,000 order events per second, 500 notifications per second and 300 label jobs per second. All three systems handled those rates with more than 10 times headroom in this test, even in their strictest settings. The choice is about the shape of the work: Kafka for the replayable order stream read by many services, RabbitMQ for routed notifications where 1 ms delivery and per-message acks matter, BullMQ for jobs with retries, delays and rate limits, where 21,588 per second is far beyond what the workers can process.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 1](/blogs/message-queues/comparing/session-1-log-vs-queue-vs-job-store/concept-4-comparison) | Why the three store messages so differently |
+| [Session 4](/blogs/message-queues/comparing/session-4-broker-failure/concept-4-comparison) | What the durable settings protect against |
+| [Kafka course, Session 2](/blogs/message-queues/kafka/session-2-producers/lab) | Batching and linger in depth |
+| [RabbitMQ course, Session 2](/blogs/message-queues/rabbitmq/session-2-publishing/lab) | Confirms and persistence in depth |
+
+## Key takeaways
+
+1. Throughput, default settings: Kafka 139,174, RabbitMQ 70,898, BullMQ 21,588 per second end to end.
+2. Median latency at 1,000 per second: RabbitMQ 0.54 ms, BullMQ 0.89 ms, Kafka 5.55 ms (2.32 ms with linger 0).
+3. Strictest settings: Kafka lost little throughput, RabbitMQ quorum and BullMQ always lost a lot and grew long tails.
+4. All three handled marketplace-peak rates with a wide margin; choose by semantics, not by benchmark.
+5. Laptop numbers are for comparing settings and systems, not for capacity planning.
+
+## Check questions
+
+1. Why does Kafka have the highest throughput with durable defaults but the highest median latency?
+2. Rank the three strictest settings by how much throughput they lost, and explain the ranking from what each syncs.
+3. Why does RabbitMQ without confirms beat Kafka's throughput here, and why is that comparison misleading?
+4. Which number would you quote to a stakeholder asking "can BullMQ handle 11.11?", and with which caveat?
+5. Name two things in this setup that make the absolute numbers lower than production, and one that makes them higher.
+6. A team picks Kafka for a 50-jobs-per-second PDF generation queue "because it is fastest". What do these measurements and Session 1–3 suggest instead?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-5-throughput-and-latency/concept-4-comparison/answers">Worked answers to Q1–Q6</DeepDive>
