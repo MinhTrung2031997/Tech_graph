@@ -1,0 +1,264 @@
+---
+title: "Concept 2: Transactions and read_committed"
+description: "A Kafka transaction writes records to one or more partitions and then a COMMIT or ABORT marker that itself takes an offset. read_committed consumers skip aborted records and never read past the last stable offset (LSO), the start of the oldest open transaction. Measured: commit / abort / commit of 5 records each produced offsets 0–17 with markers at 5, 11 and 17; read_uncommitted read 15 records, read_committed 10. A transaction held open for 25 s hid 20 non-transactional records written after it from read_committed readers, and a producer killed mid-transaction blocked them for 68 s until the coordinator aborted it."
+type: "concept"
+tags: ["kafka", "transactions", "read-committed", "lso", "control-records"]
+status: "draft"
+sources:
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging"
+  - "https://kafka.apache.org/documentation/#consumerconfigs_isolation.level"
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-890%3A+Transactions+Server-Side+Defense"
+  - "https://kafka.apache.org/documentation/#producerconfigs_transaction.timeout.ms"
+---
+
+<Tldr>
+A **transactional producer** (one with a `transactional.id`) can write to several partitions and then **commit** or **abort** all of it as one unit. Records are appended to the log **immediately** in both cases; what changes is a **control record** (marker) written at the end: `COMMIT` or `ABORT`, each taking an offset of its own. A consumer with `isolation.level=read_committed` skips records of aborted transactions and never reads past the **last stable offset (LSO)**, the first offset of the oldest still-open transaction. Measured: three transactions of 5 records (commit, abort, commit) filled offsets 0–17, with markers at **5 (COMMIT), 11 (ABORT), 17 (COMMIT)**; `read_uncommitted` read **15** records, `read_committed` **10**. With a transaction held open for 25 s, `read_committed` stopped at offset 16 and did not see **20 ordinary records** written after it (40 visible to `read_uncommitted`); after the commit it read 35. A producer killed with a transaction open kept the topic blocked for `read_committed` readers for **68 s**, until the coordinator aborted it after its 60 s timeout.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `transactional.id` | A stable name for a producer, the same across restarts. Enables transactions (and implies idempotence) |
+| Transaction coordinator | The broker that owns this `transactional.id`'s partition of `__transaction_state` (50 partitions) and drives commit/abort |
+| Control record / marker | A record with `isControl: true` and `endTxnMarker: COMMIT` or `ABORT`, written by the coordinator to every partition in the transaction. Never delivered to applications |
+| `isolation.level` | `read_uncommitted` (default in the Java client) reads everything; `read_committed` skips aborted records and stops at the LSO. The Confluent JS client's kafkaJS mode defaults to `read_committed` |
+| LSO (last stable offset) | First offset of the oldest open transaction in the partition; read_committed consumers read only below it |
+| `.txnindex` | Per-segment index of aborted transactions, so consumers can skip them (34 bytes for the one abort here) |
+| `transaction.timeout.ms` | The coordinator aborts a transaction open longer than this; 60,000 ms in the client used here |
+| **✓ / ✗** | Delivered to read_committed / skipped or hidden |
+
+## Commit, abort, commit
+
+<Flow
+  title="invoices partition 0 after commit, abort, commit of 5 records each"
+  height={370}
+  nodes={[
+    { id: 'prod', label: 'Transactional producer', sub: 'transactional.id', x: 20, y: 20, w: 200 },
+    { id: 'coord', label: 'Transaction coordinator', sub: '__transaction_state', x: 290, y: 20, w: 220 },
+    { id: 'ru', label: 'read_uncommitted', sub: 'consumer', x: 590, y: 20, w: 190 },
+    { id: 's1', label: 'Offsets 0–4', sub: 'committed data', x: 20, y: 160, w: 130 },
+    { id: 'm1', label: 'Offset 5', sub: 'COMMIT marker', x: 170, y: 160, w: 110 },
+    { id: 's2', label: 'Offsets 6–10', sub: 'aborted data', x: 300, y: 160, w: 130 },
+    { id: 'm2', label: 'Offset 11', sub: 'ABORT marker', x: 450, y: 160, w: 110 },
+    { id: 's3', label: 'Offsets 12–16', sub: 'committed data', x: 580, y: 160, w: 130 },
+    { id: 'rc', label: 'read_committed', sub: 'consumer', x: 20, y: 300, w: 200 },
+    { id: 'rcres', label: '✓ 10 records', sub: 'aborted skipped', x: 260, y: 300, w: 200 },
+    { id: 'rures', label: '✗ 15 records', sub: 'includes aborted', x: 520, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'p-c', from: 'prod', to: 'coord', label: 'begin' },
+    { id: 'p-s1', from: 'prod', to: 's1' },
+    { id: 'p-s2', from: 'prod', to: 's2' },
+    { id: 'c-m1', from: 'coord', to: 'm1' },
+    { id: 'c-m2', from: 'coord', to: 'm2' },
+    { id: 'ru-s3', from: 'ru', to: 's3' },
+    { id: 's3-rures', from: 's3', to: 'rures' },
+    { id: 'rc-s1', from: 'rc', to: 's1' },
+    { id: 'rc-res', from: 'rc', to: 'rcres' },
+    { id: 'm2-rcres', from: 'm2', to: 'rcres' },
+  ]}
+  cases={[
+    {
+      title: 'A committed transaction',
+      path: 'initTransactions ✓ → records at 0–4 ✓ → commit → coordinator writes COMMIT at offset 5 ✓',
+      summary: 'Data first, marker last; the marker uses an offset.',
+      steps: [
+        {
+          title: 'Register and send',
+          note: 'connect() runs initTransactions: 1,720 ms the first time (the coordinator created __transaction_state), 162–171 ms afterwards. Five records go to offsets 0–4 at once: dump-log shows producerId 0, producerEpoch 0, isTransactional: true, isControl: false.',
+          active: ['prod', 'coord', 's1'],
+          edges: ['p-c', 'p-s1'],
+        },
+        {
+          title: 'Commit writes a marker',
+          note: 'commit() took 9 ms. The coordinator records PrepareCommit in __transaction_state, then appends a control batch to the partition: offset 5, isControl: true, endTxnMarker: COMMIT. The log end is now 6, for 5 data records.',
+          active: ['coord', 'm1', 's1'],
+          edges: ['c-m1'],
+          subs: { m1: 'COMMIT at 5' },
+        },
+      ],
+    },
+    {
+      title: 'An aborted transaction',
+      path: 'records at 6–10 ✓ appended → abort → ABORT marker at 11 → records stay on disk but read_committed ✗ skips them',
+      summary: 'Aborting does not remove anything from the log.',
+      steps: [
+        {
+          title: 'Appended like any other records',
+          note: 'A new producer instance with the same transactional.id (epoch 1) sends five records: offsets 6–10 are written to the log immediately, exactly as committed records are.',
+          active: ['prod', 's2'],
+          edges: ['p-s2'],
+          subs: { s2: 'epoch 1, on disk' },
+        },
+        {
+          title: 'abort() appends ABORT',
+          note: 'The coordinator writes endTxnMarker: ABORT at offset 11 and records the aborted range in the segment\'s .txnindex (34 bytes). The records 6–10 remain in the file; only readers\' treatment of them changes.',
+          active: ['coord', 'm2', 's2'],
+          edges: ['c-m2'],
+          subs: { m2: 'ABORT at 11' },
+        },
+      ],
+    },
+    {
+      title: 'Two readers, two answers',
+      path: 'read_uncommitted: 0–4, 6–10, 12–16 → 15 ✗ | read_committed: skips 6–10 → 10 ✓ | markers delivered to neither',
+      summary: 'Isolation is a consumer setting; the log is the same.',
+      steps: [
+        {
+          title: 'read_uncommitted reads everything',
+          note: 'After a third transaction (offsets 12–16, COMMIT at 17), a read_uncommitted group read 15 records, first offset 0, last 16, including the five aborted ones. The three markers were not delivered: they are control records.',
+          active: ['ru', 's3', 'rures', 's1', 's2'],
+          edges: ['ru-s3', 's3-rures'],
+        },
+        {
+          title: 'read_committed skips the aborted range',
+          note: 'A read_committed group read 10 records: 0–4 and 12–16. It learns from the aborted-transaction index which producer\'s records in which range to drop.',
+          active: ['rc', 's1', 'm2', 'rcres', 's3'],
+          edges: ['rc-s1', 'rc-res', 'm2-rcres'],
+        },
+      ],
+    },
+  ]}
+/>
+
+## An open transaction holds back everything after it
+
+<Flow
+  title="invoices: a transaction open for 25 s while plain records arrive"
+  height={370}
+  nodes={[
+    { id: 'tx', label: 'slow-tx producer', sub: 'transaction open', x: 20, y: 20, w: 180 },
+    { id: 'log', label: 'invoices partition 0', sub: 'HW 43 · LSO 18', x: 270, y: 20, w: 220 },
+    { id: 'coordn', label: 'Coordinator', sub: 'timeout 60 s', x: 580, y: 20, w: 200 },
+    { id: 'plain', label: 'Plain producer', sub: '20 messages', x: 20, y: 160, w: 180 },
+    { id: 'txd', label: 'Offsets 18–22', sub: 'open transaction', x: 270, y: 160, w: 140 },
+    { id: 'pd', label: 'Offsets 23–42', sub: 'not in a txn', x: 430, y: 160, w: 140 },
+    { id: 'rc', label: 'read_committed', sub: 'stops at the LSO', x: 600, y: 160, w: 180 },
+    { id: 'blocked', label: '✗ 30 hidden', sub: 'reads 10 of 40', x: 270, y: 300, w: 200 },
+    { id: 'released', label: '✓ 35 readable', sub: 'after the commit', x: 530, y: 300, w: 200 },
+  ]}
+  edges={[
+    { id: 'tx-log', from: 'tx', to: 'log', label: 'send' },
+    { id: 'plain-log', from: 'plain', to: 'log' },
+    { id: 'log-txd', from: 'log', to: 'txd' },
+    { id: 'log-pd', from: 'log', to: 'pd' },
+    { id: 'co-log', from: 'coordn', to: 'log', label: 'marker' },
+    { id: 'rc-pd', from: 'rc', to: 'pd' },
+    { id: 'txd-bl', from: 'txd', to: 'blocked' },
+    { id: 'pd-rel', from: 'pd', to: 'released' },
+    { id: 'rc-rel', from: 'rc', to: 'released' },
+  ]}
+  cases={[
+    {
+      title: 'Open transaction, then 20 plain records',
+      path: 'txn records 18–22 (open) → plain records 23–42 ✓ written, HW 43 → LSO stays 18 → read_committed ✗ reads up to 16 only',
+      summary: 'One slow transaction delays every read_committed reader of the partition.',
+      steps: [
+        {
+          title: 'A transaction starts and waits',
+          note: 'slow-tx sends 5 records (offsets 18–22) and holds the transaction open for 25 s. kafka-transactions.sh describe: TransactionState Ongoing, TransactionTimeoutMs 60000, TransactionDurationMs 12622 at the time of the check.',
+          code: 'node tx.mjs invoices slow-tx open 5 25',
+          active: ['tx', 'log', 'txd'],
+          edges: ['tx-log', 'log-txd'],
+        },
+        {
+          title: 'Plain records go in after it',
+          note: 'A non-transactional producer writes 20 records at 23–42. They are committed in the replication sense: the high watermark is 43 (kafka-get-offsets: invoices:0:43).',
+          active: ['plain', 'log', 'pd'],
+          edges: ['plain-log', 'log-pd'],
+          subs: { log: 'HW 43 · LSO 18' },
+        },
+        {
+          title: 'read_committed stops at the LSO',
+          note: 'A read_committed group read 10 records (offsets up to 16) and stopped; a read_uncommitted group read 40. Records 23–42 belong to no transaction, but a read_committed reader returns records in offset order and cannot pass 18 until that transaction ends.',
+          active: ['rc', 'pd', 'txd', 'blocked'],
+          edges: ['rc-pd', 'txd-bl'],
+          subs: { blocked: '✗ 10 read, 30 hidden' },
+        },
+      ],
+    },
+    {
+      title: 'The transaction commits',
+      path: 'commit at 25 s → COMMIT marker → LSO jumps to the end ✓ → read_committed reads 35',
+      summary: 'The commit releases its own records and everything queued behind them.',
+      steps: [
+        {
+          title: 'COMMIT unblocks the partition',
+          note: 'After 25 s commit() took 3 ms. The marker moves the LSO past the end. A new read_committed group then read 35 records: 10 earlier committed + 5 from slow-tx + 20 plain.',
+          active: ['coordn', 'log', 'pd', 'released', 'rc'],
+          edges: ['co-log', 'pd-rel', 'rc-rel'],
+          subs: { log: 'LSO = HW' },
+        },
+      ],
+    },
+    {
+      title: 'The producer is killed mid-transaction',
+      path: 'kill -9 with 3 records in an open txn → state Ongoing → 60 s timeout → coordinator writes ABORT (68 s) → LSO moves ✓',
+      summary: 'A crashed producer blocks read_committed readers for the transaction timeout.',
+      steps: [
+        {
+          title: 'Nobody will commit or abort',
+          note: 'On a fresh topic hang: crash-tx sends 3 records in a transaction and is killed with kill -9 three seconds later; 10 plain records follow. kafka-transactions.sh describe keeps showing Ongoing.',
+          active: ['tx', 'txd', 'plain', 'pd'],
+          edges: ['tx-log', 'log-txd', 'plain-log', 'log-pd'],
+          subs: { tx: '✗ killed', txd: 'open, owner dead' },
+        },
+        {
+          title: 'The coordinator aborts it',
+          note: 'The state became CompleteAbort 68 s after the kill: the 60 s transaction timeout plus the coordinator\'s periodic check. The ABORT marker moved the LSO, and a read_committed reader then got the 10 plain records.',
+          active: ['coordn', 'log', 'released'],
+          edges: ['co-log', 'pd-rel'],
+          subs: { coordn: 'aborted after 68 s' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Costs of transactions
+
+| Cost | Measured / source |
+|---|---|
+| One extra record (the marker) per partition per transaction | 1001 data + 1001 markers in Concept 4's output topic |
+| `initTransactions` at start-up | 162–171 ms (1,720 ms the first time on a new cluster) |
+| Commit latency | 1–9 ms on one broker; more with replication |
+| read_committed latency | Bounded by the longest open transaction on the partition |
+| A crashed producer | read_committed readers blocked up to `transaction.timeout.ms` (68 s observed for 60 s) |
+
+**Transaction version 2 (from the documentation).** Kafka 4.x brokers support `transaction.version=2` (KIP-890: the broker verifies a transaction is ongoing before accepting its records, and the producer epoch is bumped at every transaction). The lab broker had it finalised (`kafka-features.sh describe`: `transaction.version … FinalizedVersionLevel: 2`), but this client (librdkafka in `@confluentinc/kafka-javascript` 1.11.0) kept `producerEpoch: 0` across three transactions of one producer, so it did not use the per-transaction epoch bump. The Java client uses it from 4.0.
+
+<Pitfall>
+Keep transactions short. The LSO is per partition: one transaction left open for 50 s holds back every read_committed consumer of every partition it touched, including records from producers that do not use transactions at all. Set `transaction.timeout.ms` to a little more than your longest legitimate transaction, not to the 15-minute broker maximum (`transaction.max.timeout.ms` = 900,000).
+</Pitfall>
+
+## Real-world scenario: invoices and ledger entries together
+
+A billing service turns each completed order into an `invoice-issued` record and a `ledger-entry` record on two topics. If it crashes between the two sends, the finance pipeline sees an invoice without a ledger entry. With one transaction around both sends, either both are visible to read_committed consumers or neither is. The cost: one marker per partition per transaction, and the downstream consumers must use `read_committed` (the Java default is `read_uncommitted`, which would expose the half-written pair anyway).
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Transactions reuse the PID, epoch and sequence numbers |
+| Concept 3 | The `transactional.id` lets a new instance fence the old one |
+| Concept 4 | Committing consumer offsets inside the transaction |
+
+## Key takeaways
+
+1. Transactional records are appended immediately; a COMMIT or ABORT marker at the end, using an offset, decides their fate.
+2. Aborted records stay on disk; read_committed consumers skip them (10 read of 15 written).
+3. read_committed consumers stop at the LSO, so an open transaction hides every later record of the partition.
+4. A crashed transactional producer blocks read_committed readers until the coordinator aborts (68 s for a 60 s timeout).
+5. Consumers must opt in to `read_committed`; the Java default is `read_uncommitted`.
+
+## Check questions
+
+1. Why did three transactions of 5 records leave the partition's end offset at 18?
+2. Where are the aborted records after `abort()`, and how does a read_committed consumer know to skip them?
+3. Why did read_committed hide records 23–42, which were not part of any transaction?
+4. What happened between the producer's crash and second 68?
+5. Your consumers use the Java client defaults. What do they see of an aborted transaction?
+6. Why should `transaction.timeout.ms` not be set to 15 minutes "to be safe"?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-6-exactly-once/concept-2-transactions-and-read-committed/answers">Worked answers to Q1–Q6</DeepDive>

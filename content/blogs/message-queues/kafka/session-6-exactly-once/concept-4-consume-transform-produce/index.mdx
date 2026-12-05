@@ -1,0 +1,229 @@
+---
+title: "Concept 4: Consume, transform, produce exactly once"
+description: "Exactly-once in Kafka means: the output records and the consumer's offset are committed in one transaction, so a crash either keeps both or neither. An invoicer crashed after 430 of 1,000 orders. With a plain producer and auto-commit it wrote 1,061 invoices for 1,000 orders on restart; with one transaction per order, read_committed readers saw exactly 1,000. In both runs the email sent per order, a side effect outside Kafka, was duplicated: 61 times plain, once transactional."
+type: "concept"
+tags: ["kafka", "exactly-once", "transactions", "sendoffsets", "side-effects"]
+status: "draft"
+sources:
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging"
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-447%3A+Producer+scalability+for+exactly+once+semantics"
+  - "https://github.com/confluentinc/confluent-kafka-javascript/blob/master/MIGRATION.md"
+---
+
+<Tldr>
+A service that reads from Kafka and writes to Kafka has two things to save after each message: its **output** and its **position** (the consumer offset). Saved separately, a crash between them causes duplicates (output saved, offset not) or loss (the reverse). **Exactly-once** in Kafka puts both in one transaction: the producer sends the output and calls `sendOffsets` with the consumer's position, then commits. Measured with an invoicer turning 1,000 orders into invoices and crashing after order 430: **plain** (auto-commit every 1 s) had committed offset **369**, reprocessed 61 orders after restart and wrote **1,061 invoices, 1,000 unique**; **transactional** had committed offset **429** inside its last committed transaction, aborted the open one, and read_committed readers saw **exactly 1,000**. The guarantee stops at Kafka's edge: the email "sent" per order went out **1,061** times plain and **1,001** times transactional.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Consume-transform-produce | Read a record, compute something, write the result to another topic: the pattern Kafka transactions were built for |
+| `sendOffsets` / `sendOffsetsToTransaction` | Adds the consumer group's new offsets to the producer's transaction, so they commit with the output |
+| Auto-commit | The consumer commits its position every `autoCommitInterval` (1 s here; 5 s by default in this client) regardless of the output |
+| Side effect | Anything outside Kafka: an email, an HTTP call to a marketplace, a database row. Not covered by a Kafka transaction |
+| Session timeout | 45 s: a crashed member keeps its partitions until then, so a restart within that time waits |
+| **✓ / ✗** | Exactly once / duplicated |
+
+The test: 1,000 orders in `orders-in`; for each order the invoicer waits 5 ms (simulated work), appends a line to `emails-<mode>.log` (the "email"), and writes `invoice-for-<order>` to its output topic. It exits on purpose after order 430.
+
+## Plain: output and offset saved separately
+
+<Flow
+  title="Plain invoicer: auto-commit every 1 s, crash after order 430"
+  height={370}
+  nodes={[
+    { id: 'in', label: 'orders-in', sub: '1,000 orders', x: 20, y: 20, w: 160 },
+    { id: 'app', label: 'Invoicer (plain)', sub: 'autocommit every 1 s', x: 260, y: 20, w: 200 },
+    { id: 'out', label: 'invoices-out-plain', sub: 'one invoice per order', x: 560, y: 20, w: 200 },
+    { id: 'off', label: 'Committed offset', sub: '0', x: 20, y: 160, w: 180 },
+    { id: 'email', label: 'Email sender', sub: 'outside Kafka', x: 260, y: 160, w: 200 },
+    { id: 'crash', label: '✗ crash at 430', sub: 'invoices written', x: 560, y: 160, w: 200 },
+    { id: 'dupinv', label: '✗ 61 dup invoices', sub: 'orders 369–429', x: 20, y: 300, w: 200 },
+    { id: 'dupem', label: '✗ 61 dup emails', sub: '1,061 sent', x: 260, y: 300, w: 200 },
+    { id: 'total', label: '✗ 1,061 invoices', sub: '1,000 unique', x: 520, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'in-app', from: 'in', to: 'app', label: 'read' },
+    { id: 'app-out', from: 'app', to: 'out', label: 'send' },
+    { id: 'app-off', from: 'app', to: 'off' },
+    { id: 'app-email', from: 'app', to: 'email' },
+    { id: 'app-crash', from: 'app', to: 'crash' },
+    { id: 'off-dup', from: 'off', to: 'dupinv' },
+    { id: 'email-dup', from: 'email', to: 'dupem' },
+    { id: 'crash-total', from: 'crash', to: 'total' },
+  ]}
+  cases={[
+    {
+      title: 'Processing and crashing',
+      path: 'read ✓ → email ✓ → invoice ✓ (each order) → offset committed every 1 s (369) → crash after 430',
+      summary: 'The offset lags the output by up to one commit interval.',
+      steps: [
+        {
+          title: 'Each order: email, then invoice',
+          note: 'For every order the invoicer appends the email line and sends the invoice (acks=all). The output topic grows one invoice per order immediately.',
+          active: ['in', 'app', 'out', 'email'],
+          edges: ['in-app', 'app-out', 'app-email'],
+        },
+        {
+          title: 'Offsets committed on a timer',
+          note: 'The consumer commits its position every second, independently of the invoices. The last commit before the crash was offset 369 (kafka-consumer-groups --describe: CURRENT-OFFSET 369, LAG 631).',
+          active: ['app', 'off'],
+          edges: ['app-off'],
+          subs: { off: '369' },
+        },
+        {
+          title: 'Crash after order 430',
+          note: 'The process exits after writing invoice 430 (offset 429 in orders-in). Invoices for 369–429 exist; the committed offset says they were never processed.',
+          active: ['app', 'crash', 'out'],
+          edges: ['app-crash'],
+        },
+      ],
+    },
+    {
+      title: 'Restart',
+      path: 'wait for the 45 s session timeout → resume from 369 → orders 369–429 again ✗ → 631 processed → 1,061 invoices and emails',
+      summary: 'Everything between the last commit and the crash happens twice.',
+      steps: [
+        {
+          title: 'The dead member blocks the partition',
+          note: 'Started right after the crash, the new instance processed 0 orders in 20 s: the dead member still owned the partition until its 45 s session timeout. Started later, it resumed from offset 369.',
+          active: ['off', 'app'],
+          edges: ['app-off'],
+        },
+        {
+          title: 'Duplicates downstream',
+          note: 'The restart processed 631 orders (369–999). The output topic held 1,061 invoices, 1,000 unique: orders 369–429 twice. The email log also had 1,061 lines.',
+          active: ['off', 'dupinv', 'email', 'dupem', 'crash', 'total'],
+          edges: ['off-dup', 'email-dup', 'crash-total'],
+        },
+      ],
+    },
+  ]}
+/>
+
+## Transactional: output and offset in one commit
+
+<Flow
+  title="Transactional invoicer: one transaction per order, crash after order 430"
+  height={370}
+  nodes={[
+    { id: 'in', label: 'orders-in', sub: '1,000 orders', x: 20, y: 20, w: 160 },
+    { id: 'app', label: 'Invoicer (transactional)', sub: 'invoicer-tx-0', x: 250, y: 20, w: 220 },
+    { id: 'out', label: 'invoices-out-tx', sub: 'data + markers', x: 560, y: 20, w: 200 },
+    { id: 'off', label: 'Offset in the txn', sub: '0', x: 20, y: 160, w: 180 },
+    { id: 'email', label: 'Email sender', sub: 'outside Kafka', x: 260, y: 160, w: 200 },
+    { id: 'crash', label: '✗ crash at 430', sub: 'transaction open', x: 560, y: 160, w: 200 },
+    { id: 'abort', label: '✓ invoice 430 aborted', sub: 'offset stays 429', x: 20, y: 300, w: 220 },
+    { id: 'dupem', label: '✗ 1 duplicate email', sub: '1,001 sent', x: 270, y: 300, w: 220 },
+    { id: 'total', label: '✓ 1,000 invoices', sub: 'read_committed', x: 520, y: 300, w: 220 },
+  ]}
+  edges={[
+    { id: 'in-app', from: 'in', to: 'app', label: 'read' },
+    { id: 'app-out', from: 'app', to: 'out', label: 'send' },
+    { id: 'app-off', from: 'app', to: 'off' },
+    { id: 'app-email', from: 'app', to: 'email' },
+    { id: 'app-crash', from: 'app', to: 'crash' },
+    { id: 'off-ab', from: 'off', to: 'abort' },
+    { id: 'crash-ab', from: 'crash', to: 'abort' },
+    { id: 'email-dup', from: 'email', to: 'dupem' },
+    { id: 'crash-total', from: 'crash', to: 'total' },
+  ]}
+  cases={[
+    {
+      title: 'Processing and crashing',
+      path: 'per order: begin → invoice ✓ + sendOffsets(n+1) ✓ → commit ✓ … order 430: invoice sent, commit ✗ never happens',
+      summary: 'The offset only moves when the invoice commits.',
+      steps: [
+        {
+          title: 'One transaction per order',
+          note: 'For each order: email line, transaction(), send the invoice, sendOffsets with the next offset (message.offset + 1), commit(). The invoice and the new position become visible together.',
+          code: "const tx = await producer.transaction();\nawait tx.send({ topic: 'invoices-out-tx', messages: [invoice] });\nawait tx.sendOffsets({ consumer, topics: [{ topic, partitions: [{ partition, offset: String(Number(message.offset) + 1) }] }] });\nawait tx.commit();",
+          active: ['in', 'app', 'out', 'off', 'email'],
+          edges: ['in-app', 'app-out', 'app-off', 'app-email'],
+        },
+        {
+          title: 'Crash with a transaction open',
+          note: 'After order 430 the invoice is sent but not committed. kafka-consumer-groups --describe: CURRENT-OFFSET 429, the offset committed by the transaction of order 429.',
+          active: ['app', 'crash', 'off'],
+          edges: ['app-crash'],
+          subs: { off: '429' },
+        },
+      ],
+    },
+    {
+      title: 'Restart',
+      path: 'initTransactions aborts the open txn ✓ → resume from 429 → order 430 again → read_committed: 1,000 invoices ✓ → email ✗ twice',
+      summary: 'Kafka state is exactly once; the outside world is not.',
+      steps: [
+        {
+          title: 'The open transaction is aborted',
+          note: 'The restarted instance uses the same transactional.id, so initTransactions aborts the crashed transaction (Concept 3). The uncommitted invoice for order 430 stays in the log behind an ABORT marker.',
+          active: ['crash', 'abort', 'off'],
+          edges: ['crash-ab', 'off-ab'],
+        },
+        {
+          title: 'Exactly 1,000 invoices',
+          note: 'It processed 571 orders (429–999). read_committed: 1,000 invoices, 1,000 unique. read_uncommitted: 1,001 (the aborted one included). Log end 2002: 1,001 data records + 1,001 markers (1,000 COMMIT, 1 ABORT).',
+          active: ['out', 'crash', 'total'],
+          edges: ['crash-total'],
+          subs: { out: '2,002 offsets' },
+        },
+        {
+          title: 'The email went out twice',
+          note: 'Order 430\'s email line was written before the crash and again on reprocessing: 1,001 lines, 1,000 unique. The transaction could abort the invoice; it cannot unsend an email.',
+          active: ['email', 'dupem'],
+          edges: ['email-dup'],
+        },
+      ],
+    },
+  ]}
+/>
+
+## What exactly-once covers
+
+| Effect | Plain | Transactional | Why |
+|---|---|---|---|
+| Output records (read_committed) | 1,061 (61 dup) | 1,000 | Output and offset commit together |
+| Output records (read_uncommitted) | 1,061 | 1,001 | Aborted records stay in the log |
+| Emails (outside Kafka) | 1,061 | 1,001 | Not part of any Kafka transaction |
+| What repeats after a crash | Everything since the last offset commit (61 orders) | Only the side effects of the in-flight order | The offset moves only with a committed transaction |
+| Cost | One offset commit per second | One marker and one commit round trip per order | Batch several orders per transaction to amortise it |
+
+For effects outside Kafka, the usual answers are: make them idempotent with a key (send the email with an idempotency key the email provider honours; upsert by order id), or move them behind Kafka (write an "email requested" record in the transaction and let a separate consumer send it idempotently). For writes to your own database, the **outbox** pattern does the reverse: write the business row and the message in one database transaction and publish from there ([Replication and consistency, Session 7](/blogs/databases/replication/session-7-logical-replication-cdc/concept-5-delivery-and-outbox)).
+
+<Pitfall>
+"Exactly-once" in Kafka is exactly-once **between Kafka topics**, for consumers using `read_committed`. It is not exactly-once processing of your code: the handler for order 430 ran twice in both modes. Any line in the handler that talks to something other than the transactional producer (logging aside) can happen twice.
+</Pitfall>
+
+## Real-world scenario: invoices and marketplace confirmations
+
+A brand's order pipeline reads `order.paid` from Kafka, creates an invoice record, and calls the TikTok Shop API to mark the order as invoiced. Moving to Kafka transactions removes duplicate invoice records after crashes and rebalances, but the API call still repeats for the in-flight order. The team makes the API step a separate consumer of `invoice-issued` that keeps a table of order ids already confirmed, so a repeat call is skipped. Exactly-once inside Kafka plus an idempotent edge gives the end-to-end result.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 2 | read_committed and markers, which make the aborted invoice invisible |
+| Concept 3 | The restart's `initTransactions` aborting the crashed transaction |
+| [Comparing, Session 2](/blogs/message-queues/comparing/session-2-delivery-under-consumer-crash/lab) | The same consumer crash in RabbitMQ and BullMQ |
+| [Session 5, Concept 4](/blogs/message-queues/kafka/session-5-retention-and-compaction/concept-4-replay-and-offset-resets) | Replays re-run side effects the same way |
+
+## Key takeaways
+
+1. A consume-transform-produce service must save output and offset atomically; separately, a crash duplicates or loses.
+2. Plain + auto-commit duplicated everything since the last commit: 61 invoices.
+3. Output + `sendOffsets` + commit in one transaction gave exactly 1,000 invoices to read_committed readers.
+4. Side effects outside Kafka repeat in both designs; make them idempotent or move them behind Kafka.
+5. A crashed member holds its partitions until the session timeout (45 s) unless it leaves cleanly.
+
+## Check questions
+
+1. Why were exactly 61 invoices duplicated in the plain run?
+2. What would change in the plain run if the consumer committed offsets right after each invoice instead of every second?
+3. Why did the transactional run's committed offset stay at 429 although invoice 430 had been sent?
+4. Why did read_uncommitted see 1,001 invoices in the transactional run?
+5. The email went out twice in the transactional run. Name two ways to prevent that.
+6. Why did a restart right after the crash process nothing for 20 s?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-6-exactly-once/concept-4-consume-transform-produce/answers">Worked answers to Q1–Q6</DeepDive>

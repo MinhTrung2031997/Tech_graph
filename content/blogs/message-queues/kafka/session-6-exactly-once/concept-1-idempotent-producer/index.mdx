@@ -1,0 +1,257 @@
+---
+title: "Concept 1: The idempotent producer"
+description: "An idempotent producer gets a producer id from the broker and numbers every batch per partition, so the broker can drop a batch it has already written when the client retries it. The log shows it: producerId 8, baseSequence 0 and 1, against producerId -1 and baseSequence -1 without idempotence. It cost nothing measurable (p50 0.10–0.22 ms vs 0.14–0.24 ms). It does not fix the harder case measured here: 3 s reply delays made the client report 0 of 10 sends delivered while 10 (or 8) were in the log, so an application that resends creates duplicates idempotence cannot see."
+type: "concept"
+tags: ["kafka", "idempotence", "producer-id", "sequence-numbers", "duplicates"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#producerconfigs_enable.idempotence"
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging"
+  - "https://github.com/confluentinc/librdkafka/blob/master/INTRODUCTION.md#idempotent-producer"
+---
+
+<Tldr>
+A producer retries when it does not get an answer. If the broker had written the batch and only the **reply** was lost, the retry writes it a second time: a **duplicate** from the client library itself. The **idempotent producer** (`enable.idempotence=true`; default in the Java client since 3.0, `idempotent: true` in the Confluent JS client) fixes exactly that. The broker hands it a **producer id (PID)** and an **epoch**; every batch to a partition carries a **sequence number**; the broker remembers the last five batches per PID and partition and acknowledges a repeated sequence **without writing it again** (from the documentation, KIP-98). In the log: `producerId: 8 producerEpoch: 0 baseSequence: 1` with idempotence, `producerId: -1 … baseSequence: -1` without. Latency cost: none measurable. What it cannot fix, measured: with a 3 s delay on the broker's replies, the client gave up after 60 s and reported **0 of 10** sends delivered, yet the log held **10** of them (8 with idempotence). An application that resends those creates duplicates with **new** sequence numbers, which the broker accepts.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Retry | The client resends a batch after a timeout or a retriable error. Retries are on by default |
+| PID (producer id) | A number the broker assigns to an idempotent producer at start-up (`InitProducerId`) |
+| Producer epoch | Increased when a producer with the same identity restarts; used for fencing (Concept 3) |
+| Sequence number | Per PID and partition, the number of the first record in the batch (`baseSequence`); the next batch continues from the last |
+| Duplicate detection | The broker keeps the last 5 batch sequences per PID and partition, so `max.in.flight.requests.per.connection` ≤ 5 is required |
+| `OUT_OF_ORDER_SEQUENCE` | Returned when a batch skips a sequence number: something in between was lost |
+| **✓ / ✗** | Written once / duplicate or failure reported |
+
+The same kind of batch, dumped with `kafka-dump-log.sh`:
+
+```text
+without idempotence (topic dupC)
+baseOffset: 0  count: 1  baseSequence: -1  producerId: -1  producerEpoch: -1
+baseOffset: 4  count: 5  baseSequence: -1  producerId: -1  producerEpoch: -1
+
+with idempotence (topic dupD)
+baseOffset: 0  count: 1  baseSequence: 0   producerId: 8   producerEpoch: 0
+baseOffset: 1  count: 8  baseSequence: 1   producerId: 8   producerEpoch: 0
+```
+
+The second idempotent batch holds 8 records with sequences 1–8: if the client resent it, the broker would see sequence 1 again and know it already has it.
+
+## Without idempotence
+
+<Flow
+  title="A plain producer and a lost reply"
+  height={370}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'send(order-1)', x: 20, y: 20, w: 150 },
+    { id: 'client', label: 'Client library', sub: 'retries on timeout', x: 260, y: 20, w: 200 },
+    { id: 'broker', label: 'Broker', sub: 'partition 0', x: 560, y: 20, w: 200 },
+    { id: 'ok', label: '✓ acked once', sub: 'reply arrived', x: 20, y: 160, w: 200 },
+    { id: 'resp', label: '✗ reply lost', sub: 'socket timeout', x: 260, y: 160, w: 200 },
+    { id: 'log', label: 'Log', sub: 'producerId -1', x: 560, y: 160, w: 200 },
+    { id: 'fail', label: '✗ app told: failed', sub: 'but it was written', x: 260, y: 300, w: 200 },
+    { id: 'dup', label: '✗ duplicate', sub: 'order-1 twice', x: 560, y: 300, w: 200 },
+  ]}
+  edges={[
+    { id: 'a-c', from: 'app', to: 'client', label: 'send' },
+    { id: 'c-b', from: 'client', to: 'broker', label: 'produce' },
+    { id: 'b-log', from: 'broker', to: 'log' },
+    { id: 'c-ok', from: 'client', to: 'ok' },
+    { id: 'b-resp', from: 'broker', to: 'resp' },
+    { id: 'resp-c', from: 'resp', to: 'client', label: 'retry' },
+    { id: 'log-dup', from: 'log', to: 'dup' },
+    { id: 'resp-fail', from: 'resp', to: 'fail' },
+  ]}
+  cases={[
+    {
+      title: 'Normal send',
+      path: 'append ✓ → reply ✓ → acked once',
+      summary: 'The batch header has no identity: producerId -1, baseSequence -1.',
+      steps: [
+        {
+          title: 'One request, one record',
+          note: 'The broker appends the batch with producerId -1: it cannot tell this batch from any other. acks=all, p50 0.14–0.24 ms in three runs of 2,000 sends.',
+          active: ['app', 'client', 'broker', 'log', 'ok'],
+          edges: ['a-c', 'c-b', 'b-log', 'c-ok'],
+        },
+      ],
+    },
+    {
+      title: 'Reply lost, client retries (from the documentation)',
+      path: 'append ✓ → reply ✗ lost → client retries → append again ✗ → duplicate',
+      summary: 'The library itself creates the duplicate.',
+      steps: [
+        {
+          title: 'Written, but no reply',
+          note: 'The broker appends order-1; the reply is lost or arrives after the client\'s timeout. The client cannot know which of the two happened.',
+          active: ['client', 'broker', 'log', 'resp'],
+          edges: ['c-b', 'b-log', 'b-resp'],
+          subs: { resp: '✗ no reply in time' },
+        },
+        {
+          title: 'The retry is a new write',
+          note: 'The client resends the batch. Without a producer id the broker has nothing to compare, so it appends order-1 again at the next offset. In the lab runs the client never reached this retry (see the next case), so the duplicate itself is from the documentation.',
+          active: ['resp', 'client', 'broker', 'log', 'dup'],
+          edges: ['resp-c', 'c-b', 'log-dup'],
+        },
+      ],
+    },
+    {
+      title: 'Measured: delivery timeout although written',
+      path: '3 s reply delay → socket timeout 1 s ✗ → reconnects fail → 60 s message timeout ✗ → app told 0/10 → log has 10',
+      summary: 'The application sees a failure for messages that are stored.',
+      steps: [
+        {
+          title: 'Replies slower than the client waits',
+          note: 'After the producer connected, tc netem added 3,000 ms to every packet the broker sent, for 6 s. The client\'s socket.timeout.ms was 1,000 ms. Ten sends started at once.',
+          code: 'sh delay.sh mq-kafka 3000; sleep 6; sh delay.sh mq-kafka off',
+          active: ['app', 'client', 'broker', 'resp'],
+          edges: ['a-c', 'c-b', 'b-resp'],
+        },
+        {
+          title: '0 of 10 acknowledged, 10 of 10 stored',
+          note: 'The client reported idempotent=false: 0/10 acked in 60,007 ms (message.timeout.ms). Reading the topic: 10 records, 10 unique. An application that resends "failed" messages would now write all 10 twice.',
+          active: ['log', 'fail'],
+          edges: ['b-log', 'resp-fail'],
+          subs: { fail: '✗ 0/10, all 10 stored' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## With idempotence
+
+<Flow
+  title="An idempotent producer and a lost reply"
+  height={370}
+  nodes={[
+    { id: 'app', label: 'Application', sub: 'send(order-1)', x: 20, y: 20, w: 150 },
+    { id: 'client', label: 'Idempotent client', sub: 'PID 8, seq per batch', x: 260, y: 20, w: 200 },
+    { id: 'broker', label: 'Broker', sub: 'last 5 seqs per PID', x: 560, y: 20, w: 200 },
+    { id: 'ok', label: '✓ acked once', sub: 'seq 1 written', x: 20, y: 160, w: 200 },
+    { id: 'resp', label: '✗ reply lost', sub: 'socket timeout', x: 260, y: 160, w: 200 },
+    { id: 'log', label: 'Log', sub: 'PID 8 · seq 0, 1–8', x: 560, y: 160, w: 200 },
+    { id: 'appdup', label: '✗ app resend = new seq', sub: 'accepted as new', x: 260, y: 300, w: 200 },
+    { id: 'dedup', label: '✓ duplicate ignored', sub: 'seq 1 already there', x: 560, y: 300, w: 200 },
+  ]}
+  edges={[
+    { id: 'a-c', from: 'app', to: 'client', label: 'send' },
+    { id: 'c-b', from: 'client', to: 'broker', label: 'produce' },
+    { id: 'b-log', from: 'broker', to: 'log' },
+    { id: 'c-ok', from: 'client', to: 'ok' },
+    { id: 'b-resp', from: 'broker', to: 'resp' },
+    { id: 'resp-c', from: 'resp', to: 'client', label: 'retry' },
+    { id: 'log-dedup', from: 'log', to: 'dedup' },
+    { id: 'resp-app', from: 'resp', to: 'appdup' },
+  ]}
+  cases={[
+    {
+      title: 'Start-up and a normal send',
+      path: 'InitProducerId → PID 8 ✓ → batch seq 0 ✓ → batch seq 1–8 ✓',
+      summary: 'Every batch now says who sent it and which number it is.',
+      steps: [
+        {
+          title: 'The producer gets an identity',
+          note: 'On connect, the idempotent client asks the broker for a producer id: PID 8, epoch 0 in the lab. The warm-up message went out as baseSequence 0.',
+          active: ['app', 'client', 'broker'],
+          edges: ['a-c', 'c-b'],
+          subs: { client: 'PID 8 · epoch 0' },
+        },
+        {
+          title: 'Numbered batches',
+          note: 'The next batch, 8 records, carries baseSequence 1, lastSequence 8. The broker stores the sequences per PID and partition. Latency: p50 0.10–0.22 ms, p99 0.46–4.38 ms against 0.14–0.24 / 2.51–3.57 ms without idempotence: no measurable cost.',
+          active: ['broker', 'log', 'ok', 'client'],
+          edges: ['b-log', 'c-ok'],
+        },
+      ],
+    },
+    {
+      title: 'The client retries a written batch (from the documentation)',
+      path: 'append seq 1–8 ✓ → reply ✗ lost → retry seq 1–8 → broker: already have it ✓ → acked, not written',
+      summary: 'Library retries can no longer duplicate.',
+      steps: [
+        {
+          title: 'The reply is lost',
+          note: 'Same failure as before: the batch is in the log, the reply never arrives.',
+          active: ['client', 'broker', 'resp', 'log'],
+          edges: ['c-b', 'b-log', 'b-resp'],
+        },
+        {
+          title: 'The broker recognises the retry',
+          note: 'The retry carries PID 8, epoch 0, baseSequence 1 again. The broker finds that sequence among the last five it stored for PID 8 on this partition and answers with success and the original offset instead of appending.',
+          active: ['resp', 'client', 'broker', 'log', 'dedup'],
+          edges: ['resp-c', 'c-b', 'log-dedup'],
+        },
+      ],
+    },
+    {
+      title: 'Measured: what idempotence does not cover',
+      path: '3 s reply delay → 60 s timeout ✗ → app told 0/10 → log has 8 → app resends → new sequence → ✗ duplicates',
+      summary: 'Sequence numbers belong to the library, not to your order ids.',
+      steps: [
+        {
+          title: 'Same timeout, idempotent',
+          note: 'The same 3 s delay test with idempotent: true: 0/10 acked in 60,061 ms, and 8 records in the log (sequences 1–8, PID 8), no duplicates. The library did not duplicate anything, but the application was told all 10 failed.',
+          active: ['client', 'broker', 'log', 'resp'],
+          edges: ['b-resp', 'b-log'],
+          subs: { log: '8 records stored' },
+        },
+        {
+          title: 'The application resends',
+          note: 'If the application now sends the 10 "failed" orders again, they are new messages to the library: new sequence numbers 9–18, and the broker accepts them. 8 orders end up twice in the log. Only a key the consumer can check (the order id) catches that.',
+          active: ['resp', 'appdup', 'app'],
+          edges: ['resp-app'],
+        },
+      ],
+    },
+  ]}
+/>
+
+## What idempotence guarantees
+
+| Situation | Without | With idempotence |
+|---|---|---|
+| Client retry of a written batch | Duplicate | Recognised, no duplicate (from the documentation) |
+| Retries with up to 5 requests in flight | Order can change | Order kept (sequence check) |
+| Producer restarts (new PID) and resends | Duplicate | Duplicate: new PID, new sequences. Needs a `transactional.id` (Concept 3) |
+| Application resends after a reported failure | Duplicate | Duplicate |
+| Delivery timeout while the batch was written | App sees failure, data stored | Same (measured: 0/10 reported, 8 stored) |
+
+<Pitfall>
+A delivery error from a producer does **not** mean the message is absent. In both measured runs every send was reported as failed and 8–10 of them were in the topic. Design for it: give every message a business key (order id), make consumers ignore repeats of it, and treat producer failures as "unknown" rather than "not sent".
+</Pitfall>
+
+## Real-world scenario: duplicate order events after a network blip
+
+A webhook handler receives Shopee order notifications and publishes `order.created` to Kafka. During a 20-second network problem between the handler and the brokers, sends time out; the handler returns HTTP 500, and Shopee redelivers the webhook, which the handler publishes again. The topic now has two events for some orders. Idempotence was on and still could not help: the second publish came from a new request, not from a library retry. The fix is on the consumer side: process `order.created` by order id with an upsert, so that the second event changes nothing.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 4, Concept 3](/blogs/message-queues/kafka/session-4-replication/concept-3-leader-failover) | Resends during a leader failover, where duplicates appear |
+| Concept 2 | Transactions build on the PID and epoch |
+| Concept 3 | The epoch fences an old producer instance |
+
+## Key takeaways
+
+1. Library retries can write a batch twice when only the reply was lost.
+2. The idempotent producer numbers batches per partition (PID, epoch, sequence); the broker drops repeats of the last five.
+3. It costs nothing measurable and is the default in the Java client.
+4. It does not cover resends by your application or by a restarted producer.
+5. A delivery failure is "unknown", not "absent": 0 of 10 reported, up to 10 stored.
+
+## Check questions
+
+1. In which exact situation does a plain producer write a duplicate on its own?
+2. What do `producerId: 8` and `baseSequence: 1` in the dump tell the broker?
+3. Why must `max.in.flight.requests.per.connection` be at most 5 with idempotence?
+4. The client reported 0 of 10 delivered, and 10 were in the topic. How is that possible?
+5. Why does an application-level resend get past idempotence?
+6. A producer crashes and restarts. Does its new instance continue the old sequence numbers?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-6-exactly-once/concept-1-idempotent-producer/answers">Worked answers to Q1–Q6</DeepDive>
