@@ -1,0 +1,557 @@
+---
+title: "Lab and session quiz: Capstone, a marketplace order pipeline"
+description: "Size an order pipeline from measurements: producer rate against per-event and per-batch database commits, keys that move when partitions are added, partitioners that disagree between clients, a hot partition from one big shop and two fixes, lag while a group scales from one to five consumers, the dashes in kafka-consumer-groups, and a crash that replays 291 events into a plain table and an idempotent one."
+type: "how-to"
+tags: ["kafka", "capacity-planning", "hot-partition", "consumer-lag", "idempotency", "lab"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#basic_ops_consumer_lag"
+  - "https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md"
+  - "https://nodejs.org/api/sqlite.html"
+---
+
+<Tldr>
+Everything runs against `mq-kafka` with the Node project from the [Session 1 lab](/blogs/message-queues/kafka/session-1-the-log/lab). The sink is SQLite through Node 24's built-in `node:sqlite`, so no database container is needed. A 2 ms sleep per commit stands in for a networked database. Put the scripts in a folder `s8/` inside the Node project. Counts (events per partition, keys moved, duplicates) should match exactly; rates and times depend on your machine, and the lab's figures came from one laptop with other containers running.
+</Tldr>
+
+## Setup
+
+`mq-kafka` running, Node 24 (`node -e "require('node:sqlite')"` must not fail), the Node project from Session 1. All scripts read `BROKER` (default `localhost:9092`); `s8-keys.mjs` also uses `KAFKA_CONTAINER` (default `mq-kafka`) to grow a topic with `kafka-topics.sh`.
+
+## Exercise 1: sizing inputs (Concept 1)
+
+**Predict:** a producer writes 1 KB events in batches of 500. A consumer upserts each event into a database 2 ms away, one transaction per event, then one transaction per fetched batch. Rough rates for each?
+
+Save as `s8/s8-rate.mjs`:
+
+```js
+// Capstone, sizing inputs: how fast can ONE consumer drain ONE partition into a database?
+// Writes N 1 KB order events to a 1-partition topic, then drains them twice into SQLite (WAL mode, synchronous=FULL):
+//   per-message : one upsert + commit per event (eachMessage)
+//   per-batch   : one transaction per fetched batch (eachBatch)
+// RTT_MS adds a simulated network round trip per database commit (a managed Postgres is typically 1-3 ms away).
+// Usage: BROKER=localhost:9092 N=20000 RTT_MS=2 node s8-rate.mjs
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+import { DatabaseSync } from 'node:sqlite';
+
+const broker = process.env.BROKER ?? 'localhost:9092';
+const N = Number(process.env.N ?? 20000);
+const rtt = Number(process.env.RTT_MS ?? 0);
+const topic = `rate-${Date.now()}`;
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: [broker], logLevel: KafkaJS.logLevel.NOTHING } });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+const admin = kafka.admin();
+await admin.connect();
+await admin.createTopics({ topics: [{ topic, numPartitions: 1 }] });
+await admin.disconnect();
+
+// Producer throughput: N events of about 1 KB, acks=all (the default), batches of 500 per send() call.
+const pad = 'x'.repeat(900);
+const producer = kafka.producer();
+await producer.connect();
+let t = Date.now();
+for (let i = 0; i < N; i += 500) {
+  const messages = [];
+  for (let j = i; j < Math.min(i + 500, N); j++) {
+    messages.push({ key: `order-${j}`, value: JSON.stringify({ order_id: `order-${j}`, shop_id: `shop-${j % 200}`, status: 'paid', version: 1, pad }) });
+  }
+  await producer.send({ topic, messages });
+}
+console.log(`producer: ${N} events of ~1 KB in ${((Date.now() - t) / 1000).toFixed(2)} s = ${Math.round(N / ((Date.now() - t) / 1000))}/s`);
+await producer.disconnect();
+
+function openDb(file) {
+  const db = new DatabaseSync(file);
+  db.exec(`PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+    CREATE TABLE IF NOT EXISTS orders (order_id TEXT PRIMARY KEY, shop_id TEXT, status TEXT, version INT)`);
+  return db;
+}
+const UPSERT = `INSERT INTO orders VALUES (?, ?, ?, ?)
+  ON CONFLICT(order_id) DO UPDATE SET status = excluded.status, version = excluded.version
+  WHERE excluded.version > orders.version`;
+
+async function drain(mode) {
+  const file = new URL(`./${topic}-${mode}.db`, import.meta.url).pathname;   // next to this script
+  const db = openDb(file);
+  const up = db.prepare(UPSERT);
+  const c = kafka.consumer({ kafkaJS: { groupId: `${topic}-${mode}`, fromBeginning: true } });
+  await c.connect();
+  await c.subscribe({ topic });
+  let n = 0, start = null;
+  const write = m => { const o = JSON.parse(m.value.toString()); up.run(o.order_id, o.shop_id, o.status, o.version); };
+  if (mode === 'per-message') {
+    c.run({ eachMessage: async ({ message }) => {
+      start ??= Date.now();
+      write(message);                          // autocommit: one transaction per event
+      if (rtt) await sleep(rtt);               // simulated round trip of that commit
+      n++;
+    } });
+  } else {
+    let batches = 0;
+    c.run({ eachBatch: async ({ batch }) => {
+      start ??= Date.now();
+      db.exec('BEGIN');                       // one transaction (one fsync) per fetched batch
+      for (const m of batch.messages) write(m);
+      db.exec('COMMIT');
+      if (rtt) await sleep(rtt);               // simulated round trip of that one commit
+      n += batch.messages.length; batches++;
+      if (n >= N) console.log(`  ${batches} batches, ${Math.round(N / batches)} events per batch on average`);
+    } });
+  }
+  while (n < N) await sleep(50);
+  const s = (Date.now() - start) / 1000;
+  console.log(`${mode}: ${N} upserts in ${s.toFixed(2)} s = ${Math.round(N / s)}/s per consumer`);
+  await c.disconnect();
+  db.close();
+}
+await drain('per-message');
+await drain('per-batch');
+process.exit(0);
+```
+
+```bash
+N=5000 RTT_MS=2 node s8/s8-rate.mjs
+N=20000 node s8/s8-rate.mjs          # without the simulated round trip
+```
+
+**Compare:** lab: producer 21,645/s (5,000 events) and 18,727/s (20,000); per-message 342/s with RTT_MS=2 and 14,588/s without; per-batch 9,747/s with RTT_MS=2 (159 batches of about 31) and 85,106/s without.
+
+**Predict:** 1,000 shop keys on 12 partitions. How many land elsewhere with librdkafka's default partitioner, and how many move when the topic grows to 16?
+
+Save as `s8/s8-keys.mjs`:
+
+```js
+// Capstone: which partition does a key land on, and does it stay there?
+// 1. 1,000 shop keys produced with the KafkaJS-style API (murmur2, same as Java) and with the native librdkafka
+//    API of the same package (default partitioner consistent_random = CRC32) to two 12-partition topics.
+// 2. The first topic grows from 12 to 16 partitions; the same keys are produced again.
+// Each topic is read back to see the partition of every key.
+// Java comparison: the lab produces the first 20 keys with kafka-console-producer to the topic keys-java12.
+// Usage: BROKER=localhost:9092 KAFKA_CONTAINER=mq-kafka node s8-keys.mjs
+import pkg from '@confluentinc/kafka-javascript';
+const { KafkaJS, Producer } = pkg;   // Producer = the native (librdkafka-style) API
+import { execSync } from 'node:child_process';
+
+const broker = process.env.BROKER ?? 'localhost:9092';
+const run = Date.now();
+const tJs = `keys-js-${run}`, tRdk = `keys-rdk-${run}`;
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: [broker], logLevel: KafkaJS.logLevel.NOTHING } });
+const keys = Array.from({ length: 1000 }, (_, i) => `shop-${i}`);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+const admin = kafka.admin(); await admin.connect();
+await admin.createTopics({ topics: [{ topic: tJs, numPartitions: 12 }, { topic: tRdk, numPartitions: 12 }] });
+
+// Read a topic back: key -> partition, for messages whose value equals `tag`.
+async function partitionsOf(topic, tag) {
+  const c = kafka.consumer({ kafkaJS: { groupId: `${topic}-${tag}-reader`, fromBeginning: true } });
+  await c.connect(); await c.subscribe({ topic });
+  const map = {};
+  c.run({ eachMessage: async ({ partition, message }) => { if (message.value.toString() === tag) map[message.key.toString()] = partition; } });
+  while (Object.keys(map).length < keys.length) await sleep(100);
+  await c.disconnect();
+  return map;
+}
+
+// KafkaJS-style producer (murmur2_random).
+const p = kafka.producer(); await p.connect();
+await p.send({ topic: tJs, messages: keys.map(k => ({ key: k, value: 'before' })) });
+
+// Native librdkafka producer, default config (partitioner consistent_random).
+const native = new Producer({ 'metadata.broker.list': broker });
+await new Promise((res, rej) => { native.connect(); native.on('ready', res); native.on('event.error', rej); });
+for (const k of keys) native.produce(tRdk, null, Buffer.from('before'), k);
+await new Promise(r => native.flush(10000, r));
+native.disconnect();
+
+const js12 = await partitionsOf(tJs, 'before');
+const rdk12 = await partitionsOf(tRdk, 'before');
+const differ = keys.filter(k => js12[k] !== rdk12[k]).length;
+console.log(`murmur2 (KafkaJS API) vs consistent_random (native API): ${differ} of 1000 keys on a different partition`);
+console.log('first 20 keys, murmur2 :', keys.slice(0, 20).map(k => js12[k]).join(' '));
+console.log('first 20 keys, crc32   :', keys.slice(0, 20).map(k => rdk12[k]).join(' '));
+
+// Grow the topic: 12 -> 16 partitions, produce the same keys again.
+// The admin client of this package has no createPartitions: use kafka-topics.sh in the broker container.
+execSync(`docker exec ${process.env.KAFKA_CONTAINER ?? 'mq-kafka'} /opt/kafka/bin/kafka-topics.sh ` +
+  `--bootstrap-server localhost:29092 --alter --topic ${tJs} --partitions 16`);
+await sleep(6000);                               // let the producer see the new partition count (metadata refresh)
+const p2 = kafka.producer(); await p2.connect();
+await p2.send({ topic: tJs, messages: keys.map(k => ({ key: k, value: 'after' })) });
+await p2.disconnect();
+const js16 = await partitionsOf(tJs, 'after');
+const moved = keys.filter(k => js12[k] !== js16[k]).length;
+console.log(`12 -> 16 partitions: ${moved} of 1000 keys moved to another partition (${(moved / 10).toFixed(1)}%)`);
+const ex = keys.find(k => js12[k] !== js16[k]);
+console.log(`example: shop-42 stayed on ${js12['shop-42']} (${js16['shop-42']}); ${ex} moved from ${js12[ex]} to ${js16[ex]}`);
+await p.disconnect(); await admin.disconnect();
+process.exit(0);
+```
+
+```bash
+node s8/s8-keys.mjs
+```
+
+**Compare:** lab: 925 of 1,000 keys on a different partition; first 20 keys murmur2 `9 2 1 0 4 7 1 8 5 3 5 4 5 9 4 10 4 9 10 3`, crc32 `2 0 6 8 3 1 11 9 4 6 10 0 10 0 3 1 11 9 0 6`; 752 of 1,000 keys moved after growing to 16 (shop-0 from 9 to 1).
+
+Java's partitioner for the same 20 keys:
+
+```bash
+docker exec mq-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --create --topic keys-java12 --partitions 12
+for i in $(seq 0 19); do echo "shop-$i:x"; done | docker exec -i mq-kafka /opt/kafka/bin/kafka-console-producer.sh \
+  --bootstrap-server localhost:29092 --topic keys-java12 --reader-property parse.key=true --reader-property key.separator=:
+docker exec mq-kafka /opt/kafka/bin/kafka-console-consumer.sh --bootstrap-server localhost:29092 --topic keys-java12 \
+  --from-beginning --max-messages 20 --formatter-property print.partition=true --formatter-property print.key=true \
+  --formatter-property print.value=false
+```
+
+**Compare:** `shop-0` on partition 9, `shop-1` on 2, … identical to the murmur2 line. Create the topic before producing: if `kafka-topics.sh` fails, the producer auto-creates a 1-partition topic and every key lands on partition 0 (it happened once in the lab).
+
+## Exercise 2: a hot partition (Concept 2)
+
+**Predict:** 6,000 orders, 12 partitions, one shop with 40% of the orders, 5 ms per event. With key = `shop_id`, how big is the largest partition and when is the topic drained? With key = `order_id`? With shop-1 salted over 8 sub-keys?
+
+Save as `s8/s8-hot.mjs`:
+
+```js
+// Capstone: a hot partition. 6,000 order events, 12 partitions, one big shop (shop-1) places 40% of the orders,
+// the other 3,600 are spread over 199 shops. The consumer handles all 12 partitions in parallel, 5 ms per event.
+// KEY=shop     key = shop_id               (per-shop ordering, shop-1 lands on ONE partition)
+// KEY=order    key = order_id              (per-order ordering only, spread evenly)
+// KEY=salted   key = shop_id, but shop-1 gets "shop-1#0".."shop-1#7" chosen by order_id
+// Usage: BROKER=localhost:9092 KEY=shop node s8-hot.mjs
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+import { createHash } from 'node:crypto';
+
+const broker = process.env.BROKER ?? 'localhost:9092';
+const keyMode = process.env.KEY ?? 'shop';
+const topic = `hot-${keyMode}-${Date.now()}`;
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: [broker], logLevel: KafkaJS.logLevel.NOTHING } });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+const admin = kafka.admin();
+await admin.connect();
+await admin.createTopics({ topics: [{ topic, numPartitions: 12 }] });
+await admin.disconnect();
+
+// Deterministic order stream: every 5th block of 2 orders goes to shop-1 (40%).
+const orders = Array.from({ length: 6000 }, (_, i) => ({
+  order_id: `order-${i}`,
+  shop_id: i % 5 < 2 ? 'shop-1' : `shop-${2 + (i % 199)}`,
+}));
+const salt = id => parseInt(createHash('md5').update(id).digest('hex').slice(0, 8), 16) % 8;
+const keyOf = o => keyMode === 'order' ? o.order_id
+  : keyMode === 'salted' && o.shop_id === 'shop-1' ? `shop-1#${salt(o.order_id)}` : o.shop_id;
+
+const producer = kafka.producer();
+await producer.connect();
+const perPartition = Array(12).fill(0);
+for (let i = 0; i < orders.length; i += 500) {
+  await producer.send({ topic, messages: orders.slice(i, i + 500).map(o => ({ key: keyOf(o), value: JSON.stringify(o) })) });
+}
+// Events per partition = each partition's end offset (the topic is new, so it starts at 0).
+await producer.disconnect();
+const admin2 = kafka.admin(); await admin2.connect();
+const ends = await admin2.fetchTopicOffsets(topic);
+for (const e of ends) perPartition[e.partition] = Number(e.high);
+const sorted = [...perPartition].sort((a, b) => a - b);
+console.log(`KEY=${keyMode}: events per partition ${JSON.stringify(perPartition)}`);
+console.log(`  biggest ${sorted[11]} (${(100 * sorted[11] / 6000).toFixed(0)}%), median ${(sorted[5] + sorted[6]) / 2}, smallest ${sorted[0]}`);
+
+const done = Array(12).fill(0), finishedAt = Array(12).fill(null);
+let t0 = null;
+const c = kafka.consumer({ kafkaJS: { groupId: `${topic}-g`, fromBeginning: true } });
+await c.connect();
+await c.subscribe({ topic });
+c.run({ partitionsConsumedConcurrently: 12, eachMessage: async ({ partition }) => {
+  t0 ??= Date.now();
+  await sleep(5);                                   // the sink write
+  if (++done[partition] === perPartition[partition]) finishedAt[partition] = Date.now();
+} });
+while (done.reduce((a, b) => a + b, 0) < 6000) await sleep(100);
+const times = finishedAt.map(t => (t - t0) / 1000).sort((a, b) => a - b);
+console.log(`  drain: last partition done at ${times[11].toFixed(1)} s, median partition at ${((times[5] + times[6]) / 2).toFixed(1)} s, first at ${times[0].toFixed(1)} s`);
+await c.disconnect(); await admin2.disconnect();
+process.exit(0);
+```
+
+```bash
+KEY=shop node s8/s8-hot.mjs
+KEY=order node s8/s8-hot.mjs
+KEY=salted node s8/s8-hot.mjs
+```
+
+**Compare:**
+
+```text
+KEY=shop: events per partition [324,345,2761,346,382,362,216,146,271,234,289,324]
+  biggest 2761 (46%), median 324, smallest 146
+  drain: last partition done at 19.0 s, median partition at 3.9 s, first at 2.0 s
+KEY=order: events per partition [517,515,454,511,495,477,530,521,490,508,486,496]
+  biggest 530 (9%), median 502, smallest 454
+  drain: last partition done at 8.9 s, median partition at 5.8 s, first at 2.8 s
+KEY=salted: events per partition [324,345,970,628,382,362,518,146,590,519,588,628]
+  biggest 970 (16%), median 518.5, smallest 146
+  drain: last partition done at 9.2 s, median partition at 4.0 s, first at 0.9 s
+```
+
+## Exercise 3: lag while scaling (Concept 3)
+
+**Predict:** about 255 events/s in, each consumer about 90/s, 4 partitions. Consumers join at 0, 20, 35 (two) and 50 s. When does lag start to fall, and what does the fifth consumer do?
+
+Save as `s8/s8-lag.mjs`:
+
+```js
+// Capstone: consumer lag while scaling a group. Topic with 4 partitions, producer at RATE events/s for 70 s.
+// Each consumer handles its partitions one at a time, 10 ms per event (about 100 events/s per consumer).
+// Consumers join at t=0 (1), t=20 s (2nd), t=35 s (3rd and 4th), t=50 s (5th: there is no partition left for it).
+// Every 5 s: message lag (end offset - committed offset, summed) and time lag (age of the newest processed event).
+// Usage: BROKER=localhost:9092 RATE=300 node s8-lag.mjs
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+
+const broker = process.env.BROKER ?? 'localhost:9092';
+const rate = Number(process.env.RATE ?? 300);
+const topic = `lag-${Date.now()}`, groupId = `${topic}-g`;
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: [broker], logLevel: KafkaJS.logLevel.NOTHING } });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+const admin = kafka.admin();
+await admin.connect();
+await admin.createTopics({ topics: [{ topic, numPartitions: 4 }] });
+
+const t0 = Date.now();
+const secs = () => ((Date.now() - t0) / 1000).toFixed(0).padStart(3);
+
+// Producer: RATE events per second in 10 sends of RATE/10, keys spread over 4 partitions.
+const producer = kafka.producer();
+await producer.connect();
+let produced = 0, producing = true;
+(async () => {
+  while (Date.now() - t0 < 70000) {
+    const msgs = Array.from({ length: rate / 10 }, () => ({ key: `order-${produced}`, value: JSON.stringify({ n: produced++, at: Date.now() }) }));
+    await producer.send({ topic, messages: msgs });
+    await sleep(100);
+  }
+  producing = false;
+})();
+
+let newestProcessedAt = null;      // producer timestamp of the latest event any consumer finished
+let processed = 0, lastProduced = 0, lastProcessed = 0;
+const consumers = [];
+async function addConsumer() {
+  const id = consumers.length + 1;
+  const c = kafka.consumer({ kafkaJS: { groupId, fromBeginning: true, autoCommitInterval: 1000 } });
+  await c.connect();
+  await c.subscribe({ topic });
+  c.run({ eachMessage: async ({ message }) => {
+    await sleep(10);                                  // the sink write
+    newestProcessedAt = JSON.parse(message.value.toString()).at;
+    processed++;
+  } });
+  consumers.push(c);
+  console.log(`${secs()}s  + consumer ${id} joins`);
+}
+
+async function report() {
+  const ends = await admin.fetchTopicOffsets(topic);
+  const [committed] = await admin.fetchOffsets({ groupId, topics: [topic] });
+  let lag = 0;
+  for (const e of ends) {
+    const c = committed.partitions.find(p => p.partition === e.partition);
+    lag += Number(e.high) - Math.max(0, Number(c?.offset ?? 0));
+  }
+  const owners = consumers.map(c => c.assignment().length);
+  // Time lag: how old the event a consumer just finished was (only meaningful while there is a backlog).
+  const timeLag = lag > 0 && newestProcessedAt ? ((Date.now() - newestProcessedAt) / 1000).toFixed(1) : '-';
+  const inRate = (produced - lastProduced) / 5, outRate = (processed - lastProcessed) / 5;
+  lastProduced = produced; lastProcessed = processed;
+  console.log(`${secs()}s  in ${String(inRate).padStart(4)}/s  out ${String(outRate).padStart(4)}/s  lag ${String(lag).padStart(5)} events  time lag ${timeLag.padStart(5)} s  partitions per consumer ${JSON.stringify(owners)}`);
+  return lag;
+}
+
+await addConsumer();
+const joins = { 20: 1, 35: 2, 50: 1 };
+for (let s = 5; ; s += 5) {
+  while (Date.now() - t0 < s * 1000) await sleep(50);
+  const lag = await report();
+  for (let k = 0; k < (joins[s] ?? 0); k++) await addConsumer();
+  if (!producing && lag === 0) break;
+  if (s > 150) break;
+}
+console.log(`produced ${produced} events`);
+for (const c of consumers) await c.disconnect();
+await producer.disconnect(); await admin.disconnect();
+process.exit(0);
+```
+
+```bash
+RATE=300 node s8/s8-lag.mjs          # about 85 s
+```
+
+**Compare:** the printout in [Concept 3](/blogs/message-queues/kafka/session-8-capstone-order-pipeline/concept-3-lag-and-scaling): lag 3,336 at 20 s, peak 5,315 at 40 s, 0 at 80 s, `[1,1,0,1,1]` after the fifth consumer joined. The producer reached about 255/s, not 300, because each `send()` plus the 100 ms sleep takes longer than 100 ms.
+
+Now the dashes. Save as `s8/live-lag.mjs`:
+
+```js
+// Keeps a slow consumer running on a 4-partition topic with a backlog, so `kafka-consumer-groups --describe` has live data.
+// Usage: BROKER=localhost:9092 node live-lag.mjs   (runs 25 s; group "orders-sink", topic "orders-live")
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: [process.env.BROKER ?? 'localhost:9092'], logLevel: KafkaJS.logLevel.NOTHING } });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const admin = kafka.admin(); await admin.connect();
+await admin.createTopics({ topics: [{ topic: 'orders-live', numPartitions: 4 }] }); await admin.disconnect();
+const p = kafka.producer(); await p.connect();
+await p.send({ topic: 'orders-live', messages: Array.from({ length: 2000 }, (_, i) => ({ key: `order-${i}`, value: `{"n":${i}}` })) });
+await p.disconnect();
+const c = kafka.consumer({ kafkaJS: { groupId: 'orders-sink', fromBeginning: true, autoCommitInterval: 1000 } });
+await c.connect(); await c.subscribe({ topic: 'orders-live' });
+c.run({ eachMessage: async () => { await sleep(20); } });
+await sleep(25000); await c.disconnect(); process.exit(0);
+```
+
+```bash
+node s8/live-lag.mjs &
+sleep 15
+docker exec mq-kafka /opt/kafka/bin/kafka-consumer-groups.sh --bootstrap-server localhost:29092 --describe --group orders-sink
+```
+
+**Compare:** some partitions show `-` for CURRENT-OFFSET and LAG (lab: p0 and p1, 993 events), while one partition is in progress (p2 lag 300) and one done (p3 lag 0).
+
+## Exercise 4: crash and idempotent sink (Concept 4)
+
+**Predict:** 1,000 events, auto-commit every 5 s, the consumer is killed after 600. What is the committed offset at the crash, how many events are processed twice, and how many rows does each table end with?
+
+Save as `s8/s8-sink.mjs`:
+
+```js
+// Capstone: duplicates after a consumer crash, and the idempotent sink that absorbs them.
+// 500 orders, two events each (created v1, paid v2) = 1,000 events on one partition. The consumer auto-commits
+// offsets every 5 s (the client default). It writes every event twice:
+//   order_events : plain INSERT                       (counts every delivery)
+//   orders       : upsert by order_id, newer version wins (one row per order, latest state)
+// Usage (BROKER=localhost:9092):
+//   node s8-sink.mjs setup                  create topic + database, produce the 1,000 events
+//   CRASH_AFTER=600 node s8-sink.mjs run    consume, crash (exit without committing) after 600 events
+//   node s8-sink.mjs run                    restart: continue from the last committed offset until idle
+//   node s8-sink.mjs report                 count rows
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+
+const broker = process.env.BROKER ?? 'localhost:9092';
+const phase = process.argv[2];
+const state = new URL('./sink-state.json', import.meta.url).pathname;     // remembers the topic name
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: [broker], logLevel: KafkaJS.logLevel.NOTHING } });
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
+if (phase === 'setup') {
+  const topic = `sink-orders-${Date.now()}`;
+  fs.writeFileSync(state, JSON.stringify({ topic, db: new URL(`./${topic}.db`, import.meta.url).pathname }));
+  const admin = kafka.admin(); await admin.connect();
+  await admin.createTopics({ topics: [{ topic, numPartitions: 1 }] }); await admin.disconnect();
+  // Each order's "paid" event follows about 50 orders after its "created" event.
+  const events = [];
+  for (let i = 0; i < 550; i++) {
+    if (i < 500) events.push({ order_id: `order-${i}`, status: 'created', version: 1 });
+    if (i >= 50) events.push({ order_id: `order-${i - 50}`, status: 'paid', version: 2 });
+  }
+  const p = kafka.producer(); await p.connect();
+  await p.send({ topic, messages: events.map(e => ({ key: e.order_id, value: JSON.stringify(e) })) });
+  await p.disconnect();
+  console.log(`setup: ${events.length} events in ${topic}`);
+  process.exit(0);
+}
+
+const { topic, db: dbFile } = JSON.parse(fs.readFileSync(state, 'utf8'));
+const db = new DatabaseSync(dbFile);
+db.exec(`CREATE TABLE IF NOT EXISTS order_events (id INTEGER PRIMARY KEY, order_id TEXT, status TEXT);
+         CREATE TABLE IF NOT EXISTS orders (order_id TEXT PRIMARY KEY, status TEXT, version INT)`);
+
+if (phase === 'run') {
+  const crashAfter = Number(process.env.CRASH_AFTER ?? Infinity);
+  const insert = db.prepare('INSERT INTO order_events (order_id, status) VALUES (?, ?)');
+  // Idempotent and order-safe: a replayed or older event never overwrites a newer state.
+  const upsert = db.prepare(`INSERT INTO orders VALUES (?, ?, ?)
+    ON CONFLICT(order_id) DO UPDATE SET status = excluded.status, version = excluded.version
+    WHERE excluded.version > orders.version`);
+  const c = kafka.consumer({ kafkaJS: { groupId: `${topic}-sink`, fromBeginning: true } });   // autoCommit every 5 s
+  await c.connect(); await c.subscribe({ topic });
+  let n = 0, first = null, last = Date.now();
+  c.run({ eachMessage: async ({ message }) => {
+    const e = JSON.parse(message.value.toString());
+    first ??= Number(message.offset);
+    insert.run(e.order_id, e.status);
+    upsert.run(e.order_id, e.status, e.version);
+    await sleep(10);                                   // the rest of the handler (API call, etc.)
+    n++; last = Date.now();
+    if (n === crashAfter) {
+      console.log(`run: processed offsets ${first}..${message.offset} (${n} events), crashing now`);
+      process.exit(1);                                  // no graceful shutdown: no final commit
+    }
+  } });
+  while (Date.now() - last < 4000 || n === 0) await sleep(200);
+  console.log(`run: started at offset ${first}, processed ${n} events, idle`);
+  await c.disconnect();
+  process.exit(0);
+}
+
+if (phase === 'report') {
+  const q = s => db.prepare(s).get();
+  console.log('order_events rows (plain INSERT):', q('SELECT count(*) n FROM order_events').n,
+    ' distinct (order, status):', q('SELECT count(*) n FROM (SELECT DISTINCT order_id, status FROM order_events)').n);
+  console.log('orders rows (upsert):', q('SELECT count(*) n FROM orders').n,
+    ' paid:', q("SELECT count(*) n FROM orders WHERE status = 'paid'").n,
+    ' created:', q("SELECT count(*) n FROM orders WHERE status = 'created'").n);
+  const admin = kafka.admin(); await admin.connect();
+  const [o] = await admin.fetchOffsets({ groupId: `${topic}-sink`, topics: [topic] });
+  console.log('committed offset:', o.partitions[0].offset);
+  await admin.disconnect();
+  process.exit(0);
+}
+```
+
+```bash
+node s8/s8-sink.mjs setup
+CRASH_AFTER=600 node s8/s8-sink.mjs run
+node s8/s8-sink.mjs report
+node s8/s8-sink.mjs run
+node s8/s8-sink.mjs report
+```
+
+**Compare:**
+
+```text
+setup: 1000 events in sink-orders-1795915487694
+run: processed offsets 0..599 (600 events), crashing now
+order_events rows (plain INSERT): 600  distinct (order, status): 600
+orders rows (upsert): 325  paid: 275  created: 50
+committed offset: 309
+run: started at offset 309, processed 691 events, idle
+order_events rows (plain INSERT): 1291  distinct (order, status): 1000
+orders rows (upsert): 500  paid: 500  created: 0
+committed offset: 1000
+```
+
+Your committed offset at the crash will differ (it depends on where the 5 s timer fell); the duplicates always equal 600 minus it.
+
+## Reset
+
+The scripts create topics named `rate-*`, `keys-*`, `hot-*`, `lag-*`, `orders-live`, `sink-orders-*` and SQLite files (`*.db`) plus `sink-state.json` next to the scripts. Delete the files; list the topics with:
+
+```bash
+docker exec mq-kafka /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --list | grep -E '^(rate|keys|hot|lag|orders-live|sink-orders)'
+```
+
+## Session quiz
+
+1. A consumer upserting each event to a database 2 ms away managed 342/s. Peak is 3,000/s. How many partitions, and what would you change before adding them?
+2. Why did 752 of 1,000 keys move when the topic grew from 12 to 16, and how do you grow a topic without breaking per-key order?
+3. Two services, one Java and one Python with default settings, write the same keyed topic. What did the lab measure, and what is the fix?
+4. Keyed by shop, one partition took 19.0 s and the median 3.9 s. Which two key designs fixed it, and what ordering does each keep?
+5. With one consumer, lag grew by about 160 events a second. Write the formula, and the one for how fast a backlog drains.
+6. Why did adding a fifth consumer to a 4-partition topic reduce throughput for five seconds?
+7. A dashboard sums the LAG column and shows 300. The real backlog was 1,293. What happened?
+8. After a crash the plain table had 1,291 rows and the upsert table 500. What makes the upsert correct under replay, and why does committing more often not replace it?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-8-capstone-order-pipeline/lab/answers">Answers to the session quiz</DeepDive>

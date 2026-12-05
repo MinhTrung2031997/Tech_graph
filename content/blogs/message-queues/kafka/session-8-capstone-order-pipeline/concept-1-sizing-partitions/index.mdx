@@ -1,0 +1,254 @@
+---
+title: "Concept 1: Sizing partitions for a sales peak"
+description: "The partition count caps how many consumers can work, so it is sized from the slowest step, the database write. Measured: one producer wrote 1 KB order events at 18,700–21,600 per second, while one consumer committing each event to a database 2 ms away managed 342 per second, and 9,747 per second committing once per fetched batch of about 31. Choose the count up front: growing a topic from 12 to 16 partitions moved 752 of 1,000 shop keys to another partition, and a producer using librdkafka's default partitioner put 925 of 1,000 keys on a different partition than Java did."
+type: "concept"
+tags: ["kafka", "partitions", "capacity-planning", "partitioner", "murmur2", "throughput"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#producerconfigs_partitioner.class"
+  - "https://github.com/confluentinc/librdkafka/blob/master/CONFIGURATION.md"
+  - "https://kafka.apache.org/documentation/#basic_ops_modify_topic"
+---
+
+<Tldr>
+For a marketplace order pipeline (Shopee, TikTok Shop and Lazada order events → Kafka → an order database), the partition count is the maximum number of consumers that can work in parallel, so it is sized from the **slowest step per event**, not from Kafka. Measured on one laptop: a producer wrote 1 KB events at **18,700–21,600/s**. One consumer that committed every event to a database 2 ms away (simulated) handled **342/s**; committing once per fetched batch (about 31 events) raised that to **9,747/s**, 28 times more from the same partition. Then fix the count early. Growing a topic from 12 to 16 partitions moved **752 of 1,000** keys to a new partition. A producer using librdkafka's default partitioner (CRC32) put **925 of 1,000** keys on a different partition than Java and the KafkaJS-style API (murmur2). Either change splits one shop's events across two partitions, and with them its ordering.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Partition count | Upper bound on busy consumers in a group; per-key order holds only inside one partition |
+| Per-consumer rate | Events per second one consumer finishes, set by its slowest step (here the database commit) |
+| Per-event commit | One database transaction per event: throughput ≈ 1 / round-trip time |
+| Per-batch commit | One transaction per fetched batch (`eachBatch`): the round trip is paid once for ~31 events |
+| Partitioner | Producer function key → partition; Java and the KafkaJS-style API use murmur2, librdkafka's native default is `consistent_random` (CRC32) |
+| Key move | After adding partitions, `hash(key) % 16` differs from `hash(key) % 12` for most keys |
+| **✓ / ✗** | Key stays on one partition, order kept / key split over two partitions |
+
+## Where the time goes per event
+
+<Flow
+  title="One partition, one consumer: per-event vs per-batch commits"
+  height={330}
+  nodes={[
+    { id: 'prod', label: 'Producer', sub: '1 KB order events', x: 20, y: 40, w: 160 },
+    { id: 'part', label: 'orders · partition 0', sub: '5,000 events', x: 220, y: 40, w: 180 },
+    { id: 'cons', label: 'Consumer', sub: 'one member', x: 440, y: 40, w: 150 },
+    { id: 'db', label: 'Order DB', sub: '2 ms per commit', x: 630, y: 40, w: 150 },
+    { id: 'prodOk', label: '✓ Producer rate', sub: 'not measured yet', x: 20, y: 200, w: 160 },
+    { id: 'perEvent', label: 'Commit per event', sub: 'eachMessage', x: 440, y: 200, w: 150 },
+    { id: 'perBatch', label: 'Commit per batch', sub: 'eachBatch', x: 630, y: 200, w: 150 },
+  ]}
+  edges={[
+    { id: 'prod-part', from: 'prod', to: 'part' },
+    { id: 'part-cons', from: 'part', to: 'cons' },
+    { id: 'cons-db', from: 'cons', to: 'db' },
+    { id: 'prod-ok', from: 'prod', to: 'prodOk' },
+    { id: 'cons-event', from: 'cons', to: 'perEvent' },
+    { id: 'db-batch', from: 'db', to: 'perBatch' },
+  ]}
+  cases={[
+    {
+      title: 'The producer is not the limit',
+      path: 'producer ✓ 500 events per send() → partition ✓ 18,700–21,600 events/s',
+      summary: 'Writing to Kafka is an order of magnitude faster than writing each event to a database.',
+      steps: [
+        {
+          title: 'Produce 1 KB events',
+          note: 'The lab sent order events of about 1 KB (order_id, shop_id, status, version and 900 bytes of padding) in send() calls of 500, acks = all (the default).',
+          active: ['prod', 'part'],
+          edges: ['prod-part'],
+        },
+        {
+          title: 'Measured',
+          note: '20,000 events in 1.07 s = 18,727/s; in a second run 5,000 events in 0.23 s = 21,645/s, from one Node process to one broker.',
+          active: ['prod', 'prodOk'],
+          edges: ['prod-ok'],
+          subs: { prodOk: '18,727–21,645/s' },
+        },
+      ],
+    },
+    {
+      title: 'One commit per event',
+      path: 'consumer → upsert → commit + 2 ms round trip ✗ per event → 342 events/s',
+      summary: 'Each event pays a full round trip; the consumer spends its time waiting for the database.',
+      steps: [
+        {
+          title: 'Upsert each event',
+          note: 'eachMessage: one INSERT … ON CONFLICT upsert in its own transaction (SQLite, WAL, synchronous = FULL), plus a 2 ms wait standing in for the network round trip to a database in another zone.',
+          code: "c.run({ eachMessage: async ({ message }) => {\n  upsert.run(...);              // autocommit: one transaction\n  await sleep(2);               // simulated round trip\n} });",
+          active: ['part', 'cons', 'db'],
+          edges: ['part-cons', 'cons-db'],
+        },
+        {
+          title: '342 events per second',
+          note: '5,000 upserts in 14.64 s = 342/s: about 2.9 ms per event, almost all of it the round trip. Without the simulated round trip the local SQLite file did 14,588/s, a number no networked database gives you.',
+          active: ['cons', 'perEvent'],
+          edges: ['cons-event'],
+          subs: { perEvent: '✗ 342/s' },
+        },
+      ],
+    },
+    {
+      title: 'One commit per batch',
+      path: 'consumer → ~31 upserts in one transaction → one commit + 2 ms ✓ → 9,747 events/s',
+      summary: 'The same partition and database, 28 times the throughput, by paying the round trip per batch.',
+      steps: [
+        {
+          title: 'Upsert a fetched batch',
+          note: 'eachBatch: BEGIN, upsert every event of the batch the client fetched, COMMIT, then one 2 ms round trip. The client fetched 159 batches, 31 events on average.',
+          code: "c.run({ eachBatch: async ({ batch }) => {\n  db.exec('BEGIN');\n  for (const m of batch.messages) upsert.run(...);\n  db.exec('COMMIT'); await sleep(2);\n} });",
+          active: ['part', 'cons', 'db'],
+          edges: ['part-cons', 'cons-db'],
+        },
+        {
+          title: '9,747 events per second',
+          note: '5,000 upserts in 0.51 s = 9,747/s, 28× the per-event rate. Without the round trip: 85,106/s against 14,588/s. Batching is the first capacity lever, before adding partitions.',
+          active: ['db', 'perBatch'],
+          edges: ['db-batch'],
+          subs: { perBatch: '✓ 9,747/s' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## The arithmetic
+
+Sizing for a peak where the brand's three marketplaces together send **3,000 order events per second** (a mid-size brand at 11.11 midnight):
+
+| Consumer design | Rate per consumer (measured) | Busy consumers needed | Partitions with 2× headroom |
+|---|---|---|---|
+| Commit per event, DB 2 ms away | 342/s | 3,000 / 342 = 8.8 → 9 | 18 |
+| Commit per batch of ~31 | 9,747/s | 1 | 2, but more for availability |
+
+The headroom covers what this lab does not: catching up after an outage (Concept 3), uneven keys (Concept 2), and slower database moments. A common choice for the per-event design here would be **24**, which leaves room to grow by adding consumers instead of partitions.
+
+## Keys must stay on their partition
+
+Per-shop order needs every event of a shop on one partition, and that depends on two things the team controls: the partitioner and the partition count.
+
+<Flow
+  title="Where shop-0 goes: partitioner and partition count"
+  height={440}
+  nodes={[
+    { id: 'pj', label: 'Java / KafkaJS API', sub: 'partitioner murmur2', x: 20, y: 40, w: 190 },
+    { id: 'pn', label: 'librdkafka native', sub: 'default: crc32', x: 20, y: 200, w: 190 },
+    { id: 'p9', label: 'orders · p9', sub: 'of 12 partitions', x: 320, y: 40, w: 180 },
+    { id: 'p2', label: 'orders · p2', sub: 'of 12 partitions', x: 320, y: 200, w: 180 },
+    { id: 'p1', label: 'orders · p1', sub: 'of 16 partitions', x: 320, y: 360, w: 180 },
+    { id: 'c9', label: 'Owner of p9', sub: 'shop-0 events', x: 600, y: 40, w: 180 },
+    { id: 'c2', label: 'Owner of p2', sub: 'waiting', x: 600, y: 200, w: 180 },
+    { id: 'c1', label: 'Owner of p1', sub: 'waiting', x: 600, y: 360, w: 180 },
+  ]}
+  edges={[
+    { id: 'pj-p9', from: 'pj', to: 'p9' },
+    { id: 'pn-p2', from: 'pn', to: 'p2' },
+    { id: 'pj-p1', from: 'pj', to: 'p1' },
+    { id: 'p9-c9', from: 'p9', to: 'c9' },
+    { id: 'p2-c2', from: 'p2', to: 'c2' },
+    { id: 'p1-c1', from: 'p1', to: 'c1' },
+  ]}
+  cases={[
+    {
+      title: 'Java and the KafkaJS-style API agree',
+      path: 'key shop-0 → murmur2 % 12 = 9 ✓ → p9 → one owner ✓ in order',
+      summary: 'Producers in different languages land a key on the same partition only with the same partitioner.',
+      steps: [
+        {
+          title: 'murmur2 from Node',
+          note: 'The KafkaJS-style API of @confluentinc/kafka-javascript sets partitioner = murmur2_random (the Java default). shop-0 … shop-19 went to partitions 9 2 1 0 4 7 1 8 5 3 5 4 5 9 4 10 4 9 10 3.',
+          active: ['pj', 'p9'],
+          edges: ['pj-p9'],
+          subs: { p9: 'shop-0 · 12 partitions' },
+        },
+        {
+          title: 'Java agrees',
+          note: 'kafka-console-producer (Java) wrote the same 20 keys to another 12-partition topic: partitions 9 2 1 0 4 7 1 8 5 3 5 4 5 9 4 10 4 9 10 3, identical. Every shop-0 event goes to p9, one owner processes them in order.',
+          active: ['p9', 'c9'],
+          edges: ['p9-c9'],
+          subs: { c9: '✓ all shop-0, in order' },
+        },
+      ],
+    },
+    {
+      title: 'A producer with librdkafka defaults',
+      path: 'key shop-0 → crc32 % 12 = 2 ✗ → p2 · same shop also on p9 from other producers → two owners, order lost',
+      summary: 'Two partitioners send one shop to two partitions; nothing errors.',
+      steps: [
+        {
+          title: 'crc32 from the native API',
+          note: 'The same package\'s native Producer, default config, uses consistent_random (CRC32 of the key). shop-0 went to partition 2; the first 20 keys: 2 0 6 8 3 1 11 9 4 6 10 0 10 0 3 1 11 9 0 6. Over 1,000 keys, 925 landed on a different partition than with murmur2. Python, Go and .NET clients built on librdkafka have the same default.',
+          active: ['pn', 'p2'],
+          edges: ['pn-p2'],
+          subs: { p2: 'shop-0 via crc32' },
+        },
+        {
+          title: 'One shop, two owners',
+          note: 'If the order-import service (Node, murmur2) and the status-update service (librdkafka default) both key by shop, shop-0\'s events are split between p9 and p2, read by two consumers at their own pace. A status change can be applied before the order exists.',
+          active: ['p2', 'c2', 'p9', 'c9'],
+          edges: ['p2-c2', 'p9-c9'],
+          subs: { c2: '✗ part of shop-0', c9: '✗ part of shop-0' },
+        },
+      ],
+    },
+    {
+      title: 'Growing the topic from 12 to 16',
+      path: 'shop-0 → murmur2 % 16 = 1 ✗ → new events on p1 · old events still on p9 → may be overtaken',
+      summary: 'Adding partitions remaps most keys; events written before and after the change sit on different partitions.',
+      steps: [
+        {
+          title: 'kafka-topics --alter --partitions 16',
+          note: 'The admin client used here has no createPartitions, so the lab grew the topic with kafka-topics.sh --alter --partitions 16, waited 6 s for the producer to refresh metadata and wrote the same 1,000 keys again.',
+          code: 'kafka-topics.sh --bootstrap-server localhost:29092 --alter --topic orders --partitions 16',
+          active: ['pj', 'p1'],
+          edges: ['pj-p1'],
+          subs: { p1: 'shop-0 · 16 partitions' },
+        },
+        {
+          title: '752 of 1,000 keys moved',
+          note: 'hash % 16 differs from hash % 12 for most hashes: 752 keys (75.2%) went to a different partition; shop-0 moved from 9 to 1, shop-42 happened to stay on 0. Until p9\'s backlog is consumed, p1\'s owner can process new shop-0 events before older ones.',
+          active: ['p1', 'c1', 'p9'],
+          edges: ['p1-c1'],
+          subs: { c1: '✗ new shop-0 first', p9: 'old shop-0 events' },
+        },
+      ],
+    },
+  ]}
+/>
+
+<Pitfall>
+Pin the partitioner in every producer that writes a keyed topic, in every language: `partitioner=murmur2_random` for librdkafka-based clients (native Node API, Python, Go, .NET) to match Java. And treat the partition count as fixed: if it must grow, either accept a window where per-key order can break (drain consumers first, then switch), or create a new topic with the new count and move producers over at a known point.
+</Pitfall>
+
+## Real-world scenario: the 11.11 partition review
+
+Two weeks before 11.11, a brand's order topic has 6 partitions and a per-event sink: about 6 × 342 = 2,050 events/s at best, and last year's peak was 2,600. The team has two levers. Switching the sink to batched upserts (one transaction per fetched batch) raises the ceiling per consumer from hundreds to thousands per second, without touching the topic. Growing the topic would remap three quarters of the shops in the middle of a live system. They batch the sink, keep 6 partitions for this peak, and plan a new 24-partition topic for next year, with every producer pinned to murmur2.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 2 lab](/blogs/message-queues/kafka/session-2-producers/lab) | Batching, linger and the partitioner on the producer side |
+| Concept 2 | Even with the right count, one big shop can overload one partition |
+| [Partitioning course: choosing a shard key](/blogs/databases/partitioning-sharding/session-5-choosing-a-shard-key/concept-3-targeted-vs-scatter-gather) | The same hash-modulo trade-off in database sharding |
+
+## Key takeaways
+
+1. The partition count caps busy consumers; size it from the slowest per-event step.
+2. Per-event commits to a database 2 ms away: 342/s per consumer. Per-batch commits: 9,747/s.
+3. The producer (18,700–21,600/s here) is rarely the bottleneck.
+4. Growing 12 → 16 partitions moved 752 of 1,000 keys: choose the count early.
+5. librdkafka's default partitioner disagreed with Java on 925 of 1,000 keys: pin `murmur2_random` everywhere.
+
+## Check questions
+
+1. Why does the database round trip, not Kafka, decide the number of partitions in this pipeline?
+2. The per-batch consumer was 28 times faster. What does it give up compared with per-event commits?
+3. Peak is 4,000 events/s with the per-event sink. How many partitions would you choose, and why more than the minimum?
+4. Why did 752 of 1,000 keys move when the topic grew from 12 to 16, and what can go wrong for a shop in the next minutes?
+5. Two services write the same keyed topic, one in Java and one in Python with default settings. What breaks, and how is it fixed?
+6. Why is the local SQLite figure of 14,588/s misleading for sizing?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-8-capstone-order-pipeline/concept-1-sizing-partitions/answers">Worked answers to Q1–Q6</DeepDive>
