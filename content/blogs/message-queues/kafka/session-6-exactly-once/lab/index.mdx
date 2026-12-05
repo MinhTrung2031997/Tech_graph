@@ -1,0 +1,234 @@
+---
+title: "Lab and session quiz: Exactly-once and transactions"
+description: "On the single-node Kafka: compare batch headers with and without idempotence and make the client report failures for messages that were stored, commit and abort transactions and read them with both isolation levels, block read_committed readers with an open and a crashed transaction, fence a zombie producer, and crash a consume-transform-produce service with and without transactions."
+type: "how-to"
+tags: ["kafka", "transactions", "idempotence", "exactly-once", "lab"]
+status: "draft"
+sources:
+  - "https://github.com/confluentinc/confluent-kafka-javascript/blob/master/MIGRATION.md"
+  - "https://kafka.apache.org/documentation/#adminapi"
+---
+
+<Tldr>
+Same setup as Session 5: the single-node `mq-kafka` from [Session 1's lab](/blogs/message-queues/kafka/session-1-the-log/lab), Node scripts in `mq-lab`. `k1.sh`, `bulk.mjs` and `consume.mjs` are on the [Session 5 lab page](/blogs/message-queues/kafka/session-5-retention-and-compaction/lab); `produce.mjs` and `delay.sh` on the [Session 4 lab page](/blogs/message-queues/kafka/session-4-replication/lab). Create each topic with one partition first: `sh k1.sh kafka-topics --create --topic <name> --partitions 1 --replication-factor 1`.
+</Tldr>
+
+## Scripts
+
+`dup2.mjs` connects, warms up, waits for a signal file, then sends 10 messages at once with a 1 s socket timeout:
+
+```js
+// Usage: node dup2.mjs <topic> <idempotent:true|false> <signalDir>
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+import fs from 'node:fs';
+const [topic, idem, dir] = process.argv.slice(2);
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: ['localhost:9092'], logLevel: KafkaJS.logLevel.NOTHING } });
+// socket.timeout.ms: the client gives up on a request after 1 s without a reply.
+const producer = kafka.producer({ kafkaJS: { acks: -1, idempotent: idem === 'true' },
+  'linger.ms': 0, 'socket.timeout.ms': 1000, 'message.timeout.ms': 60000, 'retry.backoff.ms': 200 });
+await producer.connect();
+await producer.send({ topic, messages: [{ value: 'warm-up' }] });           // metadata and connection ready
+fs.writeFileSync(`${dir}/ready`, '1');
+while (!fs.existsSync(`${dir}/go`)) await new Promise(r => setTimeout(r, 100));
+const t0 = Date.now();
+const sends = Array.from({ length: 10 }, (_, i) => producer.send({ topic, messages: [{ key: 'shop-42', value: `order-${i}` }] }));
+const res = await Promise.allSettled(sends);
+console.log(`idempotent=${idem}: ${res.filter(r => r.status === 'fulfilled').length}/10 acked in ${Date.now() - t0} ms`);
+await producer.disconnect();
+```
+
+`dup2.sh` adds a 3 s reply delay on the broker for 6 s while those sends run, then counts what is in the topic:
+
+```bash
+#!/bin/bash
+# Usage: dup2.sh <topic> <idempotent>      (run from the mq-lab folder)
+S=sig-$1; mkdir -p $S; rm -f $S/ready $S/go
+sh k1.sh kafka-topics --create --topic $1 --partitions 1 --replication-factor 1 >/dev/null
+node dup2.mjs $1 $2 $S & P=$!
+until [ -f $S/ready ]; do sleep 0.2; done
+sh delay.sh mq-kafka 3000 >/dev/null; touch $S/go; sleep 6; sh delay.sh mq-kafka off >/dev/null
+wait $P
+sh k1.sh kafka-console-consumer --topic $1 --from-beginning --timeout-ms 4000 2>/dev/null | grep order- > $1.out
+echo "$1: records $(wc -l < $1.out | tr -d ' '), unique $(sort -u $1.out | wc -l | tr -d ' ')"
+```
+
+`tx.mjs` runs one transaction and commits, aborts, or holds it open:
+
+```js
+// Usage: node tx.mjs <topic> <txId> <commit|abort|open> <count> [holdSeconds]
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+const [topic, txId, mode, count, hold = '0'] = process.argv.slice(2);
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: ['localhost:9092'], logLevel: KafkaJS.logLevel.NOTHING } });
+const producer = kafka.producer({ kafkaJS: { transactionalId: txId }, 'linger.ms': 0 });
+const ts = () => new Date().toISOString().slice(11, 23);
+let t = Date.now(); await producer.connect(); console.log(`${ts()} connect + initTransactions ${Date.now() - t} ms`);
+t = Date.now(); const tx = await producer.transaction();
+const msgs = Array.from({ length: Number(count) }, (_, i) => ({ key: `order-${i}`, value: `${mode}-${txId}-${i}` }));
+await tx.send({ topic, messages: msgs }); console.log(`${ts()} sent ${count} in transaction`);
+if (mode === 'open') await new Promise(r => setTimeout(r, Number(hold) * 1000));
+const c = Date.now();
+if (mode === 'abort') await tx.abort(); else await tx.commit();
+console.log(`${ts()} ${mode === 'abort' ? 'abort' : 'commit'} took ${Date.now() - c} ms`);
+await producer.disconnect();
+```
+
+`zombie.mjs` runs two producers with the same `transactional.id`:
+
+```js
+// Usage: node zombie.mjs <topic>
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+const [topic] = process.argv.slice(2);
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: ['localhost:9092'], logLevel: KafkaJS.logLevel.NOTHING } });
+const make = () => kafka.producer({ kafkaJS: { transactionalId: 'invoicer-0' }, 'linger.ms': 0 });
+const a = make(); await a.connect();
+const txa = await a.transaction();
+await txa.send({ topic, messages: [{ key: 'order-1', value: 'A-invoice-1' }] }); console.log('A: sent A-invoice-1 (open)');
+const b = make(); const t = Date.now(); await b.connect(); console.log(`B: initTransactions ${Date.now() - t} ms`);
+const txb = await b.transaction();
+await txb.send({ topic, messages: [{ key: 'order-1', value: 'B-invoice-1' }] }); await txb.commit(); console.log('B: committed');
+try { await txa.send({ topic, messages: [{ key: 'order-2', value: 'A-invoice-2' }] }); console.log('A: send returned'); }
+catch (e) { console.log(`A: send failed: ${e.name}: ${e.message}`); }
+try { await txa.commit(); console.log('A: commit returned'); }
+catch (e) { console.log(`A: commit failed: ${e.name}: ${e.message}`); }
+await b.disconnect(); try { await a.disconnect(); } catch {}
+```
+
+`ctp.mjs` is the invoicer of Concept 4:
+
+```js
+// Read orders-in, "send" an email per order (a line in emails-<mode>.log), write an invoice to
+// invoices-out-<mode>. Usage: node ctp.mjs <tx|plain> <crashAt|0>
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+import fs from 'node:fs';
+const [mode, crashAt] = process.argv.slice(2);
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: ['localhost:9092'], logLevel: KafkaJS.logLevel.NOTHING } });
+// plain: the consumer auto-commits every second. tx: offsets are committed by the producer's transaction.
+const consumer = kafka.consumer({ kafkaJS: { groupId: `invoicer-${mode}`, fromBeginning: true,
+  autoCommit: mode === 'plain', autoCommitInterval: 1000 } });
+const producer = mode === 'tx'
+  ? kafka.producer({ kafkaJS: { transactionalId: 'invoicer-tx-0' }, 'linger.ms': 0 })
+  : kafka.producer({ kafkaJS: { acks: -1 }, 'linger.ms': 0 });
+await consumer.connect(); await producer.connect(); await consumer.subscribe({ topic: 'orders-in' });
+let n = 0, last = Date.now();
+consumer.run({ eachMessage: async ({ topic, partition, message }) => {
+  n++; last = Date.now();
+  const invoice = { key: message.key, value: `invoice-for-${message.value}` };
+  await new Promise(r => setTimeout(r, 5));                                  // simulated work
+  fs.appendFileSync(`emails-${mode}.log`, `${message.value}\n`);             // side effect outside Kafka
+  if (mode === 'tx') {
+    const tx = await producer.transaction();
+    await tx.send({ topic: `invoices-out-${mode}`, messages: [invoice] });
+    if (Number(crashAt) && n === Number(crashAt)) { console.log(`crash after ${n} orders (transaction open)`); process.exit(1); }
+    await tx.sendOffsets({ consumer, topics: [{ topic, partitions: [{ partition, offset: String(Number(message.offset) + 1) }] }] });
+    await tx.commit();
+  } else {
+    await producer.send({ topic: `invoices-out-${mode}`, messages: [invoice] });
+    if (Number(crashAt) && n === Number(crashAt)) { console.log(`crash after ${n} orders`); process.exit(1); }
+  }
+} });
+const t0 = Date.now();
+while (Date.now() - last < 4000 || (n === 0 && Date.now() - t0 < 20000)) await new Promise(r => setTimeout(r, 200));
+console.log(`${mode}: processed ${n} orders this run`);
+await consumer.disconnect(); await producer.disconnect();
+```
+
+## Exercise 1: idempotence (Concept 1)
+
+```bash
+sh dup2.sh dupC false
+sh dup2.sh dupD true
+for t in dupC dupD; do docker exec mq-kafka /opt/kafka/bin/kafka-dump-log.sh \
+  --files /tmp/kafka-logs/$t-0/00000000000000000000.log | grep baseOffset | cut -c1-150; done
+sh k1.sh kafka-topics --create --topic lat --partitions 1 --replication-factor 1
+for r in 1 2 3; do node produce.mjs -1 2000 lat 0 localhost:9092; done   # then repeat with idempotent: true in produce.mjs
+```
+
+**Predict:** how many of the 10 sends does each run report as delivered, and how many are in the topic? Lab: **0/10** reported in both runs; **10** records (plain) and **8** (idempotent) stored; headers `producerId: -1 … baseSequence: -1` vs `producerId: 8 … baseSequence: 1`. Latency p50 0.14–0.24 ms plain, 0.10–0.22 ms idempotent.
+
+## Exercise 2: transactions and isolation (Concept 2)
+
+```bash
+node tx.mjs invoices invoicer-tx commit 5
+node tx.mjs invoices invoicer-tx abort 5
+node tx.mjs invoices invoicer-tx commit 5
+docker exec mq-kafka /opt/kafka/bin/kafka-dump-log.sh --print-data-log \
+  --files /tmp/kafka-logs/invoices-0/00000000000000000000.log | grep -E 'baseOffset|endTxnMarker' | cut -c1-200
+node consume.mjs invoices g-ru earliest read_uncommitted
+node consume.mjs invoices g-rc earliest read_committed
+```
+
+**Predict** the two counts. Lab: markers at 5, 11, 17; **15** and **10**. Now the open transaction:
+
+```bash
+node tx.mjs invoices slow-tx open 5 25 &
+sleep 4; node produce.mjs 1 20 invoices - localhost:9092
+node consume.mjs invoices lso-rc-1 earliest read_committed
+node consume.mjs invoices lso-ru-1 earliest read_uncommitted
+docker exec mq-kafka /opt/kafka/bin/kafka-transactions.sh --bootstrap-server localhost:29092 describe --transactional-id slow-tx
+sleep 20; node consume.mjs invoices lso-rc-2 earliest read_committed
+```
+
+Lab: **10** vs **40** while open, **35** after the commit. And a crashed transaction:
+
+```bash
+node tx.mjs hang crash-tx open 3 600 & P=$!; sleep 3; kill -9 $P
+node produce.mjs 1 10 hang - localhost:9092
+# repeat until the state is no longer Ongoing:
+docker exec mq-kafka /opt/kafka/bin/kafka-transactions.sh --bootstrap-server localhost:29092 describe --transactional-id crash-tx
+```
+
+Lab: `CompleteAbort` **68 s** after the kill.
+
+## Exercise 3: fencing (Concept 3)
+
+```bash
+node zombie.mjs invoices-z
+node consume.mjs invoices-z z-rc earliest read_committed
+docker exec mq-kafka /opt/kafka/bin/kafka-dump-log.sh --print-data-log \
+  --files /tmp/kafka-logs/invoices-z-0/00000000000000000000.log | grep -oE 'producerEpoch: [0-9]+|payload: .*|endTxnMarker: [A-Z]+'
+```
+
+**Predict** which of A's calls fail and what read_committed reads. Lab: B init 676 ms; A's send and commit fail with `Producer attempted an operation with an old epoch` / `fenced by newer producer instance`; log: A-invoice-1 (epoch 0), ABORT (epoch 1), B-invoice-1 and COMMIT (epoch 2); read_committed **1** record.
+
+## Exercise 4: crash a consume-transform-produce service (Concept 4)
+
+```bash
+for t in orders-in invoices-out-plain invoices-out-tx; do
+  sh k1.sh kafka-topics --create --topic $t --partitions 1 --replication-factor 1; done
+node bulk.mjs orders-in 1000 100
+node ctp.mjs plain 430
+sh k1.sh kafka-consumer-groups --describe --group invoicer-plain
+sleep 50; node ctp.mjs plain 0                      # wait out the 45 s session timeout
+sh k1.sh kafka-console-consumer --topic invoices-out-plain --from-beginning --timeout-ms 4000 > plain.out
+echo "$(wc -l < plain.out) $(sort -u plain.out | wc -l)"; echo "$(wc -l < emails-plain.log) $(sort -u emails-plain.log | wc -l)"
+node ctp.mjs tx 430
+sh k1.sh kafka-consumer-groups --describe --group invoicer-tx
+sleep 50; node ctp.mjs tx 0
+sh k1.sh kafka-console-consumer --topic invoices-out-tx --from-beginning --timeout-ms 4000 --isolation-level read_committed > rc.out
+sh k1.sh kafka-console-consumer --topic invoices-out-tx --from-beginning --timeout-ms 4000 > ru.out
+echo "$(wc -l < rc.out) $(wc -l < ru.out)"; echo "$(wc -l < emails-tx.log) $(sort -u emails-tx.log | wc -l)"
+```
+
+**Predict** all six numbers. Lab: plain committed **369**, invoices **1,061 / 1,000** unique, emails **1,061**; transactional committed **429**, read_committed **1,000**, read_uncommitted **1,001**, emails **1,001**.
+
+## Reset
+
+```bash
+for t in dupC dupD lat invoices hang invoices-z orders-in invoices-out-plain invoices-out-tx; do
+  sh k1.sh kafka-topics --delete --topic $t; done
+```
+
+## Session quiz
+
+1. In which single situation does a non-idempotent producer write a duplicate by itself, and how does idempotence prevent it?
+2. Why is a producer "delivery failed" error not proof that the message is absent?
+3. What do the PID, epoch and sequence number each protect against?
+4. Where do an aborted transaction's records live afterwards, and who reads them?
+5. Why can one open transaction delay records from producers that do not use transactions?
+6. What did the coordinator do when instance B of `invoicer-0` started?
+7. Why must the consumer's auto-commit be off in a transactional consume-transform-produce loop?
+8. Explain the 61 duplicates of the plain invoicer and the 0 of the transactional one.
+9. Which effects of the transactional invoicer still happened twice, and why?
+10. Your downstream consumers use the Java client defaults. What does that do to your exactly-once pipeline?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-6-exactly-once/lab/answers">Answers to the session quiz</DeepDive>

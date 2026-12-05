@@ -1,0 +1,149 @@
+---
+title: "Concept 3: Fencing zombie producers"
+description: "A transactional.id gives a producer an identity that survives restarts. When a new instance registers with the same id, the coordinator aborts the old instance's open transaction and raises the producer epoch, and every later request from the old instance is rejected. Measured: instance B registered in 676 ms, the coordinator wrote ABORT for A's open transaction at epoch 1 and gave B epoch 2; A's next send failed with 'Producer attempted an operation with an old epoch' and its commit with 'transactional producer fenced by newer producer instance'. read_committed readers saw only B's invoice."
+type: "concept"
+tags: ["kafka", "transactions", "fencing", "producer-epoch", "zombies"]
+status: "draft"
+sources:
+  - "https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging"
+  - "https://kafka.apache.org/documentation/#producerconfigs_transactional.id"
+  - "https://kafka.apache.org/documentation/#brokerconfigs_transactional.id.expiration.ms"
+---
+
+<Tldr>
+A **zombie** is an old instance of a producer that is still running when its replacement starts: frozen by a long GC pause, cut off by a network partition, or simply not shut down by a deployment. Both would write the same results. With a **`transactional.id`**, the new instance's `initTransactions` tells the coordinator "I am invoicer-0 now"; the coordinator **aborts** whatever the old instance had open and **bumps the epoch**. From then on the broker rejects any request carrying the old epoch. Measured with two instances of `invoicer-0`: A opened a transaction and wrote `A-invoice-1` (offset 0, epoch 0); B's `initTransactions` took **676 ms**; the log then held an **ABORT** marker at offset 1 (epoch 1), B's `B-invoice-1` at offset 2 and its COMMIT at 3 (epoch 2). A's next send failed with **`Broker: Producer attempted an operation with an old epoch`**, its commit with **`… transactional producer fenced by newer producer instance`**. A read_committed reader got exactly one record: `B-invoice-1`.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Zombie | An instance that is believed dead (replaced) but still sends requests |
+| `transactional.id` | Stable identity, typically one per input partition or per worker slot (`invoicer-0`); the same value after a restart |
+| Producer epoch | Counter per `transactional.id`; raised by every `initTransactions`. Requests with a lower epoch are rejected |
+| `PRODUCER_FENCED` / old epoch | The error a fenced instance gets. Fatal for that instance: it must close and stop |
+| `transactional.id.expiration.ms` | 604,800,000 ms (7 days): an unused id is forgotten after this |
+| **✓ / ✗** | Accepted / rejected or aborted |
+
+## Two instances, one identity
+
+<Flow
+  title="invoicer-0: instance B starts while instance A is still alive"
+  height={370}
+  nodes={[
+    { id: 'a', label: 'Instance A (zombie)', sub: 'epoch 0', x: 20, y: 20, w: 190 },
+    { id: 'coord', label: 'Coordinator', sub: 'invoicer-0 → PID 3', x: 300, y: 20, w: 200 },
+    { id: 'b', label: 'Instance B', sub: 'same transactional.id', x: 590, y: 20, w: 190 },
+    { id: 'o0', label: 'Offset 0', sub: 'A-invoice-1', x: 20, y: 160, w: 150 },
+    { id: 'o1', label: 'Offset 1', sub: 'ABORT · epoch 1', x: 190, y: 160, w: 130 },
+    { id: 'o2', label: 'Offset 2', sub: 'B-invoice-1', x: 340, y: 160, w: 150 },
+    { id: 'o3', label: 'Offset 3', sub: 'COMMIT · epoch 2', x: 510, y: 160, w: 130 },
+    { id: 'fenced', label: '✗ A fenced', sub: 'old epoch', x: 20, y: 300, w: 220 },
+    { id: 'rc', label: 'read_committed', sub: 'consumer', x: 300, y: 300, w: 200 },
+    { id: 'seen', label: '✓ B-invoice-1 only', sub: '1 record', x: 560, y: 300, w: 200 },
+  ]}
+  edges={[
+    { id: 'a-c', from: 'a', to: 'coord', label: 'init' },
+    { id: 'b-c', from: 'b', to: 'coord', label: 'init' },
+    { id: 'a-o0', from: 'a', to: 'o0' },
+    { id: 'c-o1', from: 'coord', to: 'o1' },
+    { id: 'b-o2', from: 'b', to: 'o2' },
+    { id: 'c-o3', from: 'coord', to: 'o3' },
+    { id: 'o0-f', from: 'o0', to: 'fenced' },
+    { id: 'rc-o2', from: 'rc', to: 'o2' },
+    { id: 'rc-seen', from: 'rc', to: 'seen' },
+  ]}
+  cases={[
+    {
+      title: 'B fences A',
+      path: 'A init (epoch 0) ✓ → A writes A-invoice-1, open → B init → coordinator: ABORT A at epoch 1 ✓, B gets epoch 2 → B commits ✓ → A send ✗, A commit ✗',
+      summary: 'The newest instance wins; the old one cannot write again.',
+      steps: [
+        {
+          title: 'A registers and starts a transaction',
+          note: 'Instance A of invoicer-0: initTransactions returns PID 3, epoch 0. It sends A-invoice-1, which is appended at offset 0 with producerEpoch 0. The transaction is open: A has not committed.',
+          active: ['a', 'coord', 'o0'],
+          edges: ['a-c', 'a-o0'],
+        },
+        {
+          title: 'B registers with the same id',
+          note: 'Instance B calls initTransactions for invoicer-0 (676 ms). The coordinator finds an open transaction for this id: it bumps the epoch to 1 and aborts it, writing an ABORT marker at offset 1 with producerEpoch 1. Then it bumps again and hands B epoch 2.',
+          active: ['b', 'coord', 'o1'],
+          edges: ['b-c', 'c-o1'],
+          subs: { coord: 'PID 3 · epoch 2', o1: 'ABORT · epoch 1' },
+        },
+        {
+          title: 'B writes and commits',
+          note: 'B sends B-invoice-1 (offset 2, epoch 2) and commits: COMMIT marker at offset 3, epoch 2.',
+          active: ['b', 'o2', 'coord', 'o3'],
+          edges: ['b-o2', 'c-o3'],
+        },
+        {
+          title: 'A is rejected',
+          note: 'A, unaware, sends A-invoice-2: "KafkaJSProtocolError: Broker: Producer attempted an operation with an old epoch". Its commit: "ProduceRequest for invoices-z [0] with 1 message(s) failed: Broker: Producer attempted an operation with an old epoch (broker 1 PID{Id:3,Epoch:0}, base seq 1): transactional producer fenced by newer producer instance". Nothing of A\'s is committed.',
+          active: ['a', 'o0', 'fenced'],
+          edges: ['o0-f'],
+          subs: { a: '✗ fenced' },
+        },
+      ],
+    },
+    {
+      title: 'What consumers see',
+      path: 'read_committed: offset 0 aborted ✗, offset 2 committed ✓ → 1 record',
+      summary: 'The zombie\'s record is in the log, and no read_committed reader ever gets it.',
+      steps: [
+        {
+          title: 'Only B\'s invoice',
+          note: 'A read_committed group read 1 record, offset 2: B-invoice-1. A-invoice-1 is still in the log at offset 0, behind the ABORT marker at offset 1. A read_uncommitted reader would see both invoices for order-1.',
+          active: ['rc', 'o2', 'seen', 'o0', 'o1'],
+          edges: ['rc-o2', 'rc-seen'],
+        },
+      ],
+    },
+  ]}
+/>
+
+## Why the epoch matters
+
+| Without a `transactional.id` | With one |
+|---|---|
+| A restarted instance gets a new PID; the broker cannot relate it to the old one | Same PID, higher epoch: the broker knows they are the same producer |
+| A zombie's open writes stay; both instances' results are visible | The old transaction is aborted at `initTransactions` |
+| A zombie can keep writing | Every request with the old epoch is rejected |
+
+**Choosing ids.** The id must identify the *work*, not the process: if two different workers use the same id, they fence each other endlessly; if a restarted worker uses a new random id, it fences nobody. With Kafka 2.5+ consumer-group-aware fencing (KIP-447), consume-transform-produce apps can use one id per instance and rely on the consumer group generation passed with `sendOffsetsToTransaction`; older guidance was one id per input partition (from the documentation).
+
+<Pitfall>
+A fenced producer must stop. The error is fatal for that instance: retrying on the same producer object fails forever, and creating a new producer with the same id fences the *new* owner in turn, so two instances that both "recover" this way fence each other in a loop. On `PRODUCER_FENCED`, close the producer, give up the work (and the consumer's partitions), and let the orchestrator decide which instance lives.
+</Pitfall>
+
+## Real-world scenario: a deployment that overlaps
+
+A Kubernetes rolling update starts the new `invoicer` pod before the old one has finished terminating. The old pod is in the middle of turning order batch 1281 into invoices. Without a stable `transactional.id`, both pods produce invoices for the same orders during the overlap, and finance sees doubles. With `transactional.id = invoicer-0` (from the StatefulSet ordinal), the new pod's start aborts the old pod's open transaction; the old pod's next send fails with the fenced error and it exits. Batch 1281 is processed once, by the new pod.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | PID and epoch, here keeping their meaning across restarts |
+| Concept 2 | The ABORT marker the coordinator writes for the zombie |
+| Concept 4 | Fencing plus offsets in the transaction = no duplicates downstream |
+
+## Key takeaways
+
+1. A `transactional.id` is a producer identity that survives restarts.
+2. A new instance's `initTransactions` aborts the old instance's open transaction and raises the epoch (ABORT at epoch 1, new owner epoch 2).
+3. The old instance's requests then fail with an old-epoch / fenced error; nothing it writes can commit.
+4. read_committed readers saw only the new instance's record.
+5. A fenced producer must close and stop, not retry.
+
+## Check questions
+
+1. Why did the log contain an ABORT marker that neither A nor B asked for?
+2. Why was the ABORT written with epoch 1 while B received epoch 2?
+3. A-invoice-1 is still at offset 0. Who can read it?
+4. Two different workers are configured with the same `transactional.id`. What happens?
+5. Why is retrying after a fenced error wrong?
+6. Without a `transactional.id`, what would the overlapping deployment have produced?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-6-exactly-once/concept-3-fencing-zombies/answers">Worked answers to Q1–Q6</DeepDive>
