@@ -1,0 +1,168 @@
+---
+title: "Concept 2: Log compaction keeps the latest value per key"
+description: "With cleanup.policy=compact, a cleaner thread rewrites closed segments so that only the newest record for each key survives. 20,000 stock-level updates for 100 SKUs became 100 records in the closed segments, a 99.4% reduction done in 0.2 s, while the active segment stayed untouched. Offsets did not change: the topic then started at offset 17900, with gaps where records were removed. A dirty section smaller than min.cleanable.dirty.ratio was not cleaned at all."
+type: "concept"
+tags: ["kafka", "log-compaction", "cleanup-policy", "changelog", "state"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#compaction"
+  - "https://kafka.apache.org/documentation/#topicconfigs_min.cleanable.dirty.ratio"
+  - "https://kafka.apache.org/documentation/#topicconfigs_cleanup.policy"
+---
+
+<Tldr>
+A **compacted** topic (`cleanup.policy=compact`) is a log that remembers the **latest value for every key** instead of the last N days. A background **log cleaner** reads the closed ("dirty") segments, builds an **offset map** of key → newest offset, and rewrites each segment keeping only records that are the newest for their key. Offsets are preserved, so the cleaned log has **gaps**. Measured on a stock-level topic: 20,000 updates for 100 SKUs written in 621 ms; the cleaner reported **"Start size: 3.6 MB (18,000 messages) End size: 0.0 MB (100 messages) 99.4% size reduction"** in **0.2 s**. The **active segment** (offsets 18000–19999) is never cleaned, so a reader from the beginning got **2,100** records: the last update per SKU from the cleaned part (offsets **17900–17999**) followed by the 2,000 uncleaned ones. Cleaning starts only when the dirty part is at least `min.cleanable.dirty.ratio` of the log: a 181-byte dirty segment next to 20,977 clean bytes (0.86%) was skipped at a ratio of 0.01.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| `cleanup.policy=compact` | Keep at least the latest record per key; `delete` (default) is time/size retention; `compact,delete` does both |
+| Log cleaner | Background threads (`log.cleaner.threads` = 1) that rewrite compacted partitions |
+| Clean / dirty section | Records already compacted / records written since the last pass (closed segments only) |
+| Offset map | key → newest offset, built from the dirty section (`log.cleaner.dedupe.buffer.size` = 128 MB) |
+| `min.cleanable.dirty.ratio` | Clean a partition only when dirty bytes ÷ total bytes ≥ this. Default 0.5, here 0.01 |
+| `log.cleaner.backoff.ms` | 15,000 ms: how long the cleaner sleeps when nothing is cleanable |
+| `min.compaction.lag.ms` | Minimum age before a record may be compacted away (default 0) |
+| **✓ / ✗** | Kept / removed |
+
+## One cleaning pass
+
+<Flow
+  title="stock-levels: 20,000 updates for sku-0 … sku-99, segment.bytes = 1 MB"
+  height={370}
+  nodes={[
+    { id: 'prod', label: 'Producer', sub: '20,000 updates', x: 20, y: 20, w: 150 },
+    { id: 'cleaner', label: 'Log cleaner', sub: 'thread 0', x: 300, y: 20, w: 200 },
+    { id: 'map', label: 'Offset map', sub: 'key → last offset', x: 600, y: 20, w: 180 },
+    { id: 'd1', label: 'Segments 0–9000', sub: '3 × 0.95 MB', x: 20, y: 160, w: 180 },
+    { id: 'd2', label: 'Segment 13500', sub: '958,023 B', x: 220, y: 160, w: 160 },
+    { id: 'act', label: 'Segment 18000', sub: 'active, 2,000 msgs', x: 400, y: 160, w: 160 },
+    { id: 'reader', label: 'Consumer', sub: 'from the beginning', x: 600, y: 160, w: 180 },
+    { id: 'emptied', label: '✗ emptied', sub: '0 bytes each', x: 20, y: 300, w: 180 },
+    { id: 'kept', label: '✓ 100 latest', sub: 'offsets 17900–17999', x: 220, y: 300, w: 160 },
+    { id: 'untouched', label: '✓ untouched', sub: 'never cleaned', x: 400, y: 300, w: 160 },
+  ]}
+  edges={[
+    { id: 'p-act', from: 'prod', to: 'act' },
+    { id: 'c-map', from: 'cleaner', to: 'map', label: 'build' },
+    { id: 'c-d1', from: 'cleaner', to: 'd1' },
+    { id: 'c-d2', from: 'cleaner', to: 'd2' },
+    { id: 'd1-empty', from: 'd1', to: 'emptied' },
+    { id: 'd2-kept', from: 'd2', to: 'kept' },
+    { id: 'act-unt', from: 'act', to: 'untouched' },
+    { id: 'r-act', from: 'reader', to: 'act' },
+  ]}
+  cases={[
+    {
+      title: 'Before cleaning: every update is in the log',
+      path: 'producer → 5 segments, 20,000 records ✓ → 4 closed (dirty) + 1 active',
+      summary: 'Until the cleaner runs, a compacted topic is an ordinary log.',
+      steps: [
+        {
+          title: '200 updates per SKU',
+          note: 'Keys sku-0 … sku-99 in rotation, 200 B values, 20,000 records in 621 ms. Segments: 0 (952,413 B), 4500, 9000, 13500 (958,023 B) closed; 18000 active (425,788 B). 200 versions of every SKU are on disk.',
+          code: 'kafka-topics.sh --create --topic stock-levels --config cleanup.policy=compact --config segment.bytes=1048576 --config min.cleanable.dirty.ratio=0.01',
+          active: ['prod', 'd1', 'd2', 'act'],
+          edges: ['p-act'],
+        },
+      ],
+    },
+    {
+      title: 'The cleaner pass',
+      path: 'map built from 0–17999 ✓ → each closed segment rewritten: records that are not the newest for their key ✗ → 100 kept ✓ → active ✓ untouched',
+      summary: '18,000 records in, 100 out, in 0.2 s.',
+      steps: [
+        {
+          title: 'Build the offset map',
+          note: 'At 01:17:02 (about 47 s after the write) the cleaner logged "Building offset map for log stock-levels-0 for 4 segments in offset range [0, 18000)". For each of the 100 keys it records the newest offset: sku-0 → 17900, sku-1 → 17901, … sku-99 → 17999.',
+          active: ['cleaner', 'map', 'd1', 'd2'],
+          edges: ['c-map'],
+          subs: { map: '100 keys' },
+        },
+        {
+          title: 'Rewrite segments 0, 4500, 9000',
+          note: 'Every record in them has a newer version, so the cleaned copies are empty: "Swapping in cleaned segment LogSegment(baseOffset=0, size=0 …)". The originals are renamed .deleted and removed 60 s later.',
+          active: ['cleaner', 'd1', 'emptied'],
+          edges: ['c-d1', 'd1-empty'],
+          subs: { d1: '0 bytes each' },
+        },
+        {
+          title: 'Rewrite segment 13500',
+          note: 'Only offsets 17900–17999 are the newest for their keys: the segment shrinks from 958,023 B to 21,351 B. Cleaner summary: 3.6 MB processed in 0.2 s (15.6 MB/s), 18,000 → 100 messages, 99.4% reduction.',
+          active: ['cleaner', 'd2', 'kept'],
+          edges: ['c-d2', 'd2-kept'],
+          subs: { d2: '21,351 B' },
+        },
+        {
+          title: 'The active segment is left alone',
+          note: 'Segment 18000 holds 2,000 newer updates, but it is still being written, so it is never part of the dirty section. It will be cleaned after it rolls.',
+          active: ['act', 'untouched'],
+          edges: ['act-unt'],
+        },
+      ],
+    },
+    {
+      title: 'What a consumer reads afterwards',
+      path: 'consumer from the beginning → first record at offset 17900 ✓ → 100 cleaned + 2,000 active = 2,100 records',
+      summary: 'Offsets never change; the log simply has gaps.',
+      steps: [
+        {
+          title: 'Reading from the beginning',
+          note: 'kafka-console-consumer --from-beginning printed 2,100 records. The first was "Offset:17900 sku-0 {"n":17900 …}", then sku-1 at 17901 … sku-99 at 17999, then offset 18000 sku-0. kafka-get-offsets --time -2 still said 0: the log start offset does not move, offsets 0–17899 simply have no records.',
+          code: 'kafka-console-consumer.sh --topic stock-levels --from-beginning --formatter-property print.offset=true --formatter-property print.key=true | wc -l     # 2100',
+          active: ['reader', 'act', 'kept'],
+          edges: ['r-act'],
+        },
+      ],
+    },
+  ]}
+/>
+
+## Settings that decide when it runs
+
+| Setting | Lab value | Effect measured |
+|---|---|---|
+| `min.cleanable.dirty.ratio` | 0.01 (default 0.5) | 181 dirty bytes vs 20,977 clean = 0.86%: not cleaned until the ratio was lowered to 0.001 |
+| `segment.bytes` / `segment.ms` | 1 MB / 10 s | Only closed segments are cleaned; a large active segment keeps every update |
+| `log.cleaner.backoff.ms` | 15,000 ms | The pass started about 47 s after the write |
+| `min.compaction.lag.ms` | 0 | Records could be compacted as soon as their segment closed |
+| `max.compaction.lag.ms` | unlimited | Set it to force compaction within a time even when the dirty ratio is low |
+
+With the default ratio of 0.5, a topic is cleaned only when half of it is dirty, so up to half the disk can hold superseded values. That is the trade: cleaning more often costs more I/O (the cleaner rereads and rewrites the whole partition).
+
+<Pitfall>
+Compaction is **eventual**. At any moment a compacted topic can hold many old values per key: everything in the active segment, everything written since the last pass, and everything below the dirty ratio. Consumers must not assume one record per key; they must process records in order and let the last one win. And a record without a key cannot be compacted at all: a null-key send to `stock-levels` failed with `KafkaJSProtocolError: Broker: Broker failed to validate record`.
+</Pitfall>
+
+## Real-world scenario: stock levels across three marketplaces
+
+A brand syncs stock for 40,000 SKUs to Shopee, Lazada and TikTok Shop. Every stock change is a record keyed by SKU in `stock-levels`. A new marketplace connector, or one recovering from a crash, needs the **current** stock of every SKU, not the history of every change. With `cleanup.policy=compact` it reads the topic from the beginning and ends up with one value per SKU (plus recent duplicates), instead of replaying months of changes. Kafka Streams and ksqlDB use the same idea for their changelog topics, and Kafka's own `__consumer_offsets` is compacted: only the latest committed offset per group and partition matters.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | The other cleanup policy, deleting whole segments by age or size |
+| Concept 3 | Deleting a key entirely with a tombstone |
+| [Session 3 lab](/blogs/message-queues/kafka/session-3-consumers-and-groups/lab) | `__consumer_offsets`, a compacted topic you already use |
+
+## Key takeaways
+
+1. `cleanup.policy=compact` keeps at least the newest record per key; the cleaner removes older ones from closed segments.
+2. 18,000 records in four closed segments became 100 (99.4%) in 0.2 s.
+3. Offsets never change: the cleaned topic started at offset 17900 with gaps.
+4. The active segment is never cleaned, so readers still see many values per key.
+5. Cleaning waits for `min.cleanable.dirty.ratio`; a tiny dirty section can sit uncleaned indefinitely.
+
+## Check questions
+
+1. Why did segments 0, 4500 and 9000 end up empty while segment 13500 kept 21,351 bytes?
+2. A reader from the beginning got 2,100 records for 100 keys. Where did the extra 2,000 come from?
+3. Why does the log start offset stay 0 although offsets 0–17899 have no records?
+4. Why was the 181-byte segment of tombstones not cleaned at a ratio of 0.01?
+5. Can a compacted topic hold records without a key? Why not?
+6. When would you use `cleanup.policy=compact,delete`?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-5-retention-and-compaction/concept-2-log-compaction/answers">Worked answers to Q1–Q6</DeepDive>
