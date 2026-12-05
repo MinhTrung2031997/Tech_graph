@@ -1,0 +1,316 @@
+---
+title: "Lab and session quiz: Operating RabbitMQ"
+description: "On the three-node lab cluster: partition one node with iptables and watch both sides, raise memory and disk alarms and see every publisher blocked, catch credit flow, test vhost permissions and limits error by error, read the three Prometheus endpoints, run the quorum-critical check, drain and rebalance, and finish with a fan-out failure drill that kills the node leading every queue."
+type: "how-to"
+tags: ["rabbitmq", "operations", "network-partition", "alarms", "permissions", "monitoring", "failure-drill", "lab"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/partitions"
+  - "https://www.rabbitmq.com/docs/alarms"
+  - "https://www.rabbitmq.com/docs/access-control"
+  - "https://www.rabbitmq.com/docs/prometheus"
+  - "https://www.rabbitmq.com/docs/upgrade#maintenance-mode"
+---
+
+<Tldr>
+This session uses the **three-node cluster** from the [Session 4 lab](/blogs/message-queues/rabbitmq/session-4-queue-types/lab): `bash rabbit-cluster.sh rc 30000` gives `rc-r1`, `rc-r2`, `rc-r3` with AMQP on `localhost:30172`, `30272`, `30372`, management on `30173` and Prometheus metrics on `30192` (node r1). The scripts use the helper module `rmq.mjs` printed in that lab (it reads `PREFIX` and `PORT_BASE`, defaults `rc` and `30000`). Exercise 1 also needs `partition.sh` below and the small `alpine:3.20` image, pulled on first use. Some exercises stop, kill or partition nodes: run them in order and check that all three nodes are running before each one (`docker exec rc-r1 rabbitmqctl cluster_status`).
+</Tldr>
+
+## Setup: the partition script
+
+Save as `partition.sh`. It runs `iptables` inside one node's network namespace, dropping traffic to and from the other two nodes only, so clients on your machine can still reach the cut-off node.
+
+```bash
+#!/bin/bash
+# Cut one node off from the other cluster members (clients on the host can still reach it).
+# Usage: partition.sh <prefix> <node> on|off      e.g. partition.sh rc r3 on
+P=$1; N=$2; MODE=$3
+PEERS=$(for i in 1 2 3; do [ "r$i" != "$N" ] && docker inspect -f '{{(index .NetworkSettings.Networks "'$P'-net").IPAddress}}' $P-r$i; done)
+if [ "$MODE" = on ]; then CMD=$(for ip in $PEERS; do echo -n "iptables -A INPUT -s $ip -j DROP; iptables -A OUTPUT -d $ip -j DROP; "; done)
+else CMD="iptables -F INPUT; iptables -F OUTPUT; "; fi
+docker run --rm --net container:$P-$N --cap-add NET_ADMIN alpine:3.20 sh -c "apk add -q iptables >/dev/null 2>&1 && $CMD iptables -S | grep -c DROP; true"
+```
+
+It prints the number of DROP rules: 4 after `on`, 0 after `off`. If a script is interrupted while the partition is on, run `bash partition.sh rc r3 off` by hand.
+
+## Exercise 1: a network partition (Concept 1)
+
+**Predict:** r3 leads `notify.email` and is cut off. How long does a publisher on r1 wait for a confirm? What happens to a publisher on r3 and to an exchange declared through r3?
+
+```js
+// ex1-partition.mjs: cut r3 (leader of notify.email) off for 64 s while publishers on r1 and r3 keep publishing.
+import { execSync } from 'node:child_process';
+import { URL, connect, now, sleep, payload, node, PREFIX } from './rmq.mjs';
+const status = () => execSync(`docker exec ${node('r1')} rabbitmq-queues quorum_status notify.email --formatter json`).toString()
+  .match(/"Node Name":"[^"]+","Raft State":"[^"]+"/g).join(' ');
+const a = await connect(URL.r3); const ac = await a.createChannel();
+await ac.deleteQueue('notify.email').catch(() => {});
+await ac.assertQueue('notify.email', { durable: true, arguments: { 'x-queue-type': 'quorum' } });   // leader: r3
+await a.close();
+console.log('before:', status());
+const t0 = now(); const log = (s) => console.log(`+${Math.round(now() - t0)} ms ${s}`);
+async function publisher(name, url, ms) {
+  const c = await connect(url); const ch = await c.createConfirmChannel(); ch.on('error', (e) => log(`${name}: ${e.message}`));
+  let ok = 0, last = now(), maxGap = 0, gapStart = 0, i = 0;
+  while (now() - t0 < ms) {
+    const r = await Promise.race([new Promise((res) => ch.publish('', 'notify.email', payload(i++), { persistent: true }, (e) => res(e ? 'nack' : 'ack'))),
+                                  sleep(30000).then(() => 'no confirm in 30 s')]);
+    const t = now(); if (r === 'ack') ok++; else log(`${name}: ${r}`);
+    if (t - last > maxGap) { maxGap = t - last; gapStart = last - t0; } last = t;
+  }
+  log(`${name}: ${ok} confirmed, longest wait ${Math.round(maxGap)} ms from +${Math.round(gapStart)} ms`);
+  c.close().catch(() => {});
+}
+setTimeout(() => { execSync(`bash partition.sh ${PREFIX} r3 on`); log('partition ON'); }, 3000);
+setTimeout(async () => {
+  log('during: ' + status());
+  const c = await connect(URL.r3); const ch = await c.createChannel(); ch.on('error', () => {}); const t = now();
+  const r = await Promise.race([ch.assertExchange('order.events.test', 'topic', { durable: true }).then(() => 'ok'), sleep(30000).then(() => 'no reply')]);
+  log(`declare exchange via r3: ${r} after ${Math.round(now() - t)} ms`); c.close().catch(() => {});
+}, 25000);
+setTimeout(() => { execSync(`bash partition.sh ${PREFIX} r3 off`); log('partition OFF'); }, 70000);
+await Promise.all([publisher('pub@r1', URL.r1, 90000), publisher('pub@r3', URL.r3, 90000)]);
+await sleep(5000);
+console.log('after:', status());
+console.log(execSync(`docker exec ${node('r1')} rabbitmqctl list_queues name messages -q`).toString().split('\n').filter((l) => l.startsWith('notify.email')).join(''));
+process.exit(0);
+```
+
+```bash
+node ex1-partition.mjs
+docker logs rc-r3 2>&1 | grep -E "net_tick_timeout|abdicates|term mismatch" | tail -5
+```
+
+Lab: during the split r1 became leader and r3 showed `unknown`; pub@r1 waited at most 5,015 ms, then made 10,387 confirms in 90 s; pub@r3 logged `no confirm in 30 s` three times; the exchange declare through r3 got `no reply` after 30,027 ms; r3 logged `net_tick_timeout` for its peers about 68 s after the split, then `abdicates term: 1!` and `term mismatch … resend from 443` after the heal. The queue held 10,620 messages: the 10,387 + 233 confirmed ones. A second run: r2 became leader, pub@r1 waited at most 6,148 ms and made 40,775 confirms, pub@r3 timed out twice and then recovered after the heal (8,001 confirms), and the queue held 48,778 messages: 2 more than confirmed, the two timed-out publishes. Try a declare through r1 during a split as well: in the lab it succeeded in 35 ms.
+
+## Exercise 2: alarms and credit flow (Concept 2)
+
+**Predict:** a memory alarm on r1. Which publishers are blocked: only r1's, or r2's too? Is the consumer on r3 blocked?
+
+```js
+// ex2-alarm.mjs: raise a memory or disk alarm on r1 for 8 s. Usage: node ex2-alarm.mjs memory|disk
+import { execSync } from 'node:child_process';
+import { URL, connect, now, sleep, payload, node } from './rmq.mjs';
+const KIND = process.argv[2] || 'memory', R1 = node('r1');
+const a = await connect(URL.r1); const ac = await a.createChannel();
+await ac.deleteQueue('alarm.q').catch(() => {}); await ac.assertQueue('alarm.q', { durable: true, arguments: { 'x-queue-type': 'quorum' } });
+for (let i = 0; i < 20000; i++) ac.sendToQueue('alarm.q', payload(i), { persistent: true });   // a backlog that outlasts the alarm
+await ac.waitForConfirms?.(); await sleep(3000); await a.close();
+const t0 = now(); const log = (s) => console.log(`+${Math.round(now() - t0)} ms ${s}`);
+let alarmOn = false;
+async function publisher(name, url) {
+  const c = await connect(url);
+  c.on('blocked', (r) => log(`${name}: connection.blocked (${r})`)); c.on('unblocked', () => log(`${name}: connection.unblocked`));
+  const ch = await c.createConfirmChannel(); let ok = 0, last = now(), maxGap = 0, i = 0;
+  while (now() - t0 < 20000) {
+    await new Promise((res) => ch.publish('', 'alarm.q', payload(i++), { persistent: true }, res)); ok++;
+    const t = now(); maxGap = Math.max(maxGap, t - last); last = t; await sleep(5);
+  }
+  log(`${name}: ${ok} confirmed, longest stall ${Math.round(maxGap)} ms`); await c.close();
+}
+async function consumer() {
+  const c = await connect(URL.r3); const ch = await c.createChannel(); await ch.prefetch(10); let n = 0, during = 0;
+  await ch.consume('alarm.q', (m) => { n++; if (alarmOn) during++; setTimeout(() => ch.ack(m), 3); });
+  await sleep(20000); log(`consumer@r3: ${n} consumed, ${during} while the alarm was on`); await c.close();
+}
+setTimeout(() => {
+  execSync(KIND === 'memory' ? `docker exec ${R1} rabbitmqctl set_vm_memory_high_watermark absolute 50MB` : `docker exec ${R1} rabbitmqctl set_disk_free_limit 1000GB`);
+  alarmOn = true; log(`${KIND} alarm raised on r1`);
+}, 4000);
+setTimeout(() => {
+  execSync(KIND === 'memory' ? `docker exec ${R1} rabbitmqctl set_vm_memory_high_watermark 0.6` : `docker exec ${R1} rabbitmqctl set_disk_free_limit 50MB`);
+  alarmOn = false; log(`${KIND} alarm cleared`);
+}, 12000);
+await Promise.all([publisher('pub@r1', URL.r1), publisher('pub@r2', URL.r2), consumer()]);
+```
+
+```bash
+node ex2-alarm.mjs memory
+node ex2-alarm.mjs disk
+```
+
+Lab, memory: `pub@r2: connection.blocked (low on memory)` at +6,087 ms and pub@r1 at +6,092 ms, unblocked at +13,653 ms, longest stalls 7,573 and 7,575 ms; the consumer on r3 consumed 1,845 messages while the alarm was on (with 3,000 preloaded). With this script's 20,000-message backlog, a second run: both publishers blocked at the same millisecond, stalls of 8,238 and 8,237 ms, and 8,012 messages consumed during the alarm. Disk: blocked with `low on disk`, longest stall 8,499 ms. While the alarm is on, `docker exec rc-r2 rabbitmqctl cluster_status` lists it under Alarms.
+
+Credit flow needs no alarm, only a publisher faster than its queue:
+
+```js
+// ex2-flow.mjs: publish without confirms as fast as possible; sample the connection state.
+import { execSync } from 'node:child_process';
+import { URL, connect, sleep, payload, node } from './rmq.mjs';
+const c = await connect(URL.r1); const ch = await c.createChannel();
+await ch.deleteQueue('flow.q').catch(() => {}); await ch.assertQueue('flow.q', { durable: true, arguments: { 'x-queue-type': 'quorum' } });
+let stop = false, sent = 0;
+(async () => { while (!stop) { if (!ch.sendToQueue('flow.q', payload(sent), { persistent: true })) await new Promise((r) => ch.once('drain', r));
+  sent++; if (sent % 500 === 0) await new Promise((r) => setImmediate(r)); } })();
+const states = {};
+for (let i = 0; i < 10; i++) { await sleep(700);
+  for (const s of execSync(`docker exec ${node('r1')} rabbitmqctl list_connections state -q`).toString().trim().split('\n')) states[s] = (states[s] || 0) + 1; }
+stop = true; console.log('samples:', states, 'sent', sent);
+await sleep(500); await ch.deleteQueue('flow.q'); await c.close();
+```
+
+Lab: `flow` in 9 of 10 samples (plus one `running`; the `state` entry is the column header), 150,513 messages sent.
+
+## Exercise 3: vhosts, permissions and limits (Concept 3)
+
+```bash
+docker exec rc-r1 rabbitmqctl add_vhost shop-vn
+docker exec rc-r1 rabbitmqctl add_user erp-sync erp-pass
+docker exec rc-r1 rabbitmqctl set_permissions -p shop-vn erp-sync '^erp\..*' '^(order\.events|erp\..*)$' '^(erp\..*|order\.events)$'
+docker exec rc-r1 rabbitmqctl set_vhost_limits -p shop-vn '{"max-queues": 3, "max-connections": 50}'
+docker exec rc-r1 rabbitmqctl add_user analytics an-pass
+docker exec rc-r1 rabbitmqctl set_user_limits analytics '{"max-connections": 1}'
+docker exec rc-r1 rabbitmqctl set_permissions -p shop-vn analytics '' '' '^order\..*'
+docker exec rc-r1 rabbitmqctl set_permissions -p shop-vn guest '.*' '.*' '.*'
+```
+
+**Predict** each line's result before running it.
+
+```js
+// ex3-perms.mjs: every allowed and refused operation, with the exact error text.
+import amqp from 'amqplib';
+const H = `localhost:${Number(process.env.PORT_BASE ?? 30000) + 172}`;
+async function tryOp(label, url, f) {
+  let c;
+  try { c = await amqp.connect(url); c.on('error', () => {}); const ch = await c.createConfirmChannel(); ch.on('error', () => {}); await f(ch); console.log(`${label}: OK`); }
+  catch (e) { console.log(`${label}: ${e.message.replace(/^Operation failed: /, '')}`); }
+  try { await c?.close(); } catch {}
+}
+const guest = `amqp://guest:guest@${H}/shop-vn`, erp = `amqp://erp-sync:erp-pass@${H}/shop-vn`;
+const confirm = (ch, ex, key) => new Promise((res, rej) => ch.publish(ex, key, Buffer.from('{}'), {}, (e) => (e ? rej(e) : res())));
+await tryOp('guest sets up order.events and order.audit', guest, async (ch) => {
+  await ch.assertExchange('order.events', 'topic', { durable: true });
+  await ch.assertQueue('order.audit', { arguments: { 'x-queue-type': 'quorum' } }); await ch.bindQueue('order.audit', 'order.events', '#'); });
+await tryOp('erp-sync opens vhost /', `amqp://erp-sync:erp-pass@${H}/`, async () => {});
+await tryOp('erp-sync with a wrong password', `amqp://erp-sync:nope@${H}/shop-vn`, async () => {});
+await tryOp('erp-sync declares erp.orders', erp, (ch) => ch.assertQueue('erp.orders', { durable: true, arguments: { 'x-queue-type': 'quorum' } }));
+await tryOp('erp-sync declares billing.tmp', erp, (ch) => ch.assertQueue('billing.tmp', { durable: true }));
+await tryOp('erp-sync binds erp.orders to order.events', erp, (ch) => ch.bindQueue('erp.orders', 'order.events', 'order.*.paid'));
+await tryOp('erp-sync publishes to order.events', erp, (ch) => confirm(ch, 'order.events', 'order.vn.paid'));
+await tryOp('erp-sync publishes to amq.topic', erp, (ch) => confirm(ch, 'amq.topic', 'x'));
+await tryOp('erp-sync consumes order.audit', erp, (ch) => ch.consume('order.audit', () => {}));
+await tryOp('guest declares a 3rd queue (erp.dlq)', guest, (ch) => ch.assertQueue('erp.dlq', { durable: true }));
+await tryOp('guest declares a 4th queue (erp.extra)', guest, (ch) => ch.assertQueue('erp.extra', { durable: true }));
+const first = await amqp.connect(`amqp://analytics:an-pass@${H}/shop-vn`);
+await tryOp('analytics opens a 2nd connection', `amqp://analytics:an-pass@${H}/shop-vn`, async () => {});
+await first.close();
+```
+
+```bash
+node ex3-perms.mjs
+docker logs rc-r1 2>&1 | grep -E "refused|limit" | tail -6     # the server-side reasons
+```
+
+Lab: the setup, `erp.orders`, the bind, the publish to `order.events` and `erp.dlq` were OK. Refused: vhost `/` (`access to vhost '/' refused for user 'erp-sync'` in the log), the wrong password (`ACCESS_REFUSED - Login was refused using authentication mechanism PLAIN`), `billing.tmp` (`configure access to queue 'billing.tmp' in vhost 'shop-vn' refused`), `amq.topic` (channel closed; log: `write access to exchange 'amq.topic' … refused`), `order.audit` (`read access to queue 'order.audit' … refused`), `erp.extra` (`406 … queue limit in vhost 'shop-vn' (3) is reached`) and the second analytics connection (log: `user connection limit (1) is reached`).
+
+## Exercise 4: metrics, health checks, maintenance (Concept 4)
+
+```bash
+# Three Prometheus endpoints on node r1
+curl -s localhost:30192/metrics | grep -E "^rabbitmq_(queue_messages_ready|queues|connections) "
+curl -s localhost:30192/metrics/per-object | grep "^rabbitmq_queue_messages_ready.vhost"
+curl -s "localhost:30192/metrics/detailed?vhost=shop-vn&family=queue_coarse_metrics" | grep -v "^#"
+curl -s localhost:30192/metrics | wc -l; curl -s localhost:30192/metrics/per-object | wc -l
+# The management API for one queue
+curl -s -u guest:guest localhost:30173/api/queues/shop-vn/erp.orders | python3 -m json.tool | grep -E '"(leader|messages_ready|consumers|delivery_limit)"'
+# Health checks
+docker exec rc-r1 rabbitmq-diagnostics check_local_alarms
+docker exec rc-r1 rabbitmq-diagnostics check_port_connectivity
+docker exec rc-r1 rabbitmq-diagnostics check_if_node_is_quorum_critical; echo "exit $?"
+docker stop rc-r2
+docker exec rc-r1 rabbitmq-diagnostics check_if_node_is_quorum_critical; echo "exit $?"
+docker start rc-r2
+# Drain, revive, rebalance
+docker exec rc-r1 rabbitmq-upgrade drain
+docker exec rc-r2 rabbitmqctl cluster_status | grep -A4 "Maintenance status"
+docker exec rc-r1 rabbitmq-upgrade revive
+docker exec rc-r1 rabbitmq-queues rebalance quorum
+```
+
+Lab: `/metrics` gave `rabbitmq_queue_messages_ready 227758` with no queue label (2,619 lines); per-object gave one line per queue, for example `notify.email` 10,620 (2,904 lines); the quorum-critical check reported `no queues/streams with minimum quorum` (exit 0) and, with r2 stopped, five queues that `will become unavailable if node rabbit@…-r1 stops` (exit 69); after revive, rebalance put 3 quorum leaders on each node.
+
+## Exercise 5: the fan-out failure drill (Concept 5)
+
+**Predict:** the node that leads every queue dies 3 s into publishing 20,000 events. How many publishes are nacked, and how many events does each queue hold afterwards?
+
+```js
+// ex5-fanout.mjs: order-status fan-out; kill r1 (leader of every queue) after 3 s; count per queue.
+import { execSync } from 'node:child_process';
+import { URL, connect, now, sleep, node } from './rmq.mjs';
+const a = await connect(URL.r1); const ac = await a.createChannel();       // declared through r1: every leader on r1
+await ac.assertExchange('order.events', 'topic', { durable: true });
+await ac.assertExchange('notify.dlx', 'fanout', { durable: true });
+const qs = {
+  'notify.email': [{ 'x-queue-type': 'quorum', 'x-dead-letter-exchange': 'notify.dlx' }, ['order.*.paid', 'order.*.shipped']],
+  'notify.push': [{ 'x-queue-type': 'quorum', 'x-max-length': 50000 }, ['order.#']],
+  'erp.sync': [{ 'x-queue-type': 'quorum', 'x-single-active-consumer': true }, ['order.*.paid', 'order.*.cancelled']],
+  'analytics.orders': [{ 'x-queue-type': 'stream', 'x-max-age': '7D' }, ['order.#']],
+  'notify.parking': [{ 'x-queue-type': 'quorum' }, []],
+};
+for (const [q, [args, keys]] of Object.entries(qs)) {
+  await ac.deleteQueue(q).catch(() => {}); await ac.assertQueue(q, { durable: true, arguments: args });
+  for (const k of keys) await ac.bindQueue(q, 'order.events', k);
+}
+await ac.bindQueue('notify.parking', 'notify.dlx', ''); await a.close();
+const statuses = ['created', 'paid', 'shipped', 'delivered', 'cancelled'], countries = ['vn', 'th'];
+const N = 20000, keyOf = (i) => `order.${countries[i % 2]}.${statuses[i % 5]}`;
+const c = await connect(URL.r2); const ch = await c.createConfirmChannel(); ch.on('error', (e) => console.log('channel error', e.message));
+const t0 = now(); let inflight = 0, confirmed = 0, maxGap = 0, last = now(); const failed = [];
+setTimeout(() => { execSync(`docker kill ${node('r1')}`); console.log(`+${Math.round(now() - t0)} ms killed r1`); }, 3000);
+for (let i = 0; i < N; i++) {
+  while (inflight >= 100) await sleep(1);
+  inflight++;
+  ch.publish('order.events', keyOf(i), Buffer.from(JSON.stringify({ order_id: `SHP-${i}`, status: statuses[i % 5] })), { persistent: true, messageId: String(i) }, (e) => {
+    inflight--; const t = now(); maxGap = Math.max(maxGap, t - last); last = t; if (e) failed.push(i); else confirmed++;
+  });
+  if (i % 100 === 0) await sleep(40);                                       // about 2,500 events per second
+}
+while (inflight > 0) await sleep(10);
+console.log(`+${Math.round(now() - t0)} ms confirmed ${confirmed}, nacked ${failed.length}, longest gap ${Math.round(maxGap)} ms`);
+for (const i of failed) await new Promise((r) => ch.publish('order.events', keyOf(i), Buffer.from('{}'), { persistent: true, messageId: String(i) }, r));
+await sleep(10000);                                                       // queue statistics lag after a failover
+console.log(execSync(`docker exec ${node('r2')} rabbitmqctl list_queues name messages leader -q`).toString().split('\n').filter((l) => /notify|erp|analytics/.test(l)).join('\n'));
+await c.close();
+```
+
+```js
+// ex5-count.mjs: read the analytics stream from the first offset and count distinct message ids.
+import { URL, connect, sleep, now } from './rmq.mjs';
+const c = await connect(URL.r3); const ch = await c.createChannel(); await ch.prefetch(2000);
+const ids = new Set(); let n = 0, lastAt = now(), lastOffset;
+await ch.consume('analytics.orders', (m) => { n++; ids.add(m.properties.messageId); lastOffset = m.properties.headers['x-stream-offset']; lastAt = now(); ch.ack(m); },
+  { arguments: { 'x-stream-offset': 'first' } });
+while (now() - lastAt < 2000) await sleep(100);
+console.log(`read ${n} messages, ${ids.size} distinct ids, last offset ${lastOffset}`); await c.close();
+```
+
+```bash
+node ex5-fanout.mjs
+docker start rc-r1
+node ex5-count.mjs
+```
+
+Lab: killed r1 at +3,002 ms; 20,000 confirmed, 0 nacked, longest gap 1,279 ms; `notify.email` 8,000, `notify.push` 20,000, `erp.sync` 8,000, `notify.parking` 0; leaders afterwards on r2 (four) and r3 (`notify.email`). `analytics.orders` showed 18,901 in `list_queues` right after the run; `ex5-count.mjs` read 20,000 messages, 20,000 distinct ids, last offset 19,999. A second run: r1 killed at +3,902 ms, 20,000 confirmed, 0 nacked, longest gap 916 ms; `list_queues` one second after the run showed 7,080 / 18,701 / 7,040 for email, push and ERP, and exactly 8,000 / 20,000 / 8,000 eight seconds later. Statistics lag behind a failover: count by reading, or wait.
+
+## Reset
+
+```bash
+bash partition.sh rc r3 off     # only if a partition script was interrupted
+docker exec rc-r1 rabbitmqctl set_vm_memory_high_watermark 0.6
+docker exec rc-r1 rabbitmqctl set_disk_free_limit 50MB
+docker rm -f rc-r1 rc-r2 rc-r3
+docker network rm rc-net
+```
+
+## Session quiz
+
+1. During the partition, which side kept confirming publishes, how long was the longest wait there, and what did a publisher on the other side see?
+2. Why did r3 need about 68 s to declare its peers down, while the quorum queue moved its leader within about 5 s?
+3. After the heal, the queue held 10,620 messages in one run and 48,778 (for 48,776 confirms) in another. Explain both counts and what a publisher must do with messages that never got a confirm.
+4. A memory alarm on r1 blocked a publisher on r2. Why, and why did the consumer on r3 keep going?
+5. Which permission does each of these need: declaring `erp.orders`, publishing to `order.events`, consuming `order.audit`, binding `erp.orders` to `order.events`? Which of them were refused for `erp-sync`?
+6. What is the difference between `/metrics`, `/metrics/per-object` and `/metrics/detailed`, and which would you use to alert on one queue's depth?
+7. What does exit code 69 from `check_if_node_is_quorum_critical` tell a restart script, and when did the lab see it?
+8. In the fan-out drill, why was every queue's count exactly right although the node leading all of them died, and why did the stream first show 18,901?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/rabbitmq/session-6-capstone-operations/lab/answers">Answers to the session quiz</DeepDive>
