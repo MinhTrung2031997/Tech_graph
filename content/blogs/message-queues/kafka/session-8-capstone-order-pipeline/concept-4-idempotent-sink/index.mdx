@@ -1,0 +1,199 @@
+---
+title: "Concept 4: An idempotent sink, and the runbook"
+description: "A consumer that crashes processes again everything after its last committed offset. Measured: with auto-commit every 5 s, a consumer killed after 600 of 1,000 order events had committed only offset 309, so the restart processed offsets 309 to 599 a second time: 291 duplicates. A plain INSERT table ended with 1,291 rows for 1,000 events; an upsert keyed by order_id that only accepts a higher version ended with exactly 500 orders, all in their final status. The session closes with a runbook built from the measured failure modes."
+type: "concept"
+tags: ["kafka", "idempotency", "at-least-once", "upsert", "runbook"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#semantics"
+  - "https://kafka.apache.org/documentation/#consumerconfigs_auto.commit.interval.ms"
+  - "https://www.sqlite.org/lang_upsert.html"
+---
+
+<Tldr>
+Kafka consumers are **at least once**: after a crash, a consumer resumes from the last **committed** offset, and everything it processed after that is processed again. The lab used 1,000 events: 500 orders, each with a `created` (version 1) and a `paid` (version 2) event. With the client's default auto-commit every 5 s, a consumer killed after 600 events had committed only offset **309**, so the restart processed offsets 309–599 a second time: **291 duplicates**. The sink wrote every delivery two ways. A plain INSERT table ended with **1,291 rows** for 1,000 events. An **upsert keyed by `order_id` that only applies a higher version** ended with exactly **500** rows, all `paid`. Idempotency is a property of the sink, not of Kafka. Concept 4 closes the session with a runbook built from the measured failure modes.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| At least once | Every event is processed one or more times; duplicates come from crashes and rebalances |
+| Auto-commit | The client commits the current position every `auto.commit.interval.ms` (5,000 ms default) |
+| Replay window | Events processed after the last commit; reprocessed after a crash (291 here) |
+| Idempotent sink | Writing the same event twice leaves the same state as writing it once |
+| Version guard | `WHERE excluded.version > orders.version`: an older or repeated event never overwrites a newer state |
+| **✓ / ✗** | State correct after replay / duplicate rows or wrong state |
+
+The sink table and its upsert, as used in the lab (SQLite syntax; PostgreSQL's is the same):
+
+```sql
+CREATE TABLE orders (order_id TEXT PRIMARY KEY, status TEXT, version INT);
+
+INSERT INTO orders VALUES (?, ?, ?)
+ON CONFLICT(order_id) DO UPDATE SET status = excluded.status, version = excluded.version
+WHERE excluded.version > orders.version;     -- a replayed or late event changes nothing
+```
+
+<Flow
+  title="A crash, a restart, and two sinks"
+  height={380}
+  nodes={[
+    { id: 'committed', label: 'Committed offset', sub: '0', x: 250, y: 30, w: 160 },
+    { id: 'plain', label: 'order_events', sub: 'plain INSERT', x: 470, y: 90, w: 150 },
+    { id: 'plainRes', label: '✗ Duplicates', sub: '0 rows', x: 650, y: 90, w: 130 },
+    { id: 'part', label: 'sink-orders · p0', sub: '1,000 events', x: 20, y: 160, w: 170 },
+    { id: 'cons', label: 'Sink consumer', sub: 'auto-commit 5 s', x: 250, y: 160, w: 160 },
+    { id: 'upsert', label: 'orders', sub: 'upsert by version', x: 470, y: 240, w: 150 },
+    { id: 'upsertRes', label: '✓ 1 row/order', sub: '0 rows', x: 650, y: 240, w: 130 },
+    { id: 'crash', label: '✗ Crash', sub: 'process.exit(1)', x: 250, y: 300, w: 160 },
+  ]}
+  edges={[
+    { id: 'part-cons', from: 'part', to: 'cons' },
+    { id: 'cons-committed', from: 'cons', to: 'committed' },
+    { id: 'cons-crash', from: 'cons', to: 'crash' },
+    { id: 'cons-plain', from: 'cons', to: 'plain' },
+    { id: 'cons-upsert', from: 'cons', to: 'upsert' },
+    { id: 'plain-res', from: 'plain', to: 'plainRes' },
+    { id: 'upsert-res', from: 'upsert', to: 'upsertRes' },
+  ]}
+  cases={[
+    {
+      title: 'Run 1: crash after 600 events',
+      path: 'offsets 0–599 ✓ written to both tables → auto-commit reached 309 → ✗ crash, no final commit',
+      summary: 'The consumer is ahead of its committed offset when it dies.',
+      steps: [
+        {
+          title: 'Write every event twice',
+          note: 'For each event the consumer inserted a row into order_events and upserted orders, then waited 10 ms (the rest of a real handler). The first order\'s "paid" event comes about 50 orders after its "created".',
+          active: ['part', 'cons', 'plain', 'upsert'],
+          edges: ['part-cons', 'cons-plain', 'cons-upsert'],
+        },
+        {
+          title: 'Auto-commit runs every 5 s',
+          note: 'The client committed its position in the background every 5 s. The last commit before the crash recorded offset 309.',
+          active: ['cons', 'committed'],
+          edges: ['cons-committed'],
+          subs: { committed: '309' },
+        },
+        {
+          title: 'Killed after offset 599',
+          note: 'After the 600th event the process exited at once (process.exit(1)): no graceful shutdown, no final commit. At that moment: order_events 600 rows; orders 325 rows (275 paid, 50 created).',
+          active: ['cons', 'crash', 'plainRes', 'upsertRes'],
+          edges: ['cons-crash', 'plain-res', 'upsert-res'],
+          subs: { plainRes: '600 rows', upsertRes: '325 rows' },
+        },
+      ],
+    },
+    {
+      title: 'Run 2: restart from offset 309',
+      path: 'group resumes at 309 → offsets 309–599 ✗ processed again (291) → order_events +291 duplicate rows · orders ✓ unchanged by replays',
+      summary: 'The replay window is everything between the last commit and the crash.',
+      subs: { committed: '309', plainRes: '600 rows', upsertRes: '325 rows' },
+      steps: [
+        {
+          title: 'Resume from the committed offset',
+          note: 'A new consumer in the same group started at offset 309, the last committed position, and processed 691 events (309–999).',
+          active: ['committed', 'cons', 'part'],
+          edges: ['part-cons', 'cons-committed'],
+        },
+        {
+          title: '291 events a second time',
+          note: 'Offsets 309–599 had already been written before the crash. The plain INSERT added them again: 291 duplicate rows.',
+          active: ['cons', 'plain', 'plainRes'],
+          edges: ['cons-plain', 'plain-res'],
+          subs: { plainRes: '291 duplicate rows' },
+        },
+        {
+          title: 'The version guard absorbs them',
+          note: 'A replayed "created" (version 1) for an order already "paid" (version 2) fails the WHERE excluded.version > orders.version test: no change. A replayed "paid" over "paid" (2 > 2 is false): no change.',
+          active: ['cons', 'upsert', 'upsertRes'],
+          edges: ['cons-upsert', 'upsert-res'],
+          subs: { upsertRes: 'replays: no change' },
+        },
+      ],
+    },
+    {
+      title: 'Result after both runs',
+      path: 'order_events ✗ 1,291 rows for 1,000 events · orders ✓ 500 rows, all paid · committed offset 1,000',
+      summary: 'Same events, same crash: one sink is wrong, the other is exactly right.',
+      steps: [
+        {
+          title: 'Plain INSERT',
+          note: 'order_events: 1,291 rows, of which 1,000 distinct (order, status) pairs. Any report counting "paid events" from this table over-counts by 291.',
+          active: ['plain', 'plainRes'],
+          edges: ['plain-res'],
+          subs: { plainRes: '1,291 rows' },
+        },
+        {
+          title: 'Upsert with version',
+          note: 'orders: 500 rows, 500 paid, 0 created. Committed offset 1,000. The crash left no trace in the state.',
+          active: ['upsert', 'upsertRes', 'committed'],
+          edges: ['upsert-res'],
+          subs: { upsertRes: '500 rows, all paid', committed: '1,000' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Making a sink idempotent
+
+| Sink | Idempotent form |
+|---|---|
+| Current state (orders, stock) | Upsert by entity key with a version or event timestamp guard |
+| Event history (audit log) | Unique constraint on `(topic, partition, offset)` or an event id; `ON CONFLICT DO NOTHING` |
+| Counters, totals | Derive from the deduplicated history, not `count = count + 1` per event |
+| External API call | Idempotency key = event id or order id, if the API supports it; otherwise a "done" table checked first |
+| E-mail, push | A "sent" table keyed by (order, template), inserted before sending |
+
+Smaller replay windows help, but do not replace idempotency. Committing after every event (or per batch, after the database commit) shrinks the window from up to 5 s of events to one event or one batch. A crash between the database write and the offset commit still replays that event.
+
+<Pitfall>
+"Exactly once" in Kafka (Session 6) covers Kafka-to-Kafka pipelines: offsets and output records committed in one transaction. It does not cover a write to your database or a call to a marketplace API. For those, the at-least-once replay measured here is the normal case, and the sink must make it harmless.
+</Pitfall>
+
+## The runbook
+
+Every row comes from a failure measured in this session or in Session 7.
+
+| Symptom | Likely cause | Check | Action |
+|---|---|---|---|
+| Time lag rising, all partitions | Output below input | Rates in/out per minute; per-consumer rate | Batch the sink (28× here); add consumers up to the partition count |
+| Lag on one partition only | Hot key | Lag and log-end per partition | Re-key by a finer key (order instead of shop), or salt the hot key |
+| One partition stuck, offset not moving | Poison event retried in place | Consumer logs for the same offset repeating | Route failures to a retry topic and DLQ |
+| Lag "-" on some partitions | No committed offset yet | `kafka-consumer-groups --describe` | Count as full backlog; check the consumer reaches them |
+| Throughput dips every few minutes | Rebalances | Rebalance count; member churn | Fix crashing or slow members; never scale past the partition count |
+| Duplicate rows after a restart | At-least-once replay | Committed offset vs last processed | Idempotent sink (upsert with version, unique event id) |
+| A shop's events processed out of order | Partitioner mismatch or new partitions | Partitioner config of every producer; recent `--alter` | Pin `murmur2_random`; migrate with a drain or a new topic |
+
+## Real-world scenario: double-counted revenue on the dashboard
+
+A brand's revenue dashboard reads from an `order_events` table filled by a Kafka consumer. After a Kubernetes node is drained during the 11.11 peak, the consumer restarts, and the dashboard shows revenue 4% above the marketplace's own report for that hour. The cause is the replay window: every event processed in the last seconds before the pod was killed was inserted again. The fix has two parts. First, a unique constraint on the event id with `ON CONFLICT DO NOTHING`, so a replay adds no rows. Second, revenue computed from the `orders` state table, upserted with a version guard, instead of summing raw events. Tightening the commit interval alone would only shrink the error.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 6 lab](/blogs/message-queues/kafka/session-6-exactly-once/lab) | What Kafka's exactly-once does and does not cover |
+| [Session 7, Concept 2](/blogs/message-queues/kafka/session-7-kafka-as-a-queue/concept-2-retry-and-dead-letter-topics) | Late events from retry topics, which the version guard also absorbs |
+| [Comparing course lab](/blogs/message-queues/comparing/session-2-delivery-under-consumer-crash/lab) | The same crash test on RabbitMQ and BullMQ |
+
+## Key takeaways
+
+1. After a crash, a consumer resumes from the last committed offset: 291 events were processed twice.
+2. Auto-commit every 5 s means up to 5 s of events in the replay window.
+3. A plain INSERT sink ended with 1,291 rows for 1,000 events.
+4. An upsert with a version guard ended with exactly 500 correct orders.
+5. Idempotency belongs to the sink; Kafka's exactly-once does not reach your database.
+
+## Check questions
+
+1. The consumer was killed after offset 599 but the committed offset was 309. Why was it not 599 or 600?
+2. Which rows did the restart duplicate in `order_events`, and how many?
+3. A replayed `created` (version 1) reached an order already `paid` (version 2). Walk through the upsert.
+4. Would committing manually after every event remove duplicates completely? Why or why not?
+5. Design an idempotent sink for an append-only audit table of every order event.
+6. Revenue on a dashboard is 4% too high after a restart. Which row of the runbook applies, and what is the fix?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/kafka/session-8-capstone-order-pipeline/concept-4-idempotent-sink/answers">Worked answers to Q1–Q6</DeepDive>
