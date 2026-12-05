@@ -1,0 +1,491 @@
+---
+title: "Lab and session quiz: When the broker dies"
+description: "Start a 3-broker Kafka cluster, a 3-node RabbitMQ cluster and a Redis primary with a replica and three Sentinels, one at a time. Kill the node holding the data while 1 KB orders flow, once with a lagging copy, and count the acknowledged messages that survive."
+type: "how-to"
+tags: ["kafka", "rabbitmq", "bullmq", "redis", "sentinel", "failover", "lab"]
+status: "draft"
+sources:
+  - "https://hub.docker.com/r/apache/kafka"
+  - "https://www.rabbitmq.com/docs/clustering"
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/sentinel/"
+  - "https://github.com/redis/ioredis#sentinel"
+---
+
+<Tldr>
+This session needs replicated setups, so it does not use the single-node containers from [Session 1's lab](/blogs/message-queues/comparing/session-1-log-vs-queue-vs-job-store/lab). One script starts each cluster on a private Docker network with fixed addresses; run one system at a time (container limits: Kafka 2.8 GB, RabbitMQ 1.5 GB, Redis 1.4 GB). Each harness produces orders, fails a node, restarts it and then checks every acknowledged id. The Node project and `common.mjs` are the ones from Session 1. Counts depend on timing; the shape of the result (0 vs thousands lost) should match.
+</Tldr>
+
+## Cluster script
+
+Save as `cluster.sh`. Run `bash cluster.sh mq 9000 kafka` (or `rabbit`, `redis`), and `bash cluster.sh mq 9000 down` before starting the next system. With base 9000: Kafka brokers on `localhost:9191`–`9193`; RabbitMQ AMQP on `9671`–`9673` and the management UI on `http://localhost:9771`; Redis primary `9381`, replica `9382`, Sentinels `9391`–`9393`.
+
+```bash
+#!/bin/bash
+# Session 4 clusters: start one replicated system at a time on a private Docker network.
+# Usage: cluster.sh <prefix> <port-base> kafka|rabbit|redis|down
+#   kafka   1 KRaft controller + 3 brokers, broker host ports <base>+191..193
+#   rabbit  3 RabbitMQ nodes in one cluster, AMQP <base>+671..673, management UI <base>+771 (node 1)
+#   redis   primary <base>+381, replica <base>+382, 3 Sentinels <base>+391..393 (quorum 2)
+#   down    remove every container of the prefix and the network
+# Containers get fixed IPs on 10.77.0.0/24 so clients outside Docker can map Sentinel's answers (ioredis natMap).
+set -e
+P=$1; B=$2; WHAT=$3; NET=$P-net; SUB=10.77.0
+docker network inspect $NET >/dev/null 2>&1 || docker network create --subnet $SUB.0/24 $NET >/dev/null
+case $WHAT in
+kafka)
+  # One dedicated controller (KRaft quorum of 1: a lab shortcut) so that brokers can be killed freely.
+  docker run -d --name $P-kc --hostname $P-kc --network $NET --ip $SUB.10 --memory 512m \
+    -e KAFKA_HEAP_OPTS="-Xmx256m -Xms256m" -e CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk -e KAFKA_NODE_ID=10 \
+    -e KAFKA_PROCESS_ROLES=controller -e KAFKA_CONTROLLER_QUORUM_VOTERS=10@$P-kc:9093 \
+    -e KAFKA_LISTENERS=CONTROLLER://:9093 -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+    -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT apache/kafka:4.3.2 >/dev/null
+  for i in 1 2 3; do
+    docker run -d --name $P-k$i --hostname $P-k$i --network $NET --ip $SUB.1$i --memory 768m -p $((B+190+i)):9092 \
+      -e KAFKA_HEAP_OPTS="-Xmx384m -Xms384m" -e CLUSTER_ID=MkU3OEVBNTcwNTJENDM2Qk -e KAFKA_NODE_ID=$i \
+      -e KAFKA_PROCESS_ROLES=broker -e KAFKA_CONTROLLER_QUORUM_VOTERS=10@$P-kc:9093 \
+      -e KAFKA_LISTENERS=INTERNAL://:29092,EXTERNAL://:9092 \
+      -e KAFKA_ADVERTISED_LISTENERS=INTERNAL://$P-k$i:29092,EXTERNAL://localhost:$((B+190+i)) \
+      -e KAFKA_LISTENER_SECURITY_PROTOCOL_MAP=CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT \
+      -e KAFKA_INTER_BROKER_LISTENER_NAME=INTERNAL -e KAFKA_CONTROLLER_LISTENER_NAMES=CONTROLLER \
+      -e KAFKA_DEFAULT_REPLICATION_FACTOR=3 -e KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR=3 \
+      -e KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR=3 -e KAFKA_TRANSACTION_STATE_LOG_MIN_ISR=2 \
+      -e KAFKA_SHARE_COORDINATOR_STATE_TOPIC_REPLICATION_FACTOR=3 -e KAFKA_SHARE_COORDINATOR_STATE_TOPIC_MIN_ISR=2 \
+      -e KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS=0 apache/kafka:4.3.2 >/dev/null
+  done ;;
+rabbit)
+  for i in 1 2 3; do
+    UI=""; [ $i = 1 ] && UI="-p $((B+771)):15672"
+    # total_memory_available_override_value: RabbitMQ otherwise sizes its memory alarm from the host's RAM,
+    # not the container limit, and the kernel kills the node before the alarm fires.
+    docker run -d --name $P-r$i --hostname $P-r$i --network $NET --ip $SUB.2$i --memory 512m \
+      -p $((B+670+i)):5672 $UI -e RABBITMQ_ERLANG_COOKIE=mq-lab-cookie \
+      -e RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS="-rabbit total_memory_available_override_value 536870912" \
+      rabbitmq:4.3.8-management >/dev/null
+  done
+  # Run the CLI as the rabbitmq user: a root CLI started too early creates the Erlang cookie file first
+  # and the server then fails with "Error when reading /var/lib/rabbitmq/.erlang.cookie: eacces".
+  sleep 5
+  for i in 1 2 3; do until docker exec -u rabbitmq $P-r$i rabbitmq-diagnostics -q ping >/dev/null 2>&1; do sleep 1; done; done
+  for i in 2 3; do
+    docker exec -u rabbitmq $P-r$i rabbitmqctl stop_app >/dev/null
+    docker exec -u rabbitmq $P-r$i rabbitmqctl join_cluster rabbit@$P-r1 >/dev/null
+    docker exec -u rabbitmq $P-r$i rabbitmqctl start_app >/dev/null
+  done
+  docker exec -u rabbitmq $P-r1 rabbitmqctl cluster_status --formatter json | grep -o '"running_nodes":\[[^]]*\]' ;;
+redis)
+  docker run -d --name $P-redis1 --network $NET --ip $SUB.31 --memory 600m -p $((B+381)):6379 redis:8.8.4 \
+    redis-server --appendonly yes --appendfsync everysec --maxmemory 400mb --maxmemory-policy noeviction >/dev/null
+  docker run -d --name $P-redis2 --network $NET --ip $SUB.32 --memory 600m -p $((B+382)):6379 redis:8.8.4 \
+    redis-server --appendonly yes --appendfsync everysec --maxmemory 400mb --maxmemory-policy noeviction \
+    --replicaof $SUB.31 6379 >/dev/null
+  for i in 1 2 3; do
+    docker run -d --name $P-sentinel$i --network $NET --ip $SUB.4$i --memory 64m -p $((B+390+i)):26379 \
+      --entrypoint sh redis:8.8.4 -c "printf 'port 26379\nsentinel monitor mymaster $SUB.31 6379 2\nsentinel down-after-milliseconds mymaster 5000\nsentinel failover-timeout mymaster 30000\nsentinel parallel-syncs mymaster 1\n' > /tmp/s.conf && exec redis-server /tmp/s.conf --sentinel" >/dev/null
+  done ;;
+down)
+  docker rm -f $(docker ps -aq --filter "name=^$P-") >/dev/null 2>&1 || true
+  docker network rm $NET >/dev/null 2>&1 || true ;;
+esac
+echo "$P $WHAT done"
+```
+
+Three choices in it matter for the results:
+
+- **Kafka** runs one dedicated KRaft controller so that brokers can be killed without losing the controller quorum. One controller is a lab shortcut; production uses three.
+- **RabbitMQ** gets `total_memory_available_override_value`, because otherwise it sizes its memory alarm from the host's RAM and the kernel kills the node at the container limit before the alarm fires (our first attempt lost all three nodes that way).
+- **Redis** containers get fixed IPs. Sentinel answers "the primary is 10.77.0.31:6379", an address your laptop cannot reach; ioredis' `natMap` translates it to the published port.
+
+## Exercise 1: Kafka leader failure (Concept 1)
+
+**Predict:** for each scenario, how many acknowledged orders are missing after the failover, and for how long does the producer get no acknowledgement?
+
+`s4-kafka.mjs`:
+
+```js
+// Session 4, Kafka: produce 1 KB orders as fast as possible to a 1-partition topic with 3 replicas
+// (leader = broker 2), kill the leader after 4 s, keep producing 20 s, restart it, then read the whole
+// topic back and compare with what the producer was told was acknowledged.
+// Usage: node s4-kafka.mjs <acks: 1|all> <min.insync.replicas> <scenario> [idempotent: 0|1]
+//   kill      kill -9 the leader (broker 2) at t = 4 s
+//   stop      graceful stop of the leader at t = 4 s (controlled shutdown)
+//   lag-kill  pause follower 3 at t = 4 s (it stays in the ISR), kill the leader at t = 7 s, resume follower 3
+//   two-down  kill the leader and follower 3 at t = 4 s; only broker 1 is left
+import { execSync, exec } from 'node:child_process';
+import { promisify } from 'node:util';
+const sh = promisify(exec);   // async, so the producer keeps running while Docker acts
+import { KafkaJS } from '@confluentinc/kafka-javascript';
+import { order, sleep } from './common.mjs';
+const [acksArg, minIsr, how, idem = '0'] = process.argv.slice(2);
+const ackTimes = [];               // time of every acknowledgement, to find the longest gap
+const BROKERS = (process.env.BROKERS ?? 'localhost:9191,localhost:9192,localhost:9193').split(',');
+const P = process.env.PREFIX ?? 'mq';
+const topic = `fail-${acksArg}-${minIsr}-${how}-${Date.now() % 100000}`;
+const kafka = new KafkaJS.Kafka({ kafkaJS: { brokers: BROKERS, logLevel: KafkaJS.logLevel.NOTHING } });
+const admin = kafka.admin(); await admin.connect();
+// Replica list [2,3,1]: broker 2 is the preferred leader.
+// The JS admin client cannot set a replica assignment, so the topic is created with the CLI.
+execSync(`docker exec ${P}-k1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --create --topic ${topic} --replica-assignment 2:3:1 --config min.insync.replicas=${minIsr}`);
+await sleep(2000);
+const producer = kafka.producer({ kafkaJS: { acks: acksArg === 'all' ? -1 : 1, idempotent: idem === '1' },
+  'message.timeout.ms': 60000 });
+await producer.connect();
+const acked = new Map();            // order id -> offset reported by the leader
+const errors = new Map();           // error message -> count
+let sent = 0, lastAckBeforeKill = null, firstAckAfterKill = null, killAt = null, lastErrAt = null;
+let stop = false; const inflight = new Set();
+const t0 = Date.now();
+async function one(i) {
+  const id = `ORD-${String(i).padStart(8, '0')}`;
+  try {
+    const [r] = await producer.send({ topic, messages: [{ key: id, value: order(i) }] });
+    const now = Date.now(); ackTimes.push(now);
+    acked.set(id, Number(r.offset ?? r.baseOffset));
+    if (killAt === null) lastAckBeforeKill = { id, offset: Number(r.offset ?? r.baseOffset), t: now - t0 };
+    else if (firstAckAfterKill === null) firstAckAfterKill = { id, offset: Number(r.offset ?? r.baseOffset), t: now - killAt };
+  } catch (e) {
+    const k = String(e.message ?? e).slice(0, 90); errors.set(k, (errors.get(k) ?? 0) + 1); lastErrAt = Date.now();
+  }
+}
+const loop = (async () => {
+  let i = 0;
+  while (!stop) {
+    if (inflight.size >= 2000) { await Promise.race(inflight); continue; }
+    const p = one(i++).finally(() => inflight.delete(p)); inflight.add(p); sent = i;
+    if (i % 200 === 0) await sleep(0);
+  }
+})();
+await sleep(4000);
+let pausedAt = null, ackedAtPause = null;
+if (how === 'lag-kill') {
+  pausedAt = Date.now(); await sh(`docker pause ${P}-k3`); ackedAtPause = acked.size; await sleep(3000);
+}
+const ackedAtKill = acked.size;
+killAt = Date.now();
+if (how === 'stop') await sh(`docker stop -t 30 ${P}-k2`);
+else if (how === 'two-down') await sh(`docker kill ${P}-k2 ${P}-k3`);
+else await sh(`docker kill ${P}-k2`);
+if (how === 'lag-kill') await sh(`docker unpause ${P}-k3`);
+const killCmdMs = Date.now() - killAt;
+await sleep(how === 'two-down' ? 15000 : 20000);
+// Longest stretch without any acknowledgement after the failure began (pause or kill).
+const from = pausedAt ?? killAt; let gap = 0, gapStart = null;
+const after = ackTimes.filter(t => t >= from - 1000).sort((a, b) => a - b);
+for (let k = 1; k < after.length; k++) if (after[k] - after[k - 1] > gap) { gap = after[k] - after[k - 1]; gapStart = after[k - 1] - from; }
+const ackedDuringPause = ackedAtPause === null ? null : ackedAtKill - ackedAtPause;
+stop = true; await loop; await Promise.allSettled([...inflight]);
+await producer.disconnect();
+const describeAfter = execSync(`docker exec ${P}-k1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --describe --topic ${topic}`).toString().trim().split('\n').pop().replace(/\s+/g, ' ');
+execSync(how === 'two-down' ? `docker start ${P}-k2 ${P}-k3` : `docker start ${P}-k2`);
+// Wait until broker 2 is back in the ISR.
+let isr = '';
+for (let k = 0; k < 90; k++) {
+  isr = execSync(`docker exec ${P}-k1 /opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:29092 --describe --topic ${topic}`).toString();
+  if (/Isr: (?=.*2)[0-9,]*/.test(isr) && /Isr: [0-9]+,[0-9]+,[0-9]+/.test(isr)) break; await sleep(1000);
+}
+// Read everything back.
+const offs = await admin.fetchTopicOffsets(topic); const end = Number(offs[0].high);
+const consumer = kafka.consumer({ kafkaJS: { groupId: `verify-${topic}`, fromBeginning: true } });
+await consumer.connect(); await consumer.subscribe({ topic });
+const seen = new Map(); let read = 0;
+await new Promise(res => consumer.run({ eachMessage: async ({ message }) => {
+  const id = message.key.toString(); seen.set(id, (seen.get(id) ?? 0) + 1); read++;
+  if (Number(message.offset) + 1 >= end) res();
+} }));
+await consumer.disconnect(); await admin.disconnect();
+let lost = 0, firstLost = null, lostOffsets = [];
+for (const [id, off] of acked) if (!seen.has(id)) { lost++; lostOffsets.push(off); }
+lostOffsets.sort((a, b) => a - b);
+const dups = [...seen.values()].reduce((s, v) => s + v - 1, 0);
+console.log(JSON.stringify({ topic, acks: acksArg, minIsr, how, idempotent: idem, sent, acked: acked.size, ackedAtKill,
+  killCmdMs, ackedDuringPause, longestAckGapMs: gap, gapStartsMsAfterFailure: gapStart, lastAckBeforeKill, firstAckAfterKill, logEndAfter: end, read, lostAcked: lost,
+  lostOffsetRange: lostOffsets.length ? [lostOffsets[0], lostOffsets.at(-1)] : null, duplicatesInLog: dups,
+  errors: Object.fromEntries(errors), describeAfterKill: describeAfter }));
+process.exit(0);
+```
+
+**Run** (start the cluster first, wait about 20 s):
+
+```bash
+bash cluster.sh mq 9000 kafka
+node s4-kafka.mjs all 1 kill 0        # default client settings, leader killed
+node s4-kafka.mjs all 1 stop 0        # graceful stop instead
+node s4-kafka.mjs 1 1 lag-kill 0      # acks=1, follower 3 paused 3 s, then leader killed
+node s4-kafka.mjs all 1 lag-kill 0    # same with acks=all
+node s4-kafka.mjs all 2 lag-kill 1    # acks=all, min ISR 2, idempotent
+node s4-kafka.mjs all 2 two-down 1    # two brokers killed, min ISR 2
+bash cluster.sh mq 9000 down
+```
+
+Leave 10–15 s between runs so the restarted broker is back in the ISR. Each run prints one JSON line.
+
+**Compare:** lab values: `kill` → `lostAcked: 0`, `longestAckGapMs` 8,357–9,839 and `Leader: 3 ... Isr: 3,1`; `stop` → `longestAckGapMs: 121`; acks=1 `lag-kill` → `ackedDuringPause: 10200`, `lostAcked: 10800`, `lostOffsetRange: [16200, 26999]` (second run 10,946); acks=all `lag-kill` → `lostAcked: 0`, `duplicatesInLog: 18`; idempotent min ISR 2 → `lostAcked: 0`, `duplicatesInLog: 0`; `two-down` with min ISR 2 → `"Broker: Not enough in-sync replicas": 2000`, `Isr: 1 Elr: 3`.
+
+## Exercise 2: RabbitMQ node failure (Concept 2)
+
+**Predict:** a quorum queue loses its leader; a classic queue loses its node with and without confirms; a quorum queue loses two of three nodes. Lost, nacked, or blocked?
+
+`s4-rabbit.mjs`:
+
+```js
+// Session 4, RabbitMQ: the queue lives on node 2 (quorum leader or classic queue), the publisher is connected
+// to node 1. Publish 1 KB orders as fast as the window allows, kill node 2 after 4 s, keep publishing 20 s,
+// restart node 2, then drain the queue and compare with what the broker confirmed.
+// Usage: node s4-rabbit.mjs <quorum|classic> <confirms: 1|0> <persistent: 1|0> <kill|stop|two-down>
+//   two-down kills nodes 2 and 3: a quorum queue of 3 has no majority left
+import { exec } from 'node:child_process';
+import { promisify } from 'node:util';
+import amqp from 'amqplib';
+import { order, sleep } from './common.mjs';
+const sh = promisify(exec);
+const [type, confirmsArg, persistArg, how] = process.argv.slice(2);
+const P = process.env.PREFIX ?? 'mq';
+const N1 = process.env.N1 ?? 'amqp://localhost:9671', N2 = process.env.N2 ?? 'amqp://localhost:9672';
+const queue = `fail-${type}-${confirmsArg}${persistArg}-${how}-${Date.now() % 100000}`;
+// Declare through node 2 so the queue (classic) or its leader (quorum) is placed there.
+const c2 = await amqp.connect(N2); const d = await c2.createChannel();
+await d.assertQueue(queue, { durable: persistArg === '1', arguments: type === 'quorum'
+  ? { 'x-queue-type': 'quorum', 'x-queue-leader-locator': 'client-local' } : { 'x-queue-type': 'classic' } });
+await c2.close();
+const statusBefore = type === 'quorum' ? (await sh(`docker exec -u rabbitmq ${P}-r1 rabbitmq-queues quorum_status ${queue}`)).stdout : '';
+const conn = await amqp.connect(N1);
+const errors = new Map(); const bump = k => errors.set(k, (errors.get(k) ?? 0) + 1);
+conn.on('error', e => bump('conn: ' + e.message.slice(0, 80)));
+let ch = confirmsArg === '1' ? await conn.createConfirmChannel() : await conn.createChannel();
+ch.on('error', e => bump('channel: ' + e.message.slice(0, 100)));
+ch.on('return', () => bump('returned (unroutable)'));
+const confirmed = new Set(); const confirmTimes = []; let nacked = 0, sent = 0, outstanding = 0;
+let stop = false, killAt = null, confirmedAtKill = 0;
+const t0 = Date.now();
+const loop = (async () => {
+  let i = 0;
+  while (!stop) {
+    const id = `ORD-${String(i).padStart(8, '0')}`;
+    if (confirmsArg === '1') {
+      if (outstanding >= 2000) { await sleep(1); continue; }
+      outstanding++;
+      try {
+        ch.publish('', queue, Buffer.from(order(i)), { persistent: persistArg === '1', messageId: id, mandatory: true }, err => {
+          outstanding--;
+          if (err) nacked++; else { confirmed.add(id); confirmTimes.push(Date.now()); }
+        });
+      } catch (e) { outstanding--; bump('publish threw: ' + e.message.slice(0, 60)); await sleep(100); continue; }
+    } else {
+      const ok = ch.publish('', queue, Buffer.from(order(i)), { persistent: persistArg === '1', messageId: id, mandatory: true });
+      if (!ok) await new Promise(r => ch.once('drain', r));
+    }
+    i++; sent = i;
+    // 2,000 messages per second: keeps the queue small enough for 512 MB nodes.
+    if (i % 20 === 0) { const due = t0 + i / 2; const w = due - Date.now(); await sleep(w > 0 ? w : 0); }
+  }
+})();
+await sleep(4000);
+confirmedAtKill = confirmed.size; killAt = Date.now();
+await sh(how === 'stop' ? `docker stop -t 30 ${P}-r2` : how === 'two-down' ? `docker kill ${P}-r2 ${P}-r3` : `docker kill ${P}-r2`);
+const killCmdMs = Date.now() - killAt;
+await sleep(20000);
+stop = true; await loop;
+for (let k = 0; k < 100 && outstanding > 0; k++) await sleep(100);
+let restoredAt = null, outstandingBeforeRestore = outstanding, confirmedBeforeRestore = confirmed.size, nackedBeforeRestore = nacked;
+if (how === 'two-down') {
+  restoredAt = Date.now(); await sh(`docker start ${P}-r2 ${P}-r3`);
+  for (let k = 0; k < 600 && outstanding > 0; k++) await sleep(100);
+}
+const firstConfirmAfterRestoreMs = restoredAt ? (confirmTimes.find(t => t > restoredAt) ?? restoredAt) - restoredAt : null;
+const withTimeout = (p, ms) => Promise.race([p, sleep(ms).then(() => 'timeout')]);
+const statusDuring = type === 'quorum' ? await withTimeout(sh(`docker exec -u rabbitmq ${P}-r1 rabbitmq-queues quorum_status ${queue}`).then(o => o.stdout).catch(e => 'quorum_status failed: ' + String(e.stdout + e.stderr).slice(0, 300)), 20000) : '';
+const listDuring = await sh(`docker exec -u rabbitmq ${P}-r1 rabbitmqctl list_queues name type messages state leader --formatter csv`).then(o => o.stdout.split('\n').filter(l => l.includes(queue)).join(' ')).catch(e => 'list failed: ' + String(e.stderr).slice(0, 120));
+await withTimeout(conn.close().catch(() => {}), 5000);
+// Longest stretch without a confirm, counted from 1 s before the kill.
+const after = confirmTimes.filter(t => t >= killAt - 1000).sort((a, b) => a - b);
+let gap = 0, gapStart = null;
+for (let k = 1; k < after.length; k++) if (after[k] - after[k - 1] > gap) { gap = after[k] - after[k - 1]; gapStart = after[k - 1] - killAt; }
+const confirmedAfterKill = confirmTimes.filter(t => t > killAt + 2000).length;
+if (how !== 'two-down') await sh(`docker start ${P}-r2`);
+for (const n of how === 'two-down' ? ['r2', 'r3'] : ['r2']) for (let k = 0; k < 60; k++) { try { await sh(`docker exec -u rabbitmq ${P}-${n} rabbitmq-diagnostics -q check_running`); break; } catch { await sleep(1000); } }
+await sleep(3000);
+// Drain everything that is in the queue now.
+const c3 = await amqp.connect(N1); const r = await c3.createChannel(); await r.prefetch(1000);
+const seen = new Map();
+let lastMsg = Date.now();
+await r.consume(queue, m => { if (!m) { bump("drain consumer cancelled"); return; } const id = m.properties.messageId; seen.set(id, (seen.get(id) ?? 0) + 1); lastMsg = Date.now(); r.ack(m); }).catch(e => bump('drain: ' + e.message.slice(0, 80)));
+while (Date.now() - lastMsg < 3000) await sleep(200);
+await r.deleteQueue(queue).catch(() => {}); await c3.close().catch(() => {});
+let lost = 0; for (const id of confirmed) if (!seen.has(id)) lost++;
+const inQueueNotConfirmed = [...seen.keys()].filter(id => !confirmed.has(id)).length;
+const dups = [...seen.values()].reduce((s, v) => s + v - 1, 0);
+console.log(JSON.stringify({ queue, type, confirms: confirmsArg, persistent: persistArg, how, sent, confirmed: confirmed.size, nacked,
+  confirmedAtKill, confirmedAfterKill2s: confirmedAfterKill, killCmdMs, longestConfirmGapMs: gap, gapStartsMsAfterKill: gapStart,
+  outstandingBeforeRestore, confirmedBeforeRestore, nackedBeforeRestore, firstConfirmAfterRestoreMs, outstandingAtEnd: outstanding,
+  drained: seen.size, lostConfirmed: lost, lostSent: sent - seen.size, inQueueNotConfirmed, dups, errors: Object.fromEntries(errors), listDuring }));
+if (statusBefore) console.log('BEFORE\n' + statusBefore + '\nDURING\n' + statusDuring);
+process.exit(0);
+```
+
+**Run:**
+
+```bash
+bash cluster.sh mq 9000 rabbit
+node s4-rabbit.mjs quorum 1 1 kill
+node s4-rabbit.mjs quorum 1 1 stop
+node s4-rabbit.mjs classic 1 1 kill
+node s4-rabbit.mjs classic 0 1 kill
+node s4-rabbit.mjs quorum 1 1 two-down
+bash cluster.sh mq 9000 down
+```
+
+**Compare:** lab values: quorum `kill` → `confirmed: 48340`, `lostConfirmed: 0`, `longestConfirmGapMs: 367` and the quorum status showing node 3 as leader in term 2 at index 48,345; `stop` → 131 ms; classic with confirms → `nacked: 40220`, `drained: 8120`, `lostConfirmed: 0`; classic without confirms → `sent: 48480`, `drained: 4096`; `two-down` → `outstandingBeforeRestore: 2000`, `longestConfirmGapMs: 32446`, `confirmed: 10101`, `lostConfirmed: 0`.
+
+## Exercise 3: Redis failover under BullMQ (Concept 3)
+
+**Predict:** how many jobs whose `add()` resolved are missing on the new primary, with the replica caught up and with it 3 s behind? And with WAIT?
+
+`s4-bullmq.mjs`:
+
+```js
+// Session 4, BullMQ: Redis primary + replica + 3 Sentinels. Add 1 KB order jobs at 2,000 per second through
+// Sentinel, fail the primary, keep adding 25 s, then check which acknowledged jobs exist on the new primary.
+// Usage: node s4-bullmq.mjs <kill|lag-kill> <ack: add|wait>
+//   kill      kill -9 the primary at t = 4 s
+//   lag-kill  pause the replica at t = 4 s, kill the primary at t = 7 s, resume the replica (it missed 3 s)
+//   add       a job counts as acknowledged when queue.add() resolves (BullMQ default)
+//   wait      ... only after WAIT 1 1000 on the same connection confirms one replica has it
+import { exec } from 'node:child_process';
+import { promisify } from 'node:util';
+import { Queue } from 'bullmq';
+import IORedis from 'ioredis';
+import { order, sleep } from './common.mjs';
+const sh = promisify(exec);
+const [how, ackMode] = process.argv.slice(2);
+const P = process.env.PREFIX ?? 'mq'; const B = Number(process.env.BASE ?? 9000);
+// Sentinel answers with container addresses; natMap turns them into the host ports Docker publishes.
+const SENTINEL = {
+  sentinels: [1, 2, 3].map(i => ({ host: 'localhost', port: B + 390 + i })), name: 'mymaster',
+  natMap: { '10.77.0.31:6379': { host: 'localhost', port: B + 381 }, '10.77.0.32:6379': { host: 'localhost', port: B + 382 } },
+  maxRetriesPerRequest: null,
+};
+// Start from the same layout every run: redis1 primary, redis2 replica, empty database.
+{
+  const s1 = new IORedis({ host: 'localhost', port: B + 391 });
+  for (let k = 0; k < 90; k++) {
+    const [ip] = await s1.call('SENTINEL', 'GET-MASTER-ADDR-BY-NAME', 'mymaster');
+    if (ip === '10.77.0.31') break;
+    if (k % 15 === 0) await s1.call('SENTINEL', 'FAILOVER', 'mymaster').catch(() => {});
+    await sleep(1000);
+  }
+  s1.disconnect();
+  const r1 = new IORedis({ host: 'localhost', port: B + 381 });
+  const ri = await r1.info('replication');
+  if (!ri.includes('role:master') || !ri.includes('connected_slaves:1')) throw new Error('redis1 is not a primary with one replica: ' + ri.slice(0, 200));
+  await r1.flushall(); r1.disconnect(); await sleep(1000);
+}
+const qname = `fail-${how}-${ackMode}-${Date.now() % 100000}`;
+const queue = new Queue(qname, { connection: SENTINEL });
+const client = await queue.backend.client;   // BullMQ 6: the raw ioredis client lives on the backend
+const errors = new Map(); const bump = k => errors.set(k, (errors.get(k) ?? 0) + 1);
+queue.on('error', e => bump('queue: ' + String(e.message).slice(0, 80)));
+const acked = new Set(); const ackTimes = []; let sent = 0, waitZero = 0, stop = false;
+const t0 = Date.now();
+const loop = (async () => {
+  let i = 0;
+  while (!stop) {
+    // One tick = 20 jobs every 10 ms (2,000 per second).
+    const ids = []; const adds = [];
+    for (let k = 0; k < 20; k++, i++) {
+      const id = `ORD-${String(i).padStart(8, '0')}`; ids.push(id);
+      adds.push(queue.add('order.paid', JSON.parse(order(i)), { jobId: id }).then(() => true, e => { bump('add: ' + String(e.message).slice(0, 70)); return false; }));
+    }
+    sent = i;
+    const tick = (async () => {
+      const ok = await Promise.all(adds);
+      if (ackMode === 'wait') {
+        const n = await client.wait(1, 1000).catch(e => { bump('wait: ' + String(e.message).slice(0, 60)); return 0; });
+        if (n < 1) { waitZero++; return; }        // not on a replica within 1 s: do not acknowledge
+      }
+      const now = Date.now();
+      ids.forEach((id, k) => { if (ok[k]) { acked.add(id); ackTimes.push(now); } });
+    })();
+    if (ackMode === 'wait') await tick;           // WAIT covers this connection's earlier writes
+    const due = t0 + i / 2; const w = due - Date.now(); await sleep(w > 0 ? w : 0);
+  }
+})();
+await sleep(4000);
+let pausedAt = null, ackedAtPause = null;
+const replInfo = async port => { const r = new IORedis({ host: 'localhost', port, lazyConnect: true, connectTimeout: 1000 });
+  try { await r.connect(); const s = await r.info('replication'); return s.split('\r\n').filter(l => /^(role|master_repl_offset|slave0|master_link_status|slave_repl_offset)/.test(l)).join(' '); }
+  catch (e) { return 'unreachable'; } finally { r.disconnect(); } };
+const before = { primary: await replInfo(B + 381), replica: await replInfo(B + 382) };
+if (how === 'lag-kill') { pausedAt = Date.now(); await sh(`docker pause ${P}-redis2`); ackedAtPause = acked.size; await sleep(3000); }
+const atKill = { primary: await replInfo(B + 381) };
+const ackedAtKill = acked.size; const killAt = Date.now();
+await sh(`docker kill ${P}-redis1`);
+if (how === 'lag-kill') await sh(`docker unpause ${P}-redis2`);
+await sleep(25000);
+stop = true; await loop;
+const from = pausedAt ?? killAt; let gap = 0, gapStart = null;
+const after = ackTimes.filter(t => t >= from - 500).sort((a, b) => a - b);
+for (let k = 1; k < after.length; k++) if (after[k] - after[k - 1] > gap) { gap = after[k] - after[k - 1]; gapStart = after[k - 1] - from; }
+const failoverLog = (await sh(`docker logs ${P}-sentinel1 2>&1 | grep -E "\\+sdown master|\\+odown|\\+switch-master|\\+promoted-slave|\\+failover-end " | tail -6`)).stdout.trim();
+const afterInfo = { newPrimary: await replInfo(B + 382) };
+// Old primary comes back: Sentinel turns it into a replica of the new one.
+await sh(`docker start ${P}-redis1`); await sleep(8000);
+const rejoined = await replInfo(B + 381);
+// Which acknowledged jobs exist on the new primary?
+const ids = [...acked]; let lost = 0; const lostIds = [];
+for (let k = 0; k < ids.length; k += 1000) {
+  const pipe = client.pipeline(); ids.slice(k, k + 1000).forEach(id => pipe.exists(`bull:${qname}:${id}`));
+  const res = await pipe.exec(); res.forEach(([, v], j) => { if (!v) { lost++; lostIds.push(ids[k + j]); } });
+}
+lostIds.sort();
+const counts = await queue.getJobCounts('wait');
+console.log(JSON.stringify({ queue: qname, how, ack: ackMode, sent, acked: acked.size, ackedAtKill, ackedDuringPause: ackedAtPause === null ? null : ackedAtKill - ackedAtPause,
+  waitTimeouts: waitZero, longestAckGapMs: gap, gapStartsMsAfterFailure: gapStart, lostAcked: lost, lostRange: lostIds.length ? [lostIds[0], lostIds.at(-1)] : null,
+  waitingOnNewPrimary: counts.wait, errors: Object.fromEntries(errors), before, atKill, afterInfo, rejoined }));
+console.log(failoverLog);
+await queue.obliterate({ force: true }).catch(() => {});
+await queue.close();
+process.exit(0);
+```
+
+**Run.** The script makes `redis1` the primary and flushes it at the start, but a failover leaves the Sentinels' view changed, so recreate the Redis set before every run:
+
+```bash
+for a in "kill add" "lag-kill add" "lag-kill wait" "kill wait"; do
+  bash cluster.sh mq 9000 down; bash cluster.sh mq 9000 redis; sleep 12
+  node s4-bullmq.mjs $a          # in zsh: ${=a}
+done
+bash cluster.sh mq 9000 down
+```
+
+**Compare:** lab values: `kill add` → `lostAcked: 0`, `longestAckGapMs` 6,705–7,263 and the Sentinel log lines `+sdown`, `+odown ... #quorum 2/2`, `+switch-master`; `lag-kill add` → `ackedDuringPause: 6020`, `lostAcked: 5875` (5,951), the primary at offset 24,543,123 against the replica's 13,626,052; `lag-kill wait` → `acked: 8120`, `waitTimeouts: 21`, `lostAcked: 0`; `kill wait` → `waitTimeouts: 18`, `lostAcked: 0`.
+
+In BullMQ 6 the raw ioredis client is `await queue.backend.client`; the `queue.client` of BullMQ 5 is gone.
+
+## Exercise 4: fill in the comparison (Concept 4)
+
+| | Kafka | RabbitMQ | BullMQ |
+|---|---|---|---|
+| Write pause after `kill -9` | | | |
+| Lost with a one-copy acknowledgement and a lagging copy | | (classic, no confirms) | |
+| Lost with the safe setting | | | |
+| What the safe setting does with only one copy possible | | | |
+
+Check it against [Concept 4](/blogs/message-queues/comparing/session-4-broker-failure/concept-4-comparison).
+
+## Reset
+
+```bash
+bash cluster.sh mq 9000 down
+```
+
+## Session quiz
+
+1. Kafka elected broker 3 although broker 1 held 10,800 more acknowledged orders. Which rule picked broker 3, and which producer setting makes that rule harmless?
+2. After `kill -9` Kafka paused writes for about 9 s, Redis for about 7 s, RabbitMQ for under 1 s. What dominated each?
+3. Why does a RabbitMQ quorum queue never acknowledge a message that a failover can lose, without any setting like min.insync.replicas?
+4. A classic queue's node is down. What did a publisher with confirms receive, and what did one without confirms receive?
+5. Why can Sentinel promote a replica that is 10.9 MB behind, when Kafka would not elect a follower outside the ISR?
+6. Your BullMQ producer uses WAIT 1. During a failover nothing can be acknowledged. Give two ways to keep accepting orders without risking loss.
+7. Which of the three safe settings tells the producer explicitly that writes are refused, and which ones block or time out?
+8. What did graceful stops cost compared with crashes, and what does that mean for rolling restarts?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-4-broker-failure/lab/answers">Answers to the session quiz</DeepDive>

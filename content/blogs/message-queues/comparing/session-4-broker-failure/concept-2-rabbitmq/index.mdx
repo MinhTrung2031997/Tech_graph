@@ -1,0 +1,243 @@
+---
+title: "Concept 2: RabbitMQ quorum queues need a majority"
+description: "Three RabbitMQ nodes, the queue on node 2, a publisher on node 1 sending 2,000 persistent orders per second with confirms, node 2 killed. A quorum queue elected a new leader with no gap between confirms longer than 0.4–0.7 s and lost 0 of 48,340 and 48,380 confirmed messages. With two of three nodes down it stopped confirming for 32.4 s and lost nothing. A classic queue on the dead node nacked every publish while it was down (40,220 and 40,240); without confirms 44,384 of 48,480 orders silently disappeared."
+type: "concept"
+tags: ["rabbitmq", "quorum-queues", "raft", "publisher-confirms", "classic-queues", "failover"]
+status: "draft"
+sources:
+  - "https://www.rabbitmq.com/docs/quorum-queues"
+  - "https://www.rabbitmq.com/docs/confirms"
+  - "https://www.rabbitmq.com/docs/clustering"
+  - "https://www.rabbitmq.com/docs/nettick"
+---
+
+<Tldr>
+A **quorum queue** is a Raft log replicated on (here) 3 nodes: the **leader** appends each message and confirms it to the publisher only once a **majority** (2 of 3) has written it. Kill the leader and the two survivors elect a new one. Measured with the leader on node 2, the publisher connected to node 1 and 2,000 persistent orders per second: after `kill -9` of node 2 the longest pause between confirms was **0.37 s and 0.69 s**, node 3 became leader in **term 2**, and **0 of 48,340 / 48,380** confirmed messages were lost; a graceful stop paused confirms **131 ms**. With **two nodes down** there is no majority: confirms stopped for **32.4 s**, the publisher's 2,000-message window filled, and when the nodes came back all **10,101** were confirmed, **0 lost**. A **classic queue** lives on one node: while that node was dead the broker **nacked** every publish (**40,220 / 40,240**), so a publisher using confirms knew; one without confirms lost **44,384 of 48,480** orders without any error.
+</Tldr>
+
+## The moving parts
+
+| Term | Meaning |
+|---|---|
+| Quorum queue | Replicated queue based on Raft; the default choice for data you cannot lose (`x-queue-type: quorum`) |
+| Leader / follower | The quorum member that accepts writes / the members that copy its log |
+| Raft index | Position in the queue's replicated log; "commit index" = highest entry a majority has written |
+| Term | Election counter; a new leader means a new term |
+| Classic queue | Unreplicated queue that lives on one node (the node that declared it, here node 2) |
+| Publisher confirm | The broker's ack (or nack) for a published message; for persistent messages it is sent after the message is safely stored |
+| Nack | The broker telling the publisher "I did not take this message": the publisher must resend it |
+| Window | Unconfirmed messages a publisher allows in flight: 2,000 here |
+| **✓ / ✗** | Happens / does not happen |
+
+The test: a 3-node cluster, the queue declared through node 2 (so the classic queue, or the quorum leader, is on node 2), the publisher connected to node 1, 1 KB persistent orders at 2,000 per second with confirms, node 2 failed after 4 s, 20 s more publishing, node 2 restarted, the queue drained and compared with the confirmed ids.
+
+| Queue and failure | Confirmed → lost | Longest pause between confirms | What the publisher saw |
+|---|---|---|---|
+| Quorum, leader `kill -9` | 48,340 / 48,380 → **0** | **0.37 s / 0.69 s** | Nothing: a short pause |
+| Quorum, leader graceful stop | 50,560 → **0** | **131 ms** | Nothing |
+| Quorum, **2 of 3 nodes** killed | 10,101 → **0** | **32.4 s** | Window full, publishing blocked until a majority returned |
+| Classic durable, its node killed | 8,120 / 8,100 → **0** | (no confirms after the kill) | **40,220 / 40,240 nacks** |
+| Classic durable, **no confirms** | (none) | — | Nothing. 4,096 of 48,480 in the queue afterwards |
+
+Quorum status measured during the leader-kill run, from node 1:
+
+```text
+Node Name      Raft State    Last Log Index  Commit Index  Term
+rabbit@mqc2-r1 follower      48345           48345         2
+rabbit@mqc2-r2 noconnection
+rabbit@mqc2-r3 leader        48345           48345         2
+```
+
+Before the kill the same table showed node 2 as leader in term 1. 48,340 messages + 5 Raft entries of queue bookkeeping = index 48,345 on both survivors.
+
+## The queue's node dies
+
+<Flow
+  title="RabbitMQ: node 2 fails"
+  height={330}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: 'confirms, window 2,000', x: 20, y: 20, w: 170 },
+    { id: 'conf', label: '✓ confirm', sub: '—', x: 20, y: 150, w: 105 },
+    { id: 'nack', label: '✗ nack', sub: '—', x: 135, y: 150, w: 105 },
+    { id: 'n1', label: 'Node 1', sub: 'channel, follower', x: 260, y: 20, w: 170 },
+    { id: 'n2', label: 'Node 2', sub: 'leader, term 1', x: 520, y: 20, w: 170 },
+    { id: 'n3', label: 'Node 3', sub: 'follower', x: 520, y: 150, w: 170 },
+    { id: 'lost', label: 'Never stored', sub: '—', x: 260, y: 270, w: 170 },
+  ]}
+  edges={[
+    { id: 'pub-n1', from: 'pub', to: 'n1', label: 'publish' },
+    { id: 'n1-n2', from: 'n1', to: 'n2', label: 'route', both: true },
+    { id: 'n2-n3', from: 'n2', to: 'n3', label: 'append' },
+    { id: 'n3-n1', from: 'n3', to: 'n1', label: 'append', both: true },
+    { id: 'pub-conf', from: 'pub', to: 'conf', quiet: true },
+    { id: 'pub-nack', from: 'pub', to: 'nack', quiet: true },
+    { id: 'n1-lost', from: 'n1', to: 'lost', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Quorum queue, leader killed',
+      path: 'node 2 ✗ killed → nodes 1 + 3 ✓ still a majority → node 3 elected, term 2 → confirms ✓ after ≤ 0.7 s → 0 lost',
+      summary: 'Two of three members are enough to keep going.',
+      subs: { n2: 'leader, index 8,000', n3: 'follower, 8,000', n1: 'channel, 8,000' },
+      steps: [
+        {
+          title: 'Normal operation',
+          note: 'Node 1 routes each message to the leader on node 2, which appends it and replicates to nodes 1 and 3. The confirm goes back once 2 of 3 have written it.',
+          active: ['pub', 'n1', 'n2', 'n3', 'conf'],
+          edges: ['pub-n1', 'n1-n2', 'n2-n3', 'pub-conf'],
+        },
+        {
+          title: 'Node 2 is killed',
+          note: 'The Erlang distribution connection to node 2 closes at once (the container is gone). Nodes 1 and 3 hold every confirmed entry: the commit index needed a majority, and 2 of 3 are alive.',
+          active: ['n2', 'n1', 'n3'],
+          edges: ['n1-n2'],
+          subs: { n2: '✗ noconnection' },
+        },
+        {
+          title: 'Node 3 elected',
+          note: 'The followers start an election; node 3 wins term 2. Node 1 now routes to node 3 and keeps replicating as a follower.',
+          active: ['n3', 'n1'],
+          edges: ['n3-n1'],
+          subs: { n3: 'leader, term 2', n1: 'follower, term 2' },
+        },
+        {
+          title: 'Confirms resume',
+          note: 'The longest pause between two confirms in the run: 0.37 s (second run: 0.69 s). 48,340 confirmed, 48,340 drained, both survivors at Raft index 48,345.',
+          active: ['pub', 'conf'],
+          edges: ['pub-conf'],
+          subs: { conf: '48,340, 0 lost', n3: 'leader, 48,345', n1: 'follower, 48,345' },
+        },
+      ],
+    },
+    {
+      title: 'Quorum queue, two nodes killed',
+      path: 'nodes 2 + 3 ✗ killed → node 1 ✗ no majority → confirms ✗ for 32.4 s → majority back ✓ → 2,000 waiting confirmed → 0 lost',
+      summary: 'One member out of three cannot commit anything: the queue waits.',
+      subs: { n2: 'leader, index 8,100', n3: 'follower, 8,100', n1: 'channel, 8,100' },
+      steps: [
+        {
+          title: 'Only node 1 is left',
+          note: 'Nodes 2 and 3 are killed together. Node 1 alone is 1 of 3: it cannot elect itself or commit an entry.',
+          active: ['n2', 'n3', 'n1'],
+          subs: { n2: '✗ dead', n3: '✗ dead', n1: '✗ no majority' },
+        },
+        {
+          title: 'The publisher blocks',
+          note: 'Messages are accepted on the channel but never confirmed. After 2,000 the publisher\'s window is full and it stops sending. 0 nacks: the broker does not give up on them.',
+          active: ['pub', 'n1'],
+          edges: ['pub-n1'],
+          subs: { pub: 'window full: 2,000' },
+        },
+        {
+          title: 'A majority returns',
+          note: 'Nodes 2 and 3 are started again. The first confirm arrived 2.1 s after docker start returned; the longest pause in the run was 32.4 s. All 10,101 sent were confirmed and drained: 0 lost.',
+          active: ['n2', 'n3', 'n1', 'pub', 'conf'],
+          edges: ['n1-n2', 'n2-n3', 'pub-conf'],
+          subs: { conf: '10,101, 0 lost', n1: 'follower', n2: 'leader', n3: 'follower' },
+        },
+      ],
+    },
+    {
+      title: 'Classic queue, its node killed (confirms on)',
+      path: 'node 2 ✗ killed → node 1 routes → queue ✗ unavailable → nack ✓ for every publish → 8,120 confirmed all back after restart',
+      summary: 'No replica, but the publisher is told.',
+      subs: { n2: 'classic queue, 8,000', n3: 'not used', n1: 'channel' },
+      steps: [
+        {
+          title: 'The queue exists on node 2 only',
+          note: 'A classic queue is a process plus files on the node that declared it. Node 1 only routes to it; node 3 has nothing.',
+          active: ['pub', 'n1', 'n2', 'conf'],
+          edges: ['pub-n1', 'n1-n2', 'pub-conf'],
+        },
+        {
+          title: 'Node 2 is killed',
+          note: 'The queue is now unavailable, not deleted: it is durable and its messages are in node 2\'s files.',
+          active: ['n2', 'n1'],
+          subs: { n2: '✗ down, files kept' },
+        },
+        {
+          title: 'Every publish is nacked',
+          note: 'For the next 20 s node 1 nacked every message routed to the missing queue: 40,220 nacks (40,240 in the second run). A publisher that resends nacked messages loses nothing; it just cannot make progress.',
+          active: ['pub', 'n1', 'nack'],
+          edges: ['pub-n1', 'pub-nack'],
+          subs: { nack: '40,220' },
+        },
+        {
+          title: 'Node 2 comes back',
+          note: 'After the restart the queue held exactly the 8,120 confirmed messages (8,100 in run 2): 0 confirmed messages lost, 40,220 never stored.',
+          active: ['n2', 'conf', 'lost'],
+          edges: ['pub-conf', 'n1-lost'],
+          subs: { n2: 'back, 8,120', conf: '8,120 kept', lost: '40,220 (nacked)' },
+        },
+      ],
+    },
+    {
+      title: 'Classic queue, no confirms',
+      path: 'node 2 ✗ killed → publisher ✗ never told → messages before and after the kill ✗ gone → 44,384 of 48,480 lost',
+      summary: 'Fire-and-forget: the loss is silent.',
+      subs: { n2: 'classic queue', n3: 'not used', n1: 'channel' },
+      steps: [
+        {
+          title: 'Publishing without confirms',
+          note: 'basic.publish returns as soon as the bytes are written to the socket. The publisher has no idea whether node 2 stored anything.',
+          active: ['pub', 'n1', 'n2'],
+          edges: ['pub-n1', 'n1-n2'],
+        },
+        {
+          title: 'Kill, keep publishing',
+          note: 'About 8,000 orders were sent before the kill and 40,480 after it, with no error on the publisher.',
+          active: ['n2', 'pub', 'n1'],
+          edges: ['pub-n1'],
+          subs: { n2: '✗ down' },
+        },
+        {
+          title: 'What is left',
+          note: 'After node 2 restarted the queue held 4,096 messages: about 3,900 published before the kill were also gone (accepted, not yet on disk), and everything published during the outage was dropped. 44,384 lost in total.',
+          active: ['n2', 'lost'],
+          edges: ['n1-lost'],
+          subs: { n2: 'back, 4,096', lost: '44,384' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## What this means for you
+
+- **Quorum queue + publisher confirms** is the RabbitMQ setting that survives a node crash: 0 confirmed messages lost, under a second of pause.
+- **A quorum of 3 tolerates 1 failure.** Two down means no writes until one returns (32.4 s here, as long as the outage). Use 5 members to tolerate 2.
+- **Classic queues are not replicated** (classic mirrored queues were removed in RabbitMQ 4.0). Their messages survive a restart if persistent, but the queue is unusable while its node is down.
+- **Always use confirms** for data you care about. The difference between "40,220 nacked" and "44,384 silently lost" was only whether the publisher asked.
+- **Failure detection here was instant** because a killed container closes its TCP connections. From the documentation: a host that vanishes without closing connections (power loss, network partition) is detected through Erlang's net tick (`net_ticktime`, 60 s by default), so expect a longer pause in that case.
+
+## Real-world scenario: TikTok Shop order webhooks into a queue
+
+A webhook receiver acknowledges TikTok Shop's HTTP call only after RabbitMQ has confirmed the order message. With a quorum queue, a node crash during 11.11 costs a pause of under a second in confirms; the webhook handler's latency spikes and nothing is lost. With a classic queue on the crashed node, every webhook during the outage gets a nack, the handler returns an error, and TikTok Shop retries the webhook later: nothing is lost if the receiver respects confirms, but orders are delayed for the whole outage. With fire-and-forget publishing, the receiver returns 200 OK for orders that were never stored, and the platform never resends them.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| Concept 1 | Kafka's acks=all + min.insync.replicas=2 is the same majority idea, with an ISR instead of Raft |
+| Concept 3 | BullMQ on Redis has no majority: replication is asynchronous unless you WAIT |
+| Concept 4 | The three side by side |
+| [RabbitMQ course, Session 4](/blogs/message-queues/rabbitmq/session-4-queue-types/lab) | Classic, quorum and stream queues in depth |
+
+## Key takeaways
+
+1. A quorum queue confirms after a majority has the message, so losing one of three nodes lost 0 confirmed messages.
+2. Leader election took well under a second when the dead node's connections closed.
+3. Without a majority a quorum queue blocks instead of accepting unreplicated messages.
+4. A classic queue on a dead node nacks publishes; without confirms the same failure is silent.
+5. Publisher confirms are what turn "the broker failed" into "the publisher knows and retries".
+
+## Check questions
+
+1. Why could node 3 take over without losing any confirmed message, even though node 2 had been the leader?
+2. Both survivors showed Raft index 48,345 for 48,340 messages. What does that equality tell you?
+3. With two nodes down, why did the broker neither confirm nor nack the waiting messages?
+4. The classic queue nacked 40,220 publishes but lost no confirmed message. What should the publisher do with the nacks?
+5. Without confirms, about 3,900 orders published before the kill were lost too. Why were they not safe?
+6. When would a quorum queue's leader election take much longer than 0.7 s?
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-4-broker-failure/concept-2-rabbitmq/answers">Worked answers to Q1–Q6</DeepDive>

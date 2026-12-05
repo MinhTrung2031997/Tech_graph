@@ -1,0 +1,298 @@
+---
+title: "Concept 4: Broker failure side by side"
+description: "The same failure on all three: the node holding the data killed while 1 KB orders flowed, once with a copy that was 3 s behind. With their safe settings none lost an acknowledged message: Kafka acks=all + min.insync.replicas=2, RabbitMQ quorum queues with confirms, BullMQ with WAIT 1. With the defaults that only wait for one copy, Kafka acks=1 lost 10,800 and BullMQ 5,875 acknowledged messages. Writes stopped for 8.4–9.8 s (Kafka), under 0.7 s (RabbitMQ) and 6.7–7.3 s (Redis Sentinel)."
+type: "concept"
+tags: ["kafka", "rabbitmq", "bullmq", "redis", "comparison", "replication", "failover", "durability"]
+status: "draft"
+sources:
+  - "https://kafka.apache.org/documentation/#replication"
+  - "https://www.rabbitmq.com/docs/quorum-queues"
+  - "https://redis.io/docs/latest/operate/oss_and_stack/management/replication/"
+  - "https://redis.io/docs/latest/commands/wait/"
+---
+
+<Tldr>
+All three can survive the loss of the node holding your messages, and all three can lose acknowledged messages in the same failure. What decides it is **how many copies exist when the client is told "accepted"**. Measured with the leader/primary killed while a second copy was 3 s behind: **Kafka acks=1 lost 10,800**, **BullMQ (plain `add()`) lost 5,875**, while **Kafka acks=all, RabbitMQ quorum queues and BullMQ + `WAIT 1` lost 0**. RabbitMQ has no "one copy" mode for quorum queues: a confirm always means a majority. The safe settings all pay the same price when a second copy cannot exist: Kafka **refused** writes (2,000 `Not enough in-sync replicas`), RabbitMQ **blocked** for 32.4 s, `WAIT` **timed out** every second. Time without acknowledgements after `kill -9`: **8.4–9.8 s** Kafka (broker session timeout), **0.37–0.69 s** RabbitMQ (connection closed, Raft election), **6.7–7.3 s** BullMQ (Sentinel's 5 s down-after plus promotion).
+</Tldr>
+
+## The numbers
+
+| | Kafka (3 brokers, RF 3) | RabbitMQ (3 nodes, quorum queue) | BullMQ (Redis primary + replica + 3 Sentinels) |
+|---|---|---|---|
+| How copies are made | Followers fetch from the leader | Raft: leader appends, majority commits | Primary streams commands to the replica, asynchronously |
+| Who picks the new leader | KRaft controller, only from the ISR | Raft election among the members | A quorum of Sentinels, any replica |
+| What "accepted" means by default | Client default acks=all: every ISR member | Confirm: a majority (2 of 3) | `add()` resolved: the primary only |
+| Write pause after `kill -9` | **8.4 / 8.6 / 9.8 s** | **0.37 / 0.69 s** | **7.3 / 6.7 s** |
+| Write pause after a graceful stop | 121 ms | 131 ms | — |
+| Copy 3 s behind, one-copy ack | acks=1: **10,800 / 10,946 lost** | (not possible with quorum queues) | `add()`: **5,875 / 5,951 lost** |
+| Copy 3 s behind, safe ack | acks=all: **0 lost** (12.2–13.5 s pause) | quorum: **0 lost** | `add()` + `WAIT 1`: **0 lost**, 0 acks while lagging |
+| Only one copy possible, safe ack | **Refused**: 2,000 × `Not enough in-sync replicas` | **Blocked** 32.4 s, then all 10,101 confirmed | **Timed out**: 18–21 × WAIT = 0 |
+| Unreplicated option and its failure | — | Classic queue on the dead node: **40,220 nacked**; no confirms: **44,384 silently lost** | — |
+| Latency of one awaited write on the cluster | acks=1 0.19–0.25 ms, acks=all 0.33–0.41 ms (median) | classic 0.23–0.29 ms, quorum 1.22–1.55 ms (median) | not measured |
+
+| Term | Meaning |
+|---|---|
+| One-copy ack | The client is told "accepted" when one node has the message |
+| Safe ack | The client is told "accepted" only when at least two nodes have it |
+| Write pause | Longest stretch without any acknowledgement around the failure |
+| **✓ / ✗** | Happens / does not happen |
+
+## Kafka: the ISR and acks
+
+<Flow
+  title="Kafka: leader killed, follower 3 s behind"
+  height={290}
+  nodes={[
+    { id: 'prod', label: 'Producer', sub: '1 KB orders', x: 20, y: 20, w: 150 },
+    { id: 'lead', label: 'Leader (broker 2)', sub: 'LEO 27,000', x: 250, y: 20, w: 180 },
+    { id: 'fol', label: 'Follower 3', sub: '✗ 3 s behind, in ISR', x: 520, y: 20, w: 170 },
+    { id: 'ctl', label: 'Controller', sub: 'elects from ISR', x: 520, y: 160, w: 170 },
+    { id: 'kept', label: '✓ acked, kept', sub: '—', x: 250, y: 160, w: 120 },
+    { id: 'gone', label: '✗ acked, lost', sub: '—', x: 380, y: 160, w: 120 },
+  ]}
+  edges={[
+    { id: 'prod-lead', from: 'prod', to: 'lead', label: 'send' },
+    { id: 'lead-fol', from: 'lead', to: 'fol', label: 'fetch' },
+    { id: 'ctl-fol', from: 'ctl', to: 'fol', label: 'elect' },
+    { id: 'lead-kept', from: 'lead', to: 'kept', quiet: true },
+    { id: 'lead-gone', from: 'lead', to: 'gone', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'acks=1 (one copy)',
+      path: 'leader acks ✓ alone → follower ✗ misses 3 s → leader killed → follower 3 elected ✓ → 10,800 acked ✗ lost',
+      summary: 'The acknowledgement came before the second copy.',
+      steps: [
+        {
+          title: 'Acknowledged by the leader alone',
+          note: 'acks=1: each order is acknowledged once it is in broker 2\'s log. Follower 3 is paused and stops at offset 16,200 but stays in the ISR.',
+          active: ['prod', 'lead', 'fol'],
+          edges: ['prod-lead', 'lead-fol'],
+          subs: { fol: '✗ at 16,200' },
+        },
+        {
+          title: 'The lagging follower is elected',
+          note: 'Broker 2 is killed. After the 9 s broker session the controller elects follower 3, first in the replica list among the ISR.',
+          active: ['ctl', 'fol', 'lead'],
+          edges: ['ctl-fol'],
+          subs: { lead: '✗ dead', fol: 'leader at 16,200' },
+        },
+        {
+          title: 'Offsets 16,200–26,999 are gone',
+          note: '10,800 acknowledged orders are not in the new leader\'s log; the other follower truncates them too. Second run: 10,946.',
+          active: ['gone'],
+          edges: ['lead-gone'],
+          subs: { gone: '10,800' },
+        },
+      ],
+    },
+    {
+      title: 'acks=all, min.insync.replicas=2 (safe)',
+      path: 'follower ✗ paused → high watermark ✗ stops → no acks → leader killed → follower elected ✓ → retries ✓ → 0 lost',
+      summary: 'Nothing was acknowledged that the new leader lacks.',
+      steps: [
+        {
+          title: 'No acknowledgement without the follower',
+          note: 'acks=all waits for every ISR member. With follower 3 frozen, the high watermark stops and the producer receives no acks for the 3 s of the pause.',
+          active: ['prod', 'lead', 'fol'],
+          edges: ['prod-lead', 'lead-fol'],
+          subs: { fol: '✗ paused' },
+        },
+        {
+          title: 'Election, then retries',
+          note: 'Same election. The producer resends every unacknowledged order to the new leader; with idempotence there are no duplicates.',
+          active: ['ctl', 'fol', 'kept'],
+          edges: ['ctl-fol', 'lead-kept'],
+          subs: { fol: 'leader', kept: '0 lost' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## RabbitMQ: a majority or nothing
+
+<Flow
+  title="RabbitMQ: quorum leader killed"
+  height={290}
+  nodes={[
+    { id: 'pub', label: 'Publisher', sub: 'confirms', x: 20, y: 20, w: 150 },
+    { id: 'lead', label: 'Node 2 (leader)', sub: 'Raft index 8,000', x: 250, y: 20, w: 180 },
+    { id: 'f3', label: 'Node 3', sub: 'follower', x: 520, y: 20, w: 170 },
+    { id: 'f1', label: 'Node 1', sub: 'follower', x: 520, y: 160, w: 170 },
+    { id: 'kept', label: '✓ confirmed, kept', sub: '—', x: 250, y: 160, w: 160 },
+    { id: 'wait', label: '✗ no confirm', sub: '—', x: 20, y: 160, w: 150 },
+  ]}
+  edges={[
+    { id: 'pub-lead', from: 'pub', to: 'lead', label: 'publish' },
+    { id: 'lead-f3', from: 'lead', to: 'f3', label: 'append' },
+    { id: 'lead-f1', from: 'lead', to: 'f1', quiet: true },
+    { id: 'f3-f1', from: 'f3', to: 'f1', label: 'append' },
+    { id: 'lead-kept', from: 'lead', to: 'kept', quiet: true },
+    { id: 'pub-wait', from: 'pub', to: 'wait', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'One node killed',
+      path: 'confirm ✓ after 2 of 3 → node 2 ✗ killed → nodes 1 + 3 ✓ majority → node 3 leader, term 2 → pause ≤ 0.7 s → 0 lost',
+      summary: 'Every confirmed message is on a majority, and a majority survived.',
+      steps: [
+        {
+          title: 'Confirm after a majority',
+          note: 'The leader appends, replicates to nodes 1 and 3, and confirms once 2 of 3 have written the entry.',
+          active: ['pub', 'lead', 'f3', 'f1'],
+          edges: ['pub-lead', 'lead-f3', 'lead-f1'],
+        },
+        {
+          title: 'Leader killed, node 3 elected',
+          note: 'Nodes 1 and 3 elect node 3 in term 2 within a fraction of a second; the longest pause between confirms was 0.37 s (0.69 s in run 2).',
+          active: ['lead', 'f3', 'f1'],
+          edges: ['f3-f1'],
+          subs: { lead: '✗ dead', f3: 'leader, term 2' },
+        },
+        {
+          title: 'Nothing confirmed is missing',
+          note: '48,340 confirmed, 48,340 in the queue afterwards; both survivors at Raft index 48,345.',
+          active: ['kept'],
+          edges: ['lead-kept'],
+          subs: { kept: '0 lost' },
+        },
+      ],
+    },
+    {
+      title: 'Two nodes killed',
+      path: 'nodes 2 + 3 ✗ → node 1 ✗ alone, no majority → confirms ✗ for 32.4 s → majority back ✓ → 0 lost',
+      summary: 'The queue blocks rather than keep one copy.',
+      steps: [
+        {
+          title: 'No majority',
+          note: 'Node 1 alone cannot commit. The publisher\'s 2,000 unconfirmed messages wait; it stops sending.',
+          active: ['lead', 'f3', 'f1', 'pub', 'wait'],
+          edges: ['pub-wait'],
+          subs: { lead: '✗ dead', f3: '✗ dead', f1: '✗ alone', wait: '32.4 s' },
+        },
+        {
+          title: 'Back to a majority',
+          note: 'When the nodes return, all 10,101 messages are confirmed and drained.',
+          active: ['lead', 'f3', 'f1', 'kept'],
+          edges: ['lead-f3', 'lead-kept'],
+          subs: { kept: '0 lost', lead: 'leader', f3: 'follower', f1: 'follower' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## BullMQ: Redis copies after answering
+
+<Flow
+  title="BullMQ: primary killed, replica 3 s behind"
+  height={290}
+  nodes={[
+    { id: 'prod', label: 'Producer', sub: 'queue.add()', x: 20, y: 20, w: 150 },
+    { id: 'pri', label: 'Redis 1 (primary)', sub: 'offset 24,543,123', x: 250, y: 20, w: 180 },
+    { id: 'rep', label: 'Redis 2 (replica)', sub: '✗ at 13,626,052', x: 520, y: 20, w: 170 },
+    { id: 'sen', label: 'Sentinels', sub: 'promote any replica', x: 520, y: 160, w: 170 },
+    { id: 'kept', label: '✓ acked, kept', sub: '—', x: 250, y: 160, w: 120 },
+    { id: 'gone', label: '✗ acked, lost', sub: '—', x: 380, y: 160, w: 120 },
+  ]}
+  edges={[
+    { id: 'prod-pri', from: 'prod', to: 'pri', label: 'add' },
+    { id: 'pri-rep', from: 'pri', to: 'rep', label: 'replicate' },
+    { id: 'sen-rep', from: 'sen', to: 'rep', label: 'promote' },
+    { id: 'pri-kept', from: 'pri', to: 'kept', quiet: true },
+    { id: 'pri-gone', from: 'pri', to: 'gone', quiet: true },
+  ]}
+  cases={[
+    {
+      title: 'Plain add() (one copy)',
+      path: 'add() ✓ on the primary → replica ✗ 10.9 MB behind → primary killed → replica promoted ✓ → 5,875 acked ✗ lost',
+      summary: 'Redis answered before copying.',
+      steps: [
+        {
+          title: 'Acknowledged by the primary alone',
+          note: '6,020 jobs were added in the 3 s the replica was paused; each add() resolved normally.',
+          active: ['prod', 'pri', 'rep'],
+          edges: ['prod-pri', 'pri-rep'],
+        },
+        {
+          title: 'The stale replica is promoted',
+          note: 'Sentinels agree after 5 s that redis1 is down and promote redis2 with whatever it has.',
+          active: ['sen', 'rep', 'pri'],
+          edges: ['sen-rep'],
+          subs: { pri: '✗ dead', rep: 'primary, stale' },
+        },
+        {
+          title: 'Jobs that no worker will run',
+          note: '5,875 acknowledged jobs missing on the new primary (5,951 in run 2).',
+          active: ['gone'],
+          edges: ['pri-gone'],
+          subs: { gone: '5,875' },
+        },
+      ],
+    },
+    {
+      title: 'add() + WAIT 1 (safe)',
+      path: 'WAIT ✗ 0 replicas within 1 s → batch not acked → failover → WAIT ✗ still 0 (no replica left) → 0 lost, no acks',
+      summary: 'Nothing is acknowledged without a second copy, including after the failover.',
+      steps: [
+        {
+          title: 'WAIT times out while the replica lags',
+          note: 'Each batch is only accepted when WAIT 1 1000 returns 1; during the pause it returned 0 every time.',
+          active: ['prod', 'pri', 'rep'],
+          edges: ['prod-pri', 'pri-rep'],
+          subs: { rep: '✗ paused' },
+        },
+        {
+          title: 'After the failover',
+          note: 'The promoted redis2 has no replica, so WAIT keeps returning 0 (21 timeouts). 0 acknowledged jobs lost; the producer must queue or retry until a replica is back.',
+          active: ['sen', 'rep', 'kept'],
+          edges: ['sen-rep', 'pri-kept'],
+          subs: { rep: 'primary, 0 replicas', kept: '0 lost' },
+        },
+      ],
+    },
+  ]}
+/>
+
+## Side by side
+
+| Question | Kafka | RabbitMQ | BullMQ |
+|---|---|---|---|
+| Setting that loses nothing on one node failure | acks=all, min.insync.replicas=2, RF 3, idempotence | Quorum queue (3 or 5 members) + publisher confirms | Sentinel + `WAIT 1` per batch, plus a recovery path (outbox) |
+| Default that can lose acknowledged messages | acks=1 (not this client's default) | Classic queue, or no confirms | `add()` without WAIT: BullMQ's normal behaviour |
+| Behaviour when the safe setting cannot be met | Errors to the producer | Publisher blocked, no error | WAIT returns 0; your code decides |
+| Main contributor to the write pause | Broker session timeout (9 s) | Detecting the dead node (instant here) | Sentinel down-after-milliseconds (5 s here) |
+
+## Real-world scenario: one platform, three failure budgets
+
+A marketplace enabler runs all three: Kafka for the order event stream, RabbitMQ for notification fan-out, BullMQ for label and invoice jobs. A single host failure during 11.11, with the defaults most teams ship: Kafka (acks=all by default in modern clients) loses nothing and stalls producers 9 s; RabbitMQ quorum queues lose nothing and pause well under a second; BullMQ loses whatever the replica had not copied: usually nothing, but seconds' worth if the replica was lagging. That makes the BullMQ queue the one that needs an independent safety net: a periodic sweep that re-enqueues orders with no label after 10 minutes, keyed by order id so a duplicate job is harmless.
+
+## Why this matters
+
+| Link | Connection |
+|---|---|
+| [Session 2](/blogs/message-queues/comparing/session-2-delivery-under-consumer-crash/concept-4-comparison) | When the consumer, not the broker, dies |
+| [Session 5](/blogs/message-queues/comparing/session-5-throughput-and-latency/concept-4-comparison) | What the safe settings cost in throughput and latency |
+| [Kafka course, Session 4](/blogs/message-queues/kafka/session-4-replication/lab) | ISR, unclean election, eligible leader replicas |
+| [RabbitMQ course, Session 4](/blogs/message-queues/rabbitmq/session-4-queue-types/lab) | Quorum queues in depth |
+| [BullMQ course, Session 6](/blogs/message-queues/bullmq/session-6-redis-underneath/lab) | Redis durability under BullMQ |
+
+## Key takeaways
+
+1. Acknowledged-message loss in a failover comes from one thing: acknowledging before a second copy exists.
+2. Kafka acks=1 and BullMQ's plain `add()` both lost thousands with a 3 s lagging copy; the safe settings lost 0.
+3. RabbitMQ quorum queues have no one-copy mode; classic queues have no copy at all.
+4. Every safe setting stops accepting writes when only one copy is possible: refused, blocked or timed out.
+5. Write pauses after a crash: about 9 s Kafka, under 1 s RabbitMQ, about 7 s Redis Sentinel with a 5 s down-after.
+
+## Check questions
+
+1. In one sentence, why did Kafka acks=1 and BullMQ `add()` lose messages in the same failure where the others did not?
+2. Rank the three by write pause after `kill -9` and name the setting that dominates each.
+3. Kafka refused, RabbitMQ blocked, Redis WAIT timed out. Which is easiest for a producer to handle correctly, and why?
+4. Your BullMQ jobs must not be lost, but WAIT on every batch is too slow for you. What else can you do?
+5. Why does RabbitMQ not need a setting like min.insync.replicas for quorum queues?
+6. A colleague says "we have replicas, so we cannot lose messages". Give the measured counterexample for each system.
+
+<DeepDive label="ANSWERS" href="/blogs/message-queues/comparing/session-4-broker-failure/concept-4-comparison/answers">Worked answers to Q1–Q6</DeepDive>
